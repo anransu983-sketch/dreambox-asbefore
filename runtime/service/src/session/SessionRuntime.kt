@@ -36,6 +36,7 @@ import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyGroup
 import com.suanran.dreambox.core.model.proxy.ProxySort
 import com.suanran.dreambox.core.model.tunnel.TunnelState
+import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.core.util.EnvironmentProbe
 import com.suanran.dreambox.core.util.TrafficPushHub
@@ -49,6 +50,7 @@ import com.suanran.dreambox.runtime.service.ServiceNetworkObserver
 import com.suanran.dreambox.runtime.service.ServicePowerController
 import com.suanran.dreambox.runtime.service.records.SelectionDao
 import com.suanran.dreambox.runtime.service.records.SelectionRestoreExecutor
+import com.suanran.dreambox.runtime.service.shizuku.ShizukuManager
 import com.suanran.dreambox.runtime.service.session.spec.CompiledConfigPipeline
 import com.suanran.dreambox.runtime.service.session.spec.CompiledTunPackages
 import com.suanran.dreambox.runtime.service.session.spec.RuntimeLogChunk
@@ -104,6 +106,12 @@ class SessionRuntime(
 
     /** Last ASN seen per resolved IP, so the guard only hits the ASN lookup when an IP changes. */
     private val environmentAsnCache = mutableMapOf<String, String>()
+    /** 已下系统防火墙规则的包名（强隔离同步状态）。 */
+    private val isolationFirewallBlocked = mutableSetOf<String>()
+    /** 本轮触发已强停过的包名，避免每轮监视重复强停。 */
+    private val isolationForceStopped = mutableSetOf<String>()
+    /** 已冻结/压待机的包名，恢复时解冻。 */
+    private val isolationFrozen = mutableSetOf<String>()
     private val queryCache = SessionRuntimeQueryCache()
     private val telemetry =
         SessionRuntimeTelemetry(host = host, scope = scope) { ready ->
@@ -698,6 +706,16 @@ class SessionRuntime(
         if (environmentGuardJob == null) {
             environmentGuardJob =
                 scope.launch {
+                    // 先同步一轮强隔离状态：守护留下的防火墙规则要尽快按当前绑定状态恢复或保留。
+                    runCatching {
+                            syncIsolationPrivileges(
+                                AppBindingStore.load(host.context.appContextOrSelf.filesDir),
+                            )
+                        }
+                        .onFailure { error ->
+                            if (error is CancellationException) throw error
+                            Timber.w(error, "isolation privilege sync failed")
+                        }
                     delay(ENVIRONMENT_GUARD_INITIAL_DELAY_MS)
                     while (isActive) {
                         runCatching { checkEnvironmentGuards() }
@@ -736,7 +754,10 @@ class SessionRuntime(
         val filesDir = host.context.appContextOrSelf.filesDir
         val allBindings = AppBindingStore.load(filesDir)
         val enabled = allBindings.filter { it.enabled }
-        if (enabled.isEmpty()) return
+        if (enabled.isEmpty()) {
+            syncIsolationPrivileges(allBindings)
+            return
+        }
         // 隔离只在规则模式下成立：模式被切到全局/直连时立即切回规则模式。
         val liveMode = runCatching { Clash.queryTunnelState().mode }.getOrNull()
         if (liveMode != null && liveMode != TunnelState.Mode.Rule) {
@@ -819,16 +840,117 @@ class SessionRuntime(
                 )
             }
         }
-        if (updatedByPackage.isEmpty()) return
-        AppBindingStore.save(
-            filesDir,
-            allBindings.map { updatedByPackage[it.packageName] ?: it },
-        )
+        val effectiveBindings = allBindings.map { updatedByPackage[it.packageName] ?: it }
+        if (updatedByPackage.isNotEmpty()) {
+            AppBindingStore.save(filesDir, effectiveBindings)
+        }
+        syncIsolationPrivileges(effectiveBindings)
         if (trippedPackages.isEmpty()) return
         AppBindingOverride.materialize(filesDir, File(spec.profileDir))
         closeBoundConnections(trippedPackages)
         reload(spec)
         closeBoundConnections(trippedPackages)
+    }
+
+    /**
+     * 强隔离同步：已触发的绑定经 Shizuku 下系统防火墙规则（进程被杀规则还在），
+     * 恢复/确认/解绑后撤掉；开了触发强停则对新触发的绑定强停一次。Shizuku 不可用时静默跳过。
+     */
+    private suspend fun syncIsolationPrivileges(bindings: List<AppBinding>) {
+        if (currentSnapshot.phase != RuntimePhase.Running) return
+        val context = host.context.appContextOrSelf
+        val desired = bindings.filter { it.enabled && it.guardTripped }
+        val desiredPackages = desired.map { it.packageName }.toSet()
+        val byPackage = bindings.associateBy { it.packageName }
+        for (packageName in isolationFirewallBlocked - desiredPackages) {
+            val binding = byPackage[packageName]
+            val uids =
+                if (binding != null) {
+                    AppBindingUids.resolveUids(context, binding)
+                } else {
+                    listOfNotNull(
+                        runCatching {
+                                context.packageManager.getPackageUid(packageName, 0)
+                            }
+                            .getOrNull(),
+                    )
+                }
+            var cleared = uids.isNotEmpty()
+            for (uid in uids) {
+                if (!ShizukuManager.setUidNetworkingBlocked(context, uid, blocked = false)) {
+                    cleared = false
+                }
+            }
+            if (cleared) isolationFirewallBlocked.remove(packageName)
+        }
+        for (binding in desired) {
+            if (binding.packageName in isolationFirewallBlocked) continue
+            val uids = AppBindingUids.resolveUids(context, binding)
+            var blocked = uids.isNotEmpty()
+            for (uid in uids) {
+                if (!ShizukuManager.setUidNetworkingBlocked(context, uid, blocked = true)) {
+                    blocked = false
+                }
+            }
+            if (blocked) isolationFirewallBlocked.add(binding.packageName)
+        }
+        if (AppBindingStore.loadForceStopOnTrip(context.filesDir)) {
+            for (binding in desired) {
+                if (binding.packageName in isolationForceStopped) continue
+                var stopped = false
+                for (userId in AppBindingUids.userIdsOf(binding)) {
+                    if (ShizukuManager.forceStopPackage(context, binding.packageName, userId)) {
+                        stopped = true
+                    }
+                }
+                if (stopped) isolationForceStopped.add(binding.packageName)
+            }
+        }
+        isolationForceStopped.retainAll(desiredPackages)
+        // 冻结/待机：触发时冻结进程并压待机，恢复时解冻。
+        if (AppBindingStore.loadFreezeOnTrip(context.filesDir)) {
+            for (binding in desired) {
+                if (binding.packageName in isolationFrozen) continue
+                val frozen =
+                    withContext(Dispatchers.IO) {
+                        com.suanran.dreambox.runtime.service.root.RootFreeze.setFrozen(
+                            binding.packageName,
+                            frozen = true,
+                        )
+                    }
+                var standby = false
+                for (userId in AppBindingUids.userIdsOf(binding)) {
+                    if (ShizukuManager.setPackageStandbyRestricted(
+                            binding.packageName,
+                            userId,
+                            restricted = true,
+                        )
+                    ) {
+                        standby = true
+                    }
+                }
+                if (frozen || standby) isolationFrozen.add(binding.packageName)
+            }
+        }
+        for (packageName in isolationFrozen - desiredPackages) {
+            withContext(Dispatchers.IO) {
+                com.suanran.dreambox.runtime.service.root.RootFreeze.setFrozen(
+                    packageName,
+                    frozen = false,
+                )
+            }
+            val binding = byPackage[packageName]
+            val userIds =
+                if (binding != null) {
+                    AppBindingUids.userIdsOf(binding)
+                } else {
+                    listOf(AppBindingUids.currentUserId())
+                }
+            for (userId in userIds) {
+                ShizukuManager.setPackageStandbyRestricted(packageName, userId, restricted = false)
+            }
+            isolationFrozen.remove(packageName)
+        }
     }
 
     /** Closes live connections belonging to tripped bindings so the stop is immediate. */

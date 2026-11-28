@@ -94,6 +94,10 @@ internal fun AppBindingsSheet(
     onUnbindApp: (String) -> Unit,
     onSetBindingEnabled: (String, Boolean) -> Unit,
     onConfirmEnvironment: (String) -> Unit,
+    forceStopOnTrip: Boolean = false,
+    onSetForceStopOnTrip: (Boolean) -> Unit = {},
+    freezeOnTrip: Boolean = false,
+    onSetFreezeOnTrip: (Boolean) -> Unit = {},
 ) {
     val spacing = LocalSpacing.current
     var step by remember { mutableStateOf(BindingStep.Overview) }
@@ -126,6 +130,42 @@ internal fun AppBindingsSheet(
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(bottom = spacing.space8),
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "触发时强停应用",
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "需 Shizuku；环境变化或守护期间直接强停绑定应用",
+                                style = MiuixTheme.textStyles.footnote1,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        }
+                        Switch(checked = forceStopOnTrip, onCheckedChange = onSetForceStopOnTrip)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "触发时冻结应用",
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "需 root/Shizuku；冻结进程并压待机，恢复时解冻",
+                                style = MiuixTheme.textStyles.footnote1,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        }
+                        Switch(checked = freezeOnTrip, onCheckedChange = onSetFreezeOnTrip)
+                    }
                     if (bindings.isEmpty()) {
                         Text(
                             text = "还没有隔离绑定。",
@@ -153,7 +193,7 @@ internal fun AppBindingsSheet(
                         }
                     }
                     Text(
-                        text = "请保持规则模式；全局/直连模式下隔离不生效。梦盒关闭后隔离守护会让绑定应用保持断网，强行停止梦盒或撤销 VPN 权限后守护失效。",
+                        text = "请保持规则模式；全局/直连模式下隔离不生效。梦盒关闭后隔离守护会让绑定应用保持断网；授权 Shizuku 后还会下系统防火墙规则，梦盒被强停也继续断网（重启或恢复后撤掉）。",
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = spacing.space8, bottom = spacing.space8),
@@ -281,7 +321,12 @@ private fun BindingOverviewRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = binding.packageName,
+                    text =
+                        if (binding.userIds.size > 1) {
+                            "${binding.packageName} · 多用户"
+                        } else {
+                            binding.packageName
+                        },
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     maxLines = 1,
@@ -503,7 +548,12 @@ private fun AppPickList(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = app.packageName,
+                        text =
+                            if (app.userBadge.isBlank()) {
+                                app.packageName
+                            } else {
+                                "${app.packageName} · ${app.userBadge}"
+                            },
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         maxLines = 1,

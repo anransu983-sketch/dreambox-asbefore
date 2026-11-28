@@ -35,11 +35,17 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.runtime.api.constants.Components
 import com.suanran.dreambox.runtime.service.R
+import com.suanran.dreambox.runtime.service.shizuku.ShizukuManager
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import timber.log.Timber
 
 /**
@@ -59,6 +65,10 @@ class IsolationGuardService : VpnService() {
 
     private var tunFd: ParcelFileDescriptor? = null
     private var drainThread: Thread? = null
+    private val guardScope = CoroutineScope(Dispatchers.IO)
+    /** 已下系统防火墙规则的包名；守护正常退出时逐个恢复，进程被杀则规则留在 netd 里。 */
+    private val firewallBlockedPackages = mutableSetOf<String>()
+    private val frozenPackages = mutableSetOf<String>()
 
     override fun onCreate() {
         super.onCreate()
@@ -80,7 +90,91 @@ class IsolationGuardService : VpnService() {
 
     override fun onDestroy() {
         closeTun()
+        clearFirewallBlocks()
         super.onDestroy()
+    }
+
+    /**
+     * 强隔离增强：守护就位后再经 Shizuku 给绑定应用下系统防火墙规则（梦盒进程被杀规则还在），
+     * 开了触发强停则一并强停。Shizuku 不可用时静默跳过，VPN 守护本身照常工作。
+     */
+    private fun applyPrivilegedIsolation(bindings: List<AppBinding>) {
+        guardScope.launch {
+            for (binding in bindings) {
+                var blocked = false
+                for (uid in com.suanran.dreambox.runtime.service.session.AppBindingUids
+                    .resolveUids(applicationContext, binding)) {
+                    if (ShizukuManager.setUidNetworkingBlocked(
+                            applicationContext,
+                            uid,
+                            blocked = true,
+                        )
+                    ) {
+                        blocked = true
+                    }
+                }
+                if (blocked) firewallBlockedPackages += binding.packageName
+            }
+            if (AppBindingStore.loadForceStopOnTrip(filesDir)) {
+                for (binding in bindings) {
+                    for (userId in com.suanran.dreambox.runtime.service.session.AppBindingUids
+                        .userIdsOf(binding)) {
+                        ShizukuManager.forceStopPackage(
+                            applicationContext,
+                            binding.packageName,
+                            userId,
+                        )
+                    }
+                }
+            }
+            if (AppBindingStore.loadFreezeOnTrip(filesDir)) {
+                for (binding in bindings) {
+                    com.suanran.dreambox.runtime.service.root.RootFreeze.setFrozen(
+                        binding.packageName,
+                        frozen = true,
+                    )
+                    for (userId in com.suanran.dreambox.runtime.service.session.AppBindingUids
+                        .userIdsOf(binding)) {
+                        ShizukuManager.setPackageStandbyRestricted(
+                            binding.packageName,
+                            userId,
+                            restricted = true,
+                        )
+                    }
+                    frozenPackages += binding.packageName
+                }
+            }
+        }
+    }
+
+    private fun clearFirewallBlocks() {
+        val toClear = firewallBlockedPackages.toList()
+        firewallBlockedPackages.clear()
+        val toThaw = frozenPackages.toList()
+        frozenPackages.clear()
+        if (toClear.isEmpty() && toThaw.isEmpty()) return
+        Thread {
+            runBlocking {
+                for (packageName in toClear) {
+                    ShizukuManager.setPackageNetworkingBlocked(
+                        applicationContext,
+                        packageName,
+                        blocked = false,
+                    )
+                }
+                for (packageName in toThaw) {
+                    com.suanran.dreambox.runtime.service.root.RootFreeze.setFrozen(
+                        packageName,
+                        frozen = false,
+                    )
+                    ShizukuManager.setPackageStandbyRestricted(
+                        packageName,
+                        android.os.Process.myUid() / 100000,
+                        restricted = false,
+                    )
+                }
+            }
+        }.start()
     }
 
     private fun establishGuard() {
@@ -179,6 +273,7 @@ class IsolationGuardService : VpnService() {
         val labels = bindings.map { it.appLabel.ifBlank { it.packageName } }
         getSystemService(NotificationManager::class.java)
             ?.notify(NOTIFICATION_ID, buildNotification(labels))
+        applyPrivilegedIsolation(bindings)
         Timber.i("Isolation guard active for ${bindings.size} app(s)")
     }
 

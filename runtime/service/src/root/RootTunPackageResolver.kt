@@ -71,9 +71,15 @@ internal class RootTunPackageResolver(
                 .toSortedSet()
 
         val boundUid =
-            boundPackages
-                .asSequence()
-                .mapNotNull(packageUidMap::get)
+            (boundPackages
+                    .asSequence()
+                    .mapNotNull(packageUidMap::get)
+                    .toSet() +
+                    com.suanran.dreambox.runtime.service.session.AppBindingUids
+                        .resolveBoundUids(
+                            context,
+                            AppBindingStore.load(context.filesDir),
+                        ))
                 .filter { it >= APP_UID_MIN }
                 .filterNot { it == context.applicationInfo.uid }
                 .toSortedSet()

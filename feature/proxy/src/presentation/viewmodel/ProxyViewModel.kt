@@ -160,11 +160,31 @@ class ProxyViewModel(
         val packageName: String,
         val label: String,
         val isSystem: Boolean,
-    )
+        /** 该包存在的 Android 用户（主用户/工作资料等）。 */
+        val userIds: List<Int> = emptyList(),
+    ) {
+        val userBadge: String
+            get() =
+                when {
+                    userIds.size > 1 -> "多用户"
+                    userIds.isNotEmpty() &&
+                        userIds.first() != android.os.Process.myUid() / 100000 -> "其他用户"
+                    else -> ""
+                }
+    }
 
     /** 应用隔离绑定（全局存储，见 AppBindingStore）：绑定的应用只走指定节点，节点不在或不通就断网。 */
     private val _appBindings = MutableStateFlow<List<AppBinding>>(emptyList())
     val appBindings: StateFlow<List<AppBinding>> = _appBindings.asStateFlow()
+
+    /** 触发时强停绑定应用（需 Shizuku，默认关）。 */
+    private val _appBindingForceStopOnTrip = MutableStateFlow(false)
+    val appBindingForceStopOnTrip: StateFlow<Boolean> =
+        _appBindingForceStopOnTrip.asStateFlow()
+
+    /** 触发时冻结绑定应用（需 root/Shizuku，默认关）。 */
+    private val _appBindingFreezeOnTrip = MutableStateFlow(false)
+    val appBindingFreezeOnTrip: StateFlow<Boolean> = _appBindingFreezeOnTrip.asStateFlow()
 
     private val _bindableApps = MutableStateFlow<List<BindableApp>>(emptyList())
     val bindableApps: StateFlow<List<BindableApp>> = _bindableApps.asStateFlow()
@@ -510,6 +530,8 @@ class ProxyViewModel(
                     packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
                 }
                 .getOrDefault(emptyList<ApplicationInfo>())
+        val currentUserId = android.os.Process.myUid() / 100000
+        val profilePackages = loadProfilePackages()
         return apps
             .filter { it.packageName != appContext.packageName }
             .map { info ->
@@ -520,6 +542,10 @@ class ProxyViewModel(
                             .getOrDefault(info.packageName)
                             .ifBlank { info.packageName },
                     isSystem = info.flags and ApplicationInfo.FLAG_SYSTEM != 0,
+                    userIds =
+                        (listOf(currentUserId) + profilePackages[info.packageName].orEmpty())
+                            .distinct()
+                            .sorted(),
                 )
             }
             .distinctBy { it.packageName }
@@ -528,6 +554,34 @@ class ProxyViewModel(
                     .thenBy { it.label.lowercase() }
                     .thenBy { it.packageName },
             )
+    }
+
+    /** 其他用户资料（工作资料等）里有启动器入口的包：包名 -> 用户 id 列表。 */
+    private fun loadProfilePackages(): Map<String, List<Int>> {
+        return runCatching {
+                val launcherApps =
+                    appContext.getSystemService(android.content.pm.LauncherApps::class.java)
+                        ?: return@runCatching emptyMap()
+                val currentUserId = android.os.Process.myUid() / 100000
+                val result = mutableMapOf<String, MutableList<Int>>()
+                for (profile in launcherApps.profiles) {
+                    val userId =
+                        runCatching {
+                                profile.javaClass.getMethod("getIdentifier").invoke(profile) as Int
+                            }
+                            .getOrNull()
+                            ?: continue
+                    if (userId == currentUserId) continue
+                    for (activity in launcherApps.getActivityList(null, profile)) {
+                        val pkg = activity.componentName.packageName
+                        if (pkg != appContext.packageName) {
+                            result.getOrPut(pkg) { mutableListOf() } += userId
+                        }
+                    }
+                }
+                result
+            }
+            .getOrDefault(emptyMap())
     }
 
     /**
@@ -556,13 +610,14 @@ class ProxyViewModel(
                                         existing.nodeName == nodeName &&
                                         existing.baselineEndpoint.isNotBlank()
                                 ) {
-                                    existing.copy(appLabel = app.label)
+                                    existing.copy(appLabel = app.label, userIds = app.userIds)
                                 } else {
                                     AppBinding(
                                         packageName = app.packageName,
                                         appLabel = app.label,
                                         nodeName = nodeName,
                                         enabled = existing?.enabled ?: true,
+                                        userIds = app.userIds,
                                         baselineEndpoint = baseline.endpoint,
                                         baselineIp = baseline.ip,
                                         baselineAsn = baseline.asn,
@@ -599,13 +654,14 @@ class ProxyViewModel(
                                 existing.nodeName == nodeName &&
                                 existing.baselineEndpoint.isNotBlank()
                         ) {
-                            existing.copy(appLabel = app.label, enabled = true)
+                            existing.copy(appLabel = app.label, enabled = true, userIds = app.userIds)
                         } else {
                             AppBinding(
                                 packageName = app.packageName,
                                 appLabel = app.label,
                                 nodeName = nodeName,
                                 enabled = true,
+                                userIds = app.userIds,
                                 baselineEndpoint = baseline.endpoint,
                                 baselineIp = baseline.ip,
                                 baselineAsn = baseline.asn,
@@ -795,6 +851,28 @@ class ProxyViewModel(
     private suspend fun reloadAppBindings() {
         _appBindings.value =
             withContext(Dispatchers.IO) { AppBindingStore.load(appContext.filesDir) }
+        _appBindingForceStopOnTrip.value =
+            withContext(Dispatchers.IO) { AppBindingStore.loadForceStopOnTrip(appContext.filesDir) }
+        _appBindingFreezeOnTrip.value =
+            withContext(Dispatchers.IO) { AppBindingStore.loadFreezeOnTrip(appContext.filesDir) }
+    }
+
+    fun setAppBindingForceStopOnTrip(enabled: Boolean) {
+        _appBindingForceStopOnTrip.value = enabled
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                AppBindingStore.saveForceStopOnTrip(appContext.filesDir, enabled)
+            }
+        }
+    }
+
+    fun setAppBindingFreezeOnTrip(enabled: Boolean) {
+        _appBindingFreezeOnTrip.value = enabled
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                AppBindingStore.saveFreezeOnTrip(appContext.filesDir, enabled)
+            }
+        }
     }
 
     /**

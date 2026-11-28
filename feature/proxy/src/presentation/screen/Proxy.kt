@@ -205,6 +205,10 @@ fun ProxyPager(
     val proxyGroups by proxyViewModel.sortedProxyGroups.collectAsStateWithLifecycle()
     val nodeVisibility by proxyViewModel.nodeVisibility.collectAsStateWithLifecycle()
     val appBindings by proxyViewModel.appBindings.collectAsStateWithLifecycle()
+    val appBindingForceStopOnTrip by
+        proxyViewModel.appBindingForceStopOnTrip.collectAsStateWithLifecycle()
+    val appBindingFreezeOnTrip by
+        proxyViewModel.appBindingFreezeOnTrip.collectAsStateWithLifecycle()
     val bindableApps by proxyViewModel.bindableApps.collectAsStateWithLifecycle()
     val bindableAppsLoading by proxyViewModel.bindableAppsLoading.collectAsStateWithLifecycle()
     val testingGroupNames by proxyViewModel.testingGroupNames.collectAsStateWithLifecycle()
@@ -589,6 +593,12 @@ fun ProxyPager(
                             onConfirmBindingEnvironment =
                                 proxyViewModel::confirmBindingEnvironment,
                             bindingBypassWarning = proxyViewModel::bindingBypassWarning,
+                            appBindingForceStopOnTrip = appBindingForceStopOnTrip,
+                            onSetAppBindingForceStopOnTrip =
+                                proxyViewModel::setAppBindingForceStopOnTrip,
+                            appBindingFreezeOnTrip = appBindingFreezeOnTrip,
+                            onSetAppBindingFreezeOnTrip =
+                                proxyViewModel::setAppBindingFreezeOnTrip,
                         )
                     }
                 }
@@ -894,6 +904,10 @@ internal fun NodeListPage(
     onSetBindingEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onConfirmBindingEnvironment: (String) -> Unit = {},
     bindingBypassWarning: (String) -> String? = { null },
+    appBindingForceStopOnTrip: Boolean = false,
+    onSetAppBindingForceStopOnTrip: (Boolean) -> Unit = {},
+    appBindingFreezeOnTrip: Boolean = false,
+    onSetAppBindingFreezeOnTrip: (Boolean) -> Unit = {},
 ) {
     if (group == null) {
         CenteredText(
@@ -1136,6 +1150,10 @@ internal fun NodeListPage(
         onUnbindApp = onUnbindApp,
         onSetBindingEnabled = onSetBindingEnabled,
         onConfirmEnvironment = onConfirmBindingEnvironment,
+        forceStopOnTrip = appBindingForceStopOnTrip,
+        onSetForceStopOnTrip = onSetAppBindingForceStopOnTrip,
+        freezeOnTrip = appBindingFreezeOnTrip,
+        onSetFreezeOnTrip = onSetAppBindingFreezeOnTrip,
     )
     NodeBindingSheet(
         show = bindingNodeName != null,

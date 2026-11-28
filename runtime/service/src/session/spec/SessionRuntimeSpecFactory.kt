@@ -248,9 +248,8 @@ class SessionRuntimeSpecFactory(
         // Isolation-bound apps are always captured: access control must not exclude a bound
         // app from the tun and silently turn its binding into a direct-connection leak.
         val boundUid =
-            AppBindingStore.load(context.filesDir)
-                .filter { it.enabled }
-                .mapNotNull { resolvePackageUid(it.packageName) }
+            com.suanran.dreambox.runtime.service.session.AppBindingUids
+                .resolveBoundUids(context, AppBindingStore.load(context.filesDir))
                 .filter { it != self }
                 .distinct()
                 .sorted()

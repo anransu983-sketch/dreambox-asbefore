@@ -41,6 +41,8 @@ data class AppBinding(
     val appLabel: String,
     val nodeName: String,
     val enabled: Boolean = true,
+    /** 该包被绑定的 Android 用户（主用户/工作资料等）；为空表示只认当前用户。 */
+    val userIds: List<Int> = emptyList(),
     /**
      * Environment baseline captured when the binding was created: the bound node's endpoint
      * fingerprint (`host|port|type`, host/type lowercased), the IP that host resolved to, and
@@ -72,6 +74,10 @@ object AppBindingStore {
     @Serializable
     private data class Payload(
         val bindings: List<Entry> = emptyList(),
+        /** 触发时强停绑定应用（需 Shizuku）：环境变化或守护期间直接强停，而不只是断网。 */
+        val forceStopOnTrip: Boolean = false,
+        /** 触发时冻结绑定应用（需 root/Shizuku）：冻结进程并压待机，恢复时解冻。 */
+        val freezeOnTrip: Boolean = false,
     )
 
     @Serializable
@@ -80,6 +86,7 @@ object AppBindingStore {
         val appLabel: String = "",
         val nodeName: String = "",
         val enabled: Boolean = true,
+        val userIds: List<Int> = emptyList(),
         val baselineEndpoint: String = "",
         val baselineIp: String = "",
         val baselineAsn: String = "",
@@ -95,11 +102,44 @@ object AppBindingStore {
     fun isValidPackageName(packageName: String): Boolean =
         PACKAGE_NAME_REGEX.matches(packageName.trim())
 
-    fun load(filesDir: File): List<AppBinding> {
+    private fun readPayload(filesDir: File): Payload? {
         val file = filesDir.resolve(FILE_NAME)
-        if (!file.isFile) return emptyList()
+        if (!file.isFile) return null
+        return runCatching { json.decodeFromString(Payload.serializer(), file.readText()) }
+            .getOrNull()
+    }
+
+    private fun writePayload(filesDir: File, payload: Payload) {
+        filesDir.mkdirs()
+        val text = json.encodeToString(Payload.serializer(), payload)
+        val target = filesDir.resolve(FILE_NAME)
+        val tmp = filesDir.resolve("$FILE_NAME.tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(target)) {
+            target.writeText(text)
+            tmp.delete()
+        }
+    }
+
+    fun loadForceStopOnTrip(filesDir: File): Boolean =
+        readPayload(filesDir)?.forceStopOnTrip ?: false
+
+    fun saveForceStopOnTrip(filesDir: File, enabled: Boolean) {
+        val current = readPayload(filesDir) ?: Payload()
+        writePayload(filesDir, current.copy(forceStopOnTrip = enabled))
+    }
+
+    fun loadFreezeOnTrip(filesDir: File): Boolean =
+        readPayload(filesDir)?.freezeOnTrip ?: false
+
+    fun saveFreezeOnTrip(filesDir: File, enabled: Boolean) {
+        val current = readPayload(filesDir) ?: Payload()
+        writePayload(filesDir, current.copy(freezeOnTrip = enabled))
+    }
+
+    fun load(filesDir: File): List<AppBinding> {
         return runCatching {
-                val payload = json.decodeFromString(Payload.serializer(), file.readText())
+                val payload = readPayload(filesDir) ?: return emptyList()
                 sanitize(
                     payload.bindings.map {
                         AppBinding(
@@ -107,6 +147,7 @@ object AppBindingStore {
                             appLabel = it.appLabel.trim(),
                             nodeName = it.nodeName.trim(),
                             enabled = it.enabled,
+                            userIds = it.userIds,
                             baselineEndpoint = it.baselineEndpoint.trim(),
                             baselineIp = it.baselineIp.trim(),
                             baselineAsn = it.baselineAsn.trim(),
@@ -123,9 +164,10 @@ object AppBindingStore {
     }
 
     fun save(filesDir: File, bindings: List<AppBinding>) {
-        filesDir.mkdirs()
         val payload =
             Payload(
+                forceStopOnTrip = readPayload(filesDir)?.forceStopOnTrip ?: false,
+                freezeOnTrip = readPayload(filesDir)?.freezeOnTrip ?: false,
                 bindings =
                     sanitize(bindings).map {
                         Entry(
@@ -133,6 +175,7 @@ object AppBindingStore {
                             appLabel = it.appLabel,
                             nodeName = it.nodeName,
                             enabled = it.enabled,
+                            userIds = it.userIds,
                             baselineEndpoint = it.baselineEndpoint,
                             baselineIp = it.baselineIp,
                             baselineAsn = it.baselineAsn,
@@ -144,14 +187,7 @@ object AppBindingStore {
                         )
                     },
             )
-        val text = json.encodeToString(Payload.serializer(), payload)
-        val target = filesDir.resolve(FILE_NAME)
-        val tmp = filesDir.resolve("$FILE_NAME.tmp")
-        tmp.writeText(text)
-        if (!tmp.renameTo(target)) {
-            target.writeText(text)
-            tmp.delete()
-        }
+        writePayload(filesDir, payload)
     }
 
     /**
@@ -162,6 +198,11 @@ object AppBindingStore {
     private fun sanitize(bindings: List<AppBinding>): List<AppBinding> =
         bindings
             .filter { isValidPackageName(it.packageName) && it.nodeName.isNotBlank() }
+            .map {
+                it.copy(
+                    userIds = it.userIds.filter { userId -> userId >= 0 }.distinct().sorted(),
+                )
+            }
             .associateBy { it.packageName }
             .values
             .sortedBy { it.packageName }

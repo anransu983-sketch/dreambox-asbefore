@@ -43,6 +43,8 @@ object ShizukuManager {
     private const val XMSF_PACKAGE = "com.xiaomi.xmsf"
     private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
     private const val PERMISSION_REQUEST_CODE = 1001
+    private const val STANDBY_BUCKET_ACTIVE = 10
+    private const val STANDBY_BUCKET_RESTRICTED = 45
     private const val USER_SERVICE_VERSION = 1
     private const val BIND_TIMEOUT_SECONDS = 3L
     /** 绑定失败后的冷却时长，期间直接走 binder 兜底，避免每轮更新都重试绑定。 */
@@ -184,14 +186,35 @@ object ShizukuManager {
             else -> true
         }
     }
-    private suspend fun setXmsfNetworkingBlocked(context: Context, blocked: Boolean): Boolean {
-        val xmsfUid = runCatching { context.packageManager.getPackageUid(XMSF_PACKAGE, 0) }
-                .onFailure { error -> Log.w(TAG, "$XMSF_PACKAGE is not installed", error) }
+    private suspend fun setXmsfNetworkingBlocked(context: Context, blocked: Boolean): Boolean =
+        setPackageNetworkingBlocked(context, XMSF_PACKAGE, blocked)
+
+    /**
+     * 系统级断网（应用隔离强隔离）：经 Shizuku 给 [packageName] 下 OEM_DENY 防火墙规则。
+     * 规则在 netd 里，梦盒进程被杀也还在，直到恢复或重启；链机型相关，失败只返回 false，
+     * 调用方仍有 VPN 守护兜底。
+     */
+    suspend fun setPackageNetworkingBlocked(
+        context: Context,
+        packageName: String,
+        blocked: Boolean,
+    ): Boolean {
+        val uid = runCatching { context.packageManager.getPackageUid(packageName, 0) }
+                .onFailure { error -> Log.w(TAG, "$packageName is not installed", error) }
                 .getOrNull()
                 ?: return false
+        return setUidNetworkingBlocked(context, uid, blocked)
+    }
+
+    suspend fun setUidNetworkingBlocked(
+        context: Context,
+        uid: Int,
+        blocked: Boolean,
+    ): Boolean {
+        if (!isAvailable()) return false
         getPrivilegedService(context)?.let { service ->
-            return runCatching { service.setPackageNetworkingEnabled(xmsfUid, !blocked) }
-                .onSuccess { ok -> Log.i(TAG, "xmsf networking ${if (blocked) "blocked" else "restored"} via user service: $ok") }
+            return runCatching { service.setPackageNetworkingEnabled(uid, !blocked) }
+                .onSuccess { ok -> Log.i(TAG, "uid $uid networking ${if (blocked) "blocked" else "restored"} via user service: $ok") }
                 .onFailure { error -> Log.w(TAG, "User service call failed", error) }
                 .getOrDefault(false)
         }
@@ -199,9 +222,69 @@ object ShizukuManager {
         val connectivity = SystemServiceHelper.getSystemService("connectivity") ?: return false
         return OemDenyFirewall.setPackageDenied(
             connectivity = ShizukuBinderWrapper(connectivity),
-            uid = xmsfUid,
+            uid = uid,
             denied = blocked,
-        ).also { ok -> Log.i(TAG, "xmsf networking ${if (blocked) "blocked" else "restored"} via binder fallback: $ok") }
+        ).also { ok -> Log.i(TAG, "uid $uid networking ${if (blocked) "blocked" else "restored"} via binder fallback: $ok") }
+    }
+
+    /** 待机压制（黑阈式）：把应用待机等级压到受限或恢复活跃，减少后台唤醒。 */
+    suspend fun setPackageStandbyRestricted(
+        packageName: String,
+        userId: Int,
+        restricted: Boolean,
+    ): Boolean {
+        if (!isAvailable()) return false
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                    val usageStats = SystemServiceHelper.getSystemService("usagestats")
+                        ?: error("usagestats service binder is not available")
+                    val manager = Class.forName("android.app.usage.IUsageStatsManager\$Stub")
+                        .getMethod("asInterface", IBinder::class.java)
+                        .invoke(null, ShizukuBinderWrapper(usageStats))
+                        ?: error("usage stats manager is not available")
+                    val bucket = if (restricted) STANDBY_BUCKET_RESTRICTED else STANDBY_BUCKET_ACTIVE
+                    manager.javaClass
+                        .getMethod(
+                            "setAppStandbyBucket",
+                            String::class.java,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                        )
+                        .invoke(manager, packageName, bucket, userId)
+                    true
+                }
+                .onFailure { error -> Log.w(TAG, "setAppStandbyBucket failed for $packageName", error) }
+                .getOrDefault(false)
+        }
+    }
+
+    /** 强停 [packageName]（应用隔离触发强停）：经 Shizuku binder 调 ActivityManager.forceStopPackage。 */
+    suspend fun forceStopPackage(
+        context: Context,
+        packageName: String,
+        userId: Int = android.os.Process.myUid() / 100000,
+    ): Boolean {
+        if (!isAvailable()) return false
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                    val activity = SystemServiceHelper.getSystemService("activity")
+                        ?: error("activity service binder is not available")
+                    val manager = Class.forName("android.app.IActivityManager\$Stub")
+                        .getMethod("asInterface", IBinder::class.java)
+                        .invoke(null, ShizukuBinderWrapper(activity))
+                        ?: error("activity manager is not available")
+                    manager.javaClass
+                        .getMethod(
+                            "forceStopPackage",
+                            String::class.java,
+                            Int::class.javaPrimitiveType,
+                        )
+                        .invoke(manager, packageName, userId)
+                    true
+                }
+                .onFailure { error -> Log.w(TAG, "forceStopPackage failed for $packageName", error) }
+                .getOrDefault(false)
+        }
     }
     private suspend fun getPrivilegedService(context: Context): IPrivilegedService? {
         privilegedService?.takeIf { serviceConnected }?.let { return it }
