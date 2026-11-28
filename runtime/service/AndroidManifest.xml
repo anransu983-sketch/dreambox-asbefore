@@ -49,6 +49,20 @@
         </service>
 
         <service
+            android:name="com.suanran.dreambox.runtime.service.android.IsolationGuardService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="dreambox_isolation_guard" />
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
+        <service
             android:name="com.suanran.dreambox.runtime.service.ClashService"
             android:exported="false"
             android:foregroundServiceType="specialUse"

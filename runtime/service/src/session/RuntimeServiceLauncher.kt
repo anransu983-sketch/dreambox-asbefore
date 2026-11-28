@@ -32,6 +32,7 @@ import com.suanran.dreambox.runtime.api.contract.RuntimePhase
 import com.suanran.dreambox.runtime.api.contract.RuntimeTargetMode
 import com.suanran.dreambox.runtime.api.contract.toRunMode
 import com.suanran.dreambox.runtime.service.StatusProvider
+import com.suanran.dreambox.runtime.service.android.IsolationGuardService
 import com.suanran.dreambox.runtime.service.android.TunService
 import com.suanran.dreambox.runtime.service.session.telemetry.RuntimeStartupLogStore
 
@@ -80,6 +81,9 @@ object RuntimeServiceLauncher : LocalRuntimeServiceContract {
         StatusProvider.markTunStarting()
         StatusProvider.markRuntimeStarting(mode)
 
+        // 主代理启动前先撤隔离守护，避免两个 VPN 接口互相顶替。
+        IsolationGuardService.stop(appContext)
+
         val intent =
             Intent(appContext, TunService::class.java).putExtra(EXTRA_REQUEST_SOURCE, source)
 
@@ -116,5 +120,7 @@ object RuntimeServiceLauncher : LocalRuntimeServiceContract {
         val appContext = context.appContextOrSelf
         appContext.sendBroadcast(Intent(clashRequestStopAction).setPackage(appContext.packageName))
         appContext.stopService(Intent(appContext, TunService::class.java))
+        // 控制器停机路径也会拉起守护；这里再拉一次兜底（重复启动只是刷新接口）。
+        IsolationGuardService.refresh(appContext)
     }
 }

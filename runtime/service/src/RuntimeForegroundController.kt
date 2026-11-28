@@ -17,6 +17,7 @@ import com.suanran.dreambox.core.util.TrafficPushHub
 import com.suanran.dreambox.runtime.api.constants.Intents
 import com.suanran.dreambox.runtime.api.contract.RuntimeSnapshot
 import com.suanran.dreambox.runtime.api.session.RuntimeSpec
+import com.suanran.dreambox.runtime.service.android.IsolationGuardService
 import com.suanran.dreambox.runtime.service.config.CoreRuntimeConfig
 import com.suanran.dreambox.runtime.service.config.ServiceStore
 import com.suanran.dreambox.runtime.service.notification.ServiceNotificationManager
@@ -109,6 +110,10 @@ internal class RuntimeForegroundController(
                                     Log.e("$logTag runtime stop failed: $error")
                                 }
                             }
+                        }
+                        // 代理关闭后隔离守护接管：绑定应用保持断网，其余应用直连不受影响。
+                        if (mode == RunMode.VpnService) {
+                            IsolationGuardService.refresh(service)
                         }
                         service.stopSelf()
                     }

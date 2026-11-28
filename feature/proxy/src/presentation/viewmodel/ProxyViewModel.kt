@@ -181,7 +181,11 @@ class ProxyViewModel(
         ) { groups, tcpOverlay, mode, visibility ->
             val excluded = visibility.excluded
             val visible =
-                groups.filterNot(ProxyGroupInfo::hidden).map { group ->
+                groups
+                    .filterNot(ProxyGroupInfo::hidden)
+                    // 应用隔离的内部组不进代理页：它不是用户可选的策略组。
+                    .filterNot { it.name.startsWith("__appbind_") }
+                    .map { group ->
                     if (excluded.isEmpty()) {
                         group
                     } else {
@@ -570,6 +574,7 @@ class ProxyViewModel(
                 }
             _appBindings.value = updated
             networkSettingsController.requestRestartIfRunning()
+            refreshIsolationGuardIfStopped()
             showMessage(
                 if (selectedApps.isEmpty()) {
                     "已解除「$nodeName」的全部应用隔离"
@@ -612,6 +617,7 @@ class ProxyViewModel(
                 }
             _appBindings.value = updated
             networkSettingsController.requestRestartIfRunning()
+            refreshIsolationGuardIfStopped()
             showMessage("已把「${app.label}」隔离到「$nodeName」")
         }
     }
@@ -631,6 +637,7 @@ class ProxyViewModel(
                 }
             _appBindings.value = updated
             networkSettingsController.requestRestartIfRunning()
+            refreshIsolationGuardIfStopped()
             showMessage("已解除「$label」的隔离")
         }
     }
@@ -648,6 +655,7 @@ class ProxyViewModel(
                 }
             _appBindings.value = updated
             networkSettingsController.requestRestartIfRunning()
+            refreshIsolationGuardIfStopped()
         }
     }
 
@@ -680,6 +688,7 @@ class ProxyViewModel(
                 }
             _appBindings.value = updated
             networkSettingsController.requestRestartIfRunning()
+            refreshIsolationGuardIfStopped()
             showMessage("已确认「${binding.appLabel.ifBlank { packageName }}」的新环境")
         }
     }
@@ -773,6 +782,30 @@ class ProxyViewModel(
     private suspend fun reloadAppBindings() {
         _appBindings.value =
             withContext(Dispatchers.IO) { AppBindingStore.load(appContext.filesDir) }
+    }
+
+    /**
+     * 代理没在跑时同步隔离守护：有启用绑定就拉起守护让绑定应用保持断网，没有就撤掉守护。
+     * 代理在跑时由重启路径处理，这里不插手。守护服务在 service 模块，用组件名启动避免模块依赖。
+     */
+    private fun refreshIsolationGuardIfStopped() {
+        val running = runCatching { connectionRepository.isRunning.value }.getOrDefault(false)
+        if (running) return
+        val intent =
+            android.content.Intent()
+                .setComponent(
+                    android.content.ComponentName(
+                        appContext.packageName,
+                        "com.suanran.dreambox.runtime.service.android.IsolationGuardService",
+                    ),
+                )
+        runCatching {
+            if (_appBindings.value.any { it.enabled }) {
+                appContext.startForegroundService(intent)
+            } else {
+                appContext.stopService(intent)
+            }
+        }
     }
 
     private suspend fun resolveActiveProfileDir(): java.io.File? {

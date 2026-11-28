@@ -121,6 +121,7 @@ object AppBindingOverride {
             |    groups.push({
             |      name: groupName,
             |      type: "select",
+            |      hidden: true,
             |      proxies: [environmentOk ? nodeName : "REJECT"]
             |    });
             |    bindRules.push("PROCESS-NAME," + bindings[b].packageName + "," + groupName);

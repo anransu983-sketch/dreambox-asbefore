@@ -150,13 +150,18 @@ class AutoRestartService : Service() {
     }
 
     private suspend fun checkAndAutoStart(reason: String) {
-        if (!bootstrap.automaticRestart) return
+        if (!bootstrap.automaticRestart) {
+            // 代理不自启时隔离守护仍要就位：绑定应用在开机后也保持断网。
+            IsolationGuardService.refresh(this)
+            return
+        }
         if (bootstrap.isRemoteControllerActive()) {
             Timber.tag(TAG).i("Skip auto start: remote controller mode active")
             return
         }
         if (AutoStartSessionGate.shouldSkipAutoStart()) {
             Timber.tag(TAG).i("Skip auto start: manual pause gate is active in current session")
+            IsolationGuardService.refresh(this)
             return
         }
 
@@ -171,6 +176,7 @@ class AutoRestartService : Service() {
         val activeProfile = profileManager.queryActive()
         if (activeProfile == null) {
             Timber.tag(TAG).w("No active profile for auto start")
+            IsolationGuardService.refresh(this)
             return
         }
 

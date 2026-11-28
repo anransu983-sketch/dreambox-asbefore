@@ -153,7 +153,7 @@ internal fun AppBindingsSheet(
                         }
                     }
                     Text(
-                        text = "请保持规则模式；全局/直连模式下隔离不生效。梦盒关闭时绑定应用会直连。",
+                        text = "请保持规则模式；全局/直连模式下隔离不生效。梦盒关闭后隔离守护会让绑定应用保持断网，强行停止梦盒或撤销 VPN 权限后守护失效。",
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = spacing.space8, bottom = spacing.space8),
