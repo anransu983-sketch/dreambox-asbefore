@@ -58,8 +58,12 @@ class VpnTunTransport(
     override fun start(spec: RuntimeSpec) {
         startupLogStore.append("LOCAL_TUN transport start: begin")
         // 应用隔离启用时强制捕获 IPv6 且不允许绕过 VPN：否则绑定应用的 v6 流量会直连泄漏。
-        val isolationActive =
-            AppBindingStore.load(vpnService.filesDir).any { it.enabled }
+        val boundPackages =
+            AppBindingStore.load(vpnService.filesDir)
+                .filter { it.enabled }
+                .map { it.packageName }
+                .toSet()
+        val isolationActive = boundPackages.isNotEmpty()
         val ipv6Enabled = store.allowIpv6 || isolationActive
         val device =
             with(vpnService.Builder()) {
@@ -73,7 +77,7 @@ class VpnTunTransport(
                 }
 
                 configureRoutes(explicitRouteExcludes, ipv6Enabled)
-                configurePerAppRouting()
+                configurePerAppRouting(boundPackages)
 
                 setBlocking(false)
                 setMtu(TUN_MTU)
@@ -202,30 +206,35 @@ class VpnTunTransport(
     }
 
     /**
-     * Per-app routing based solely on UI access control settings. Config-level
-     * `tun.include-package` / `tun.exclude-package` are intentionally ignored here;
-     * only the user's selections from the access control screen take effect.
+     * Per-app routing based on UI access control settings, with one override: app-isolation
+     * bound packages are always captured. A binding is an explicit "this app must never leave
+     * except through its node" decision, so access control must not silently exclude the app
+     * from the VPN and turn the binding into a direct-connection leak. Config-level
+     * `tun.include-package` / `tun.exclude-package` remain ignored here.
      */
-    private fun VpnService.Builder.configurePerAppRouting() {
+    private fun VpnService.Builder.configurePerAppRouting(boundPackages: Set<String>) {
         startupLogStore.append(
             "LOCAL_TUN per-app routing: ui mode=${store.accessControlMode}" +
-                " packages=${store.accessControlPackages.size}"
+                " packages=${store.accessControlPackages.size}" +
+                " bound=${boundPackages.size}"
         )
         when (store.accessControlMode) {
             AccessControlMode.AcceptSelected -> {
-                (store.accessControlPackages + vpnService.packageName).forEach {
+                (store.accessControlPackages + vpnService.packageName + boundPackages).forEach {
                     runCatching { addAllowedApplication(it) }
                 }
             }
             AccessControlMode.RejectSelected -> {
-                (store.accessControlPackages - vpnService.packageName).forEach {
+                (store.accessControlPackages - vpnService.packageName - boundPackages).forEach {
                     runCatching { addDisallowedApplication(it) }
                 }
             }
             AccessControlMode.AcceptAll -> Unit
-            // RejectAll: only allow the VPN service itself; no other app routes through VPN.
+            // RejectAll: only the VPN service itself and isolation-bound apps route through VPN.
             AccessControlMode.RejectAll -> {
-                addAllowedApplication(vpnService.packageName)
+                (boundPackages + vpnService.packageName).forEach {
+                    runCatching { addAllowedApplication(it) }
+                }
             }
         }
     }

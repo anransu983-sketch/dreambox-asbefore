@@ -26,6 +26,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.runtime.service.config.AccessControlMode
 import com.suanran.dreambox.runtime.service.config.ServiceStore
 
@@ -46,7 +47,13 @@ internal class RootTunPackageResolver(
 
     fun resolve(): Result {
         val selectedPackages = store.accessControlPackages
-        val packageUidLookup = resolvePackageUidLookup(selectedPackages)
+        // Isolation-bound apps are always captured, mirroring the VpnService path.
+        val boundPackages =
+            AppBindingStore.load(context.filesDir)
+                .filter { it.enabled }
+                .map { it.packageName }
+                .toSet()
+        val packageUidLookup = resolvePackageUidLookup(selectedPackages + boundPackages)
         val packageUidMap = packageUidLookup.packageUidMap
         val allAppUid =
             packageUidMap.values
@@ -63,20 +70,29 @@ internal class RootTunPackageResolver(
                 .filterNot { it == context.applicationInfo.uid }
                 .toSortedSet()
 
+        val boundUid =
+            boundPackages
+                .asSequence()
+                .mapNotNull(packageUidMap::get)
+                .filter { it >= APP_UID_MIN }
+                .filterNot { it == context.applicationInfo.uid }
+                .toSortedSet()
+
         val missingPackages = selectedPackages.filterNot(packageUidMap::containsKey).toSortedSet()
 
         val includeUid =
             when (store.accessControlMode) {
                 AccessControlMode.AcceptAll -> allAppUid
-                AccessControlMode.AcceptSelected -> selectedUid
+                AccessControlMode.AcceptSelected -> selectedUid + boundUid
                 AccessControlMode.RejectSelected -> {
                     check(packageUidLookup.hasFullPackageAccess) {
                         "App list permission is required to compute all application UIDs"
                     }
-                    allAppUid - selectedUid
+                    allAppUid - (selectedUid - boundUid)
                 }
-                // Whitelist only ourselves ⇒ no other app is ever routed into the tun.
-                AccessControlMode.RejectAll -> listOf(context.applicationInfo.uid)
+                // Whitelist ourselves plus isolation-bound apps; nothing else enters the tun.
+                AccessControlMode.RejectAll ->
+                    (listOf(context.applicationInfo.uid) + boundUid).distinct().sorted()
             }.toList()
 
         if (store.accessControlMode == AccessControlMode.AcceptAll) {
@@ -101,10 +117,11 @@ internal class RootTunPackageResolver(
                     packageUidMap = resolveSelectedPackageUidMap(selectedPackages),
                     hasFullPackageAccess = false,
                 )
-            // RejectAll only needs the app's own UID; no full package scan required.
+            // RejectAll needs our own UID plus any isolation-bound UIDs; no full scan required.
             AccessControlMode.RejectAll ->
                 PackageUidLookup(
-                    packageUidMap = resolveSelectedPackageUidMap(setOf(context.packageName)),
+                    packageUidMap =
+                        resolveSelectedPackageUidMap(selectedPackages + context.packageName),
                     hasFullPackageAccess = false,
                 )
         }

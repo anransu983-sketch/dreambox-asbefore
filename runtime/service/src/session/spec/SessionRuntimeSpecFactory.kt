@@ -28,6 +28,7 @@ import com.suanran.dreambox.core.model.OverrideSpec
 import com.suanran.dreambox.core.model.profile.Imported
 import com.suanran.dreambox.core.model.tunnel.RunMode
 import com.suanran.dreambox.core.model.tunnel.TunConfig
+import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.runtime.api.contract.RuntimeOwner
 import com.suanran.dreambox.runtime.api.session.RuntimeSpec
 import com.suanran.dreambox.runtime.service.config.AccessControlMode
@@ -205,7 +206,7 @@ class SessionRuntimeSpecFactory(
             AccessControlMode.AcceptAll -> EbpfUidPolicy(mode = 0, uids = emptyList())
             AccessControlMode.AcceptSelected -> EbpfUidPolicy(mode = 1, uids = access.includeUid)
             AccessControlMode.RejectSelected -> EbpfUidPolicy(mode = 2, uids = access.excludeUid)
-            AccessControlMode.RejectAll -> EbpfUidPolicy(mode = 1, uids = listOf(context.applicationInfo.uid))
+            AccessControlMode.RejectAll -> EbpfUidPolicy(mode = 1, uids = access.includeUid)
         }
     }
 
@@ -244,13 +245,28 @@ class SessionRuntimeSpecFactory(
                 .filter { it != self }
                 .distinct()
                 .sorted()
+        // Isolation-bound apps are always captured: access control must not exclude a bound
+        // app from the tun and silently turn its binding into a direct-connection leak.
+        val boundUid =
+            AppBindingStore.load(context.filesDir)
+                .filter { it.enabled }
+                .mapNotNull { resolvePackageUid(it.packageName) }
+                .filter { it != self }
+                .distinct()
+                .sorted()
         val allUsers = resolveIncludeAndroidUsers()
         return when (store.accessControlMode) {
             AccessControlMode.AcceptAll -> TunAccessControl(includeAndroidUser = allUsers)
-            AccessControlMode.AcceptSelected -> TunAccessControl(includeUid = selectedUid)
-            AccessControlMode.RejectSelected -> TunAccessControl(excludeUid = selectedUid, includeAndroidUser = allUsers)
-            // Whitelist only ourselves ⇒ no other app is ever routed into the tun.
-            AccessControlMode.RejectAll -> TunAccessControl(includeUid = listOf(self))
+            AccessControlMode.AcceptSelected ->
+                TunAccessControl(includeUid = (selectedUid + boundUid).distinct().sorted())
+            AccessControlMode.RejectSelected ->
+                TunAccessControl(
+                    excludeUid = selectedUid.filterNot { it in boundUid },
+                    includeAndroidUser = allUsers,
+                )
+            // Whitelist ourselves plus isolation-bound apps; no other app is routed into the tun.
+            AccessControlMode.RejectAll ->
+                TunAccessControl(includeUid = (listOf(self) + boundUid).distinct().sorted())
         }
     }
 

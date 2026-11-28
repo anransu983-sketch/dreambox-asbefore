@@ -787,19 +787,10 @@ class ProxyViewModel(
     }
 
     /**
-     * 接入控制会让绑定失效时的提醒文案：应用根本不进 VPN 时，隔离规则永远匹配不到它。
-     * 返回 null 表示当前接入控制下该应用会进 VPN。
+     * 绑定应用会被运行时强制纳入 VPN 捕获（见 VpnTunTransport / RootTun 的 per-app 路由），
+     * 接入控制排除不了它，因此不再有「接入控制让隔离失效」的提醒。
      */
-    fun bindingBypassWarning(packageName: String): String? {
-        val packages = networkSettings.accessControlPackages.value
-        return when (networkSettings.accessControlMode.value) {
-            AccessControlMode.ALLOW_ALL -> null
-            AccessControlMode.ALLOW_SPECIFIC ->
-                if (packageName in packages) null else "接入控制未包含此应用，隔离不生效"
-            AccessControlMode.DENY_SPECIFIC ->
-                if (packageName in packages) "接入控制已排除此应用，隔离不生效" else null
-        }
-    }
+    fun bindingBypassWarning(packageName: String): String? = null
 
     private suspend fun reloadAppBindings() {
         _appBindings.value =

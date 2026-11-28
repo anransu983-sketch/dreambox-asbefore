@@ -39,6 +39,7 @@ import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.runtime.api.constants.Components
 import com.suanran.dreambox.runtime.service.R
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import timber.log.Timber
 
 /**
@@ -138,11 +139,34 @@ class IsolationGuardService : VpnService() {
             Thread(
                     {
                         runCatching {
-                            FileInputStream(fd.fileDescriptor).use { input ->
+                            val input = FileInputStream(fd.fileDescriptor)
+                            val output = FileOutputStream(fd.fileDescriptor)
+                            try {
                                 val buffer = ByteArray(32767)
-                                while (input.read(buffer) >= 0) {
-                                    // Discard: bound apps stay offline by design.
+                                while (true) {
+                                    val length = input.read(buffer)
+                                    if (length < 0) break
+                                    if (length == 0) continue
+                                    // Fast-fail instead of silent blackhole: answer TCP with
+                                    // RST and UDP with ICMP port-unreachable so bound apps
+                                    // stop at once instead of hanging and retrying.
+                                    val response =
+                                        runCatching {
+                                                GuardPacketResponder.respond(buffer, length)
+                                            }
+                                            .getOrNull()
+                                    if (response != null) {
+                                        runCatching {
+                                            synchronized(output) {
+                                                output.write(response)
+                                                output.flush()
+                                            }
+                                        }
+                                    }
                                 }
+                            } finally {
+                                runCatching { output.close() }
+                                runCatching { input.close() }
                             }
                         }
                     },
@@ -237,4 +261,226 @@ class IsolationGuardService : VpnService() {
         fun component(context: Context): ComponentName =
             ComponentName(context.packageName, SERVICE_CLASS_NAME)
     }
+}
+
+/**
+ * Builds fast-fail responses for packets arriving at the guard TUN: TCP segments get a RST,
+ * UDP datagrams get an ICMP port-unreachable. Bound apps therefore see an immediate
+ * connection failure instead of hanging on a silent blackhole and retrying. Anything else
+ * (ICMP, extension headers, malformed packets) is dropped silently.
+ */
+private object GuardPacketResponder {
+
+    fun respond(packet: ByteArray, length: Int): ByteArray? {
+        if (length < 1) return null
+        return when ((packet[0].toInt() ushr 4) and 0xF) {
+            4 -> respondIpv4(packet, length)
+            6 -> respondIpv6(packet, length)
+            else -> null
+        }
+    }
+
+    private fun respondIpv4(packet: ByteArray, length: Int): ByteArray? {
+        if (length < 20) return null
+        val ihl = (packet[0].toInt() and 0xF) * 4
+        if (ihl < 20 || length < ihl) return null
+        val totalLength = u16(packet, 2)
+        val effective = if (totalLength in ihl..length) totalLength else length
+        val src = packet.copyOfRange(12, 16)
+        val dst = packet.copyOfRange(16, 20)
+        return when (packet[9].toInt() and 0xFF) {
+            6 -> tcpRstIpv4(packet, effective, ihl, src, dst)
+            17 -> icmpUnreachableIpv4(packet, effective, ihl, src, dst)
+            else -> null
+        }
+    }
+
+    private fun tcpRstIpv4(
+        packet: ByteArray,
+        effective: Int,
+        ihl: Int,
+        src: ByteArray,
+        dst: ByteArray,
+    ): ByteArray? {
+        if (effective < ihl + 20) return null
+        val flags = packet[ihl + 13].toInt() and 0xFF
+        if (flags and 0x04 != 0) return null
+        val tcpHeaderLen = ((packet[ihl + 12].toInt() ushr 4) and 0xF) * 4
+        if (tcpHeaderLen < 20 || effective < ihl + tcpHeaderLen) return null
+        val payloadLen = effective - ihl - tcpHeaderLen
+        val segLen =
+            payloadLen +
+                (if (flags and 0x02 != 0) 1 else 0) +
+                (if (flags and 0x01 != 0) 1 else 0)
+        val out = ByteArray(40)
+        out[0] = 0x45
+        put16(out, 2, 40)
+        put16(out, 6, 0x4000)
+        out[8] = 64
+        out[9] = 6
+        System.arraycopy(dst, 0, out, 12, 4)
+        System.arraycopy(src, 0, out, 16, 4)
+        put16(out, 10, checksum(out, 0, 20))
+        put16(out, 20, u16(packet, ihl + 2))
+        put16(out, 22, u16(packet, ihl))
+        if (flags and 0x10 != 0) {
+            put32(out, 24, u32(packet, ihl + 8))
+            out[33] = 0x04
+        } else {
+            put32(out, 28, u32(packet, ihl + 4) + segLen)
+            out[33] = 0x14
+        }
+        out[32] = (5 shl 4).toByte()
+        val sum = sumWords(out, 12, 8) + 6 + 20 + sumWords(out, 20, 20)
+        put16(out, 36, foldComplement(sum))
+        return out
+    }
+
+    private fun icmpUnreachableIpv4(
+        packet: ByteArray,
+        effective: Int,
+        ihl: Int,
+        src: ByteArray,
+        dst: ByteArray,
+    ): ByteArray? {
+        if (effective < ihl + 8) return null
+        val quoteLen = minOf(effective, ihl + 8)
+        val icmpLen = 8 + quoteLen
+        val out = ByteArray(20 + icmpLen)
+        out[0] = 0x45
+        put16(out, 2, out.size)
+        put16(out, 6, 0x4000)
+        out[8] = 64
+        out[9] = 1
+        System.arraycopy(dst, 0, out, 12, 4)
+        System.arraycopy(src, 0, out, 16, 4)
+        put16(out, 10, checksum(out, 0, 20))
+        out[20] = 3
+        out[21] = 3
+        System.arraycopy(packet, 0, out, 28, quoteLen)
+        put16(out, 22, checksum(out, 20, icmpLen))
+        return out
+    }
+
+    private fun respondIpv6(packet: ByteArray, length: Int): ByteArray? {
+        if (length < 40) return null
+        val payloadLen = u16(packet, 4)
+        val effective = if (payloadLen > 0) minOf(length, 40 + payloadLen) else length
+        if (effective < 40) return null
+        val src = packet.copyOfRange(8, 24)
+        val dst = packet.copyOfRange(24, 40)
+        return when (packet[6].toInt() and 0xFF) {
+            6 -> tcpRstIpv6(packet, effective, src, dst)
+            17 -> icmpUnreachableIpv6(packet, effective, src, dst)
+            else -> null
+        }
+    }
+
+    private fun tcpRstIpv6(
+        packet: ByteArray,
+        effective: Int,
+        src: ByteArray,
+        dst: ByteArray,
+    ): ByteArray? {
+        if (effective < 60) return null
+        val flags = packet[53].toInt() and 0xFF
+        if (flags and 0x04 != 0) return null
+        val tcpHeaderLen = ((packet[52].toInt() ushr 4) and 0xF) * 4
+        if (tcpHeaderLen < 20 || effective < 40 + tcpHeaderLen) return null
+        val payloadLen = effective - 40 - tcpHeaderLen
+        val segLen =
+            payloadLen +
+                (if (flags and 0x02 != 0) 1 else 0) +
+                (if (flags and 0x01 != 0) 1 else 0)
+        val out = ByteArray(60)
+        out[0] = 0x60
+        put16(out, 4, 20)
+        out[6] = 6
+        out[7] = 64
+        System.arraycopy(dst, 0, out, 8, 16)
+        System.arraycopy(src, 0, out, 24, 16)
+        put16(out, 40, u16(packet, 42))
+        put16(out, 42, u16(packet, 40))
+        if (flags and 0x10 != 0) {
+            put32(out, 44, u32(packet, 48))
+            out[53] = 0x04
+        } else {
+            put32(out, 48, u32(packet, 44) + segLen)
+            out[53] = 0x14
+        }
+        out[52] = (5 shl 4).toByte()
+        val sum = sumWords(out, 8, 32) + 20 + 6 + sumWords(out, 40, 20)
+        put16(out, 56, foldComplement(sum))
+        return out
+    }
+
+    private fun icmpUnreachableIpv6(
+        packet: ByteArray,
+        effective: Int,
+        src: ByteArray,
+        dst: ByteArray,
+    ): ByteArray? {
+        if (effective < 48) return null
+        val quoteLen = minOf(effective, 48)
+        val icmpLen = 8 + quoteLen
+        val out = ByteArray(40 + icmpLen)
+        out[0] = 0x60
+        put16(out, 4, icmpLen)
+        out[6] = 58
+        out[7] = 64
+        System.arraycopy(dst, 0, out, 8, 16)
+        System.arraycopy(src, 0, out, 24, 16)
+        out[40] = 1
+        out[41] = 4
+        System.arraycopy(packet, 0, out, 48, quoteLen)
+        val sum = sumWords(out, 8, 32) + icmpLen + 58 + sumWords(out, 40, icmpLen)
+        put16(out, 42, foldComplement(sum))
+        return out
+    }
+
+    private fun u16(bytes: ByteArray, offset: Int): Int =
+        ((bytes[offset].toInt() and 0xFF) shl 8) or (bytes[offset + 1].toInt() and 0xFF)
+
+    private fun u32(bytes: ByteArray, offset: Int): Long =
+        ((bytes[offset].toLong() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toLong() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toLong() and 0xFF) shl 8) or
+            (bytes[offset + 3].toLong() and 0xFF)
+
+    private fun put16(bytes: ByteArray, offset: Int, value: Int) {
+        bytes[offset] = (value ushr 8).toByte()
+        bytes[offset + 1] = value.toByte()
+    }
+
+    private fun put32(bytes: ByteArray, offset: Int, value: Long) {
+        bytes[offset] = (value ushr 24).toByte()
+        bytes[offset + 1] = (value ushr 16).toByte()
+        bytes[offset + 2] = (value ushr 8).toByte()
+        bytes[offset + 3] = value.toByte()
+    }
+
+    private fun sumWords(bytes: ByteArray, offset: Int, length: Int): Long {
+        var sum = 0L
+        var index = offset
+        val end = offset + length
+        while (index + 1 < end) {
+            sum += u16(bytes, index)
+            index += 2
+        }
+        if (index < end) {
+            sum += (bytes[index].toInt() and 0xFF) shl 8
+        }
+        return sum
+    }
+
+    private fun foldComplement(initial: Long): Int {
+        var sum = initial
+        while (sum ushr 16 != 0L) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        return (sum.inv() and 0xFFFF).toInt()
+    }
+
+    private fun checksum(bytes: ByteArray, offset: Int, length: Int): Int =
+        foldComplement(sumWords(bytes, offset, length))
 }
