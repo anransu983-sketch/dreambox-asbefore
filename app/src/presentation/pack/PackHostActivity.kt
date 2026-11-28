@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.JsResult
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -144,6 +145,31 @@ class PackHostActivity : Activity() {
 
     private fun handleBack() {
         if (::webView.isInitialized && webView.canGoBack()) webView.goBack() else finish()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!::webView.isInitialized) return
+        // 切到别的软件再回来时，WebView 的合成面可能已丢；只靠页面 resize 不会重绘
+        // （尺寸没变时 xterm 画布会停在白屏）。回前台主动恢复并通知包页面刷新。
+        webView.onResume()
+        webView.requestLayout()
+        webView.invalidate()
+        webView.post {
+            if (!::webView.isInitialized) return@post
+            webView.evaluateJavascript("window.__packResume && window.__packResume();", null)
+            webView.invalidate()
+        }
+        webView.postDelayed({
+            if (!::webView.isInitialized) return@postDelayed
+            webView.evaluateJavascript("window.__packResume && window.__packResume();", null)
+            webView.invalidate()
+        }, 160)
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) webView.onPause()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -1157,6 +1183,18 @@ class PackHostActivity : Activity() {
     // ── 本地资源服务 ─────────────────────────────────────────
 
     inner class PackWebViewClient : WebViewClient() {
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            // 渲染进程被系统回收后旧 WebView 不能再用；重建宿主页面，避免停在白屏。
+            if (view == webView) {
+                runCatching {
+                    webView.removeJavascriptInterface("androidBridge")
+                    webView.destroy()
+                }
+                recreate()
+            }
+            return true
+        }
+
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val uri = request.url
             if (uri.host != "pack.local") return null

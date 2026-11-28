@@ -1136,11 +1136,22 @@
       if (term) term.focus();
     });
   });
-  window.addEventListener('resize', function () {
-    if (term && fitAddon && !$('view-term').classList.contains('hidden')) {
+  function refreshTerminal() {
+    if (!term || !fitAddon || $('view-term').classList.contains('hidden')) return;
+    function redraw() {
       try { fitAddon.fit(); } catch (e) {}
+      try { if (term && term.refresh) term.refresh(0, Math.max(0, term.rows - 1)); } catch (e) {}
     }
+    requestAnimationFrame(redraw);
+    setTimeout(redraw, 180);
+  }
+  window.__packResume = refreshTerminal;
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) refreshTerminal();
   });
+  window.addEventListener('pageshow', refreshTerminal);
+  window.addEventListener('focus', refreshTerminal);
+  window.addEventListener('resize', refreshTerminal);
 
   // ── 迁移备份 ─────────────────────────────────────
   function setMigTab(which) {
