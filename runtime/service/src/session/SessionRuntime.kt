@@ -36,6 +36,8 @@ import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyGroup
 import com.suanran.dreambox.core.model.proxy.ProxySort
 import com.suanran.dreambox.core.model.tunnel.TunnelState
+import com.suanran.dreambox.core.util.AppBindingStore
+import com.suanran.dreambox.core.util.EnvironmentProbe
 import com.suanran.dreambox.core.util.TrafficPushHub
 import com.suanran.dreambox.runtime.api.contract.RuntimeOwner
 import com.suanran.dreambox.runtime.api.contract.RuntimePhase
@@ -59,14 +61,21 @@ import com.suanran.dreambox.runtime.service.session.transport.RuntimeTransport
 import java.util.TimeZone
 import java.util.UUID
 import kotlin.math.min
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import timber.log.Timber
@@ -91,6 +100,10 @@ class SessionRuntime(
     @Volatile private var currentSnapshot: RuntimeSnapshot = RuntimeSnapshot(targetMode = host.mode.toRuntimeTargetMode())
     private var networkObserver: ServiceNetworkObserver? = null
     private var timeZoneReceiver: BroadcastReceiver? = null
+    private var environmentGuardJob: Job? = null
+
+    /** Last ASN seen per resolved IP, so the guard only hits the ASN lookup when an IP changes. */
+    private val environmentAsnCache = mutableMapOf<String, String>()
     private val queryCache = SessionRuntimeQueryCache()
     private val telemetry =
         SessionRuntimeTelemetry(host = host, scope = scope) { ready ->
@@ -682,15 +695,100 @@ class SessionRuntime(
             )
             timeZoneReceiver = receiver
         }
+        if (environmentGuardJob == null) {
+            environmentGuardJob =
+                scope.launch {
+                    delay(ENVIRONMENT_GUARD_INITIAL_DELAY_MS)
+                    while (isActive) {
+                        runCatching { checkEnvironmentGuards() }
+                            .onFailure { error ->
+                                if (error is CancellationException) throw error
+                                Timber.w(error, "environment guard check failed")
+                            }
+                        delay(ENVIRONMENT_GUARD_INTERVAL_MS)
+                    }
+                }
+        }
     }
 
     private fun stopObservers() {
+        runCatching { environmentGuardJob?.cancel() }
+        environmentGuardJob = null
         runCatching { networkObserver?.stop() }
         networkObserver = null
         timeZoneReceiver?.let { receiver ->
             runCatching { host.context.appContextOrSelf.unregisterReceiver(receiver) }
         }
         timeZoneReceiver = null
+    }
+
+    /**
+     * App isolation environment guard: for every enabled binding with a captured baseline,
+     * re-resolve the bound node's endpoint host and compare IP/ASN against the baseline. Any
+     * drift trips the guard — the binding is persisted as tripped, its live connections are
+     * closed at once, and the config reloads with the binding compiled to REJECT — so the bound
+     * app stops the moment its environment changes instead of continuing on a new IP/operator.
+     * Probe failures (offline, DNS hiccup) keep the previous state and never trip the guard.
+     */
+    private suspend fun checkEnvironmentGuards() {
+        val spec = currentSpec ?: return
+        if (currentSnapshot.phase != RuntimePhase.Running) return
+        val filesDir = host.context.appContextOrSelf.filesDir
+        val allBindings = AppBindingStore.load(filesDir)
+        val guarded =
+            allBindings.filter { it.enabled && !it.guardTripped && it.baselineIp.isNotBlank() }
+        if (guarded.isEmpty()) return
+        val trippedPackages = mutableSetOf<String>()
+        val updatedByPackage = mutableMapOf<String, com.suanran.dreambox.core.util.AppBinding>()
+        for (binding in guarded) {
+            val hostName = binding.baselineEndpoint.substringBefore('|')
+            if (hostName.isBlank()) continue
+            val ip =
+                withContext(Dispatchers.IO) { EnvironmentProbe.resolveHostIp(hostName) }
+                    ?: continue
+            val asn =
+                environmentAsnCache[ip]
+                    ?: withContext(Dispatchers.IO) { EnvironmentProbe.lookupAsn(ip) }
+                        .also { if (it.isNotBlank()) environmentAsnCache[ip] = it }
+            val ipChanged = ip != binding.baselineIp
+            val asnChanged =
+                asn.isNotBlank() && binding.baselineAsn.isNotBlank() && asn != binding.baselineAsn
+            if (ipChanged || asnChanged) {
+                trippedPackages += binding.packageName
+                updatedByPackage[binding.packageName] =
+                    binding.copy(guardTripped = true, observedIp = ip, observedAsn = asn)
+                startupLog(
+                    spec,
+                    "environment guard tripped: ${binding.packageName} " +
+                        "${binding.baselineIp}/${binding.baselineAsn} -> $ip/$asn",
+                )
+            }
+        }
+        if (trippedPackages.isEmpty()) return
+        AppBindingStore.save(
+            filesDir,
+            allBindings.map { updatedByPackage[it.packageName] ?: it },
+        )
+        AppBindingOverride.materialize(filesDir, File(spec.profileDir))
+        closeBoundConnections(trippedPackages)
+        reload(spec)
+        closeBoundConnections(trippedPackages)
+    }
+
+    /** Closes live connections belonging to tripped bindings so the stop is immediate. */
+    private fun closeBoundConnections(packages: Set<String>) {
+        val connections =
+            runCatching { Clash.queryConnections().connections }.getOrDefault(emptyList())
+        for (connection in connections) {
+            val viaBindingGroup = connection.chains.any { it.startsWith("__appbind_") }
+            val process =
+                connection.metadata["process"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val packageName =
+                connection.metadata["packageName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (viaBindingGroup || process in packages || packageName in packages) {
+                runCatching { Clash.closeConnection(connection.id) }
+            }
+        }
     }
 
     private fun notifyCurrentTimeZone() {
@@ -843,6 +941,8 @@ class SessionRuntime(
         // 1.207：0 节点不算就绪后，慢订阅要等更久——30 轮 × 300ms ≈ 9 秒上限。
         private const val PROXY_NODES_READY_MAX_POLLS = 30
         private const val PROXY_NODES_READY_DELAY_MS = 300L
+        private const val ENVIRONMENT_GUARD_INITIAL_DELAY_MS = 20_000L
+        private const val ENVIRONMENT_GUARD_INTERVAL_MS = 60_000L
 
         /** The session instance currently owning the process-wide Go core. */
         @Volatile private var coreOwner: SessionRuntime? = null

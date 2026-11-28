@@ -56,6 +56,9 @@ fun ProxyShellNodeDetail(mainInnerPadding: PaddingValues, onNavigateToProviders:
     val proxyViewModel = koinViewModel<ProxyViewModel>()
     val proxyGroups by proxyViewModel.sortedProxyGroups.collectAsStateWithLifecycle()
     val nodeVisibility by proxyViewModel.nodeVisibility.collectAsStateWithLifecycle()
+    val appBindings by proxyViewModel.appBindings.collectAsStateWithLifecycle()
+    val bindableApps by proxyViewModel.bindableApps.collectAsStateWithLifecycle()
+    val bindableAppsLoading by proxyViewModel.bindableAppsLoading.collectAsStateWithLifecycle()
     val testingGroupNames by proxyViewModel.testingGroupNames.collectAsStateWithLifecycle()
     val testingProxyNames by proxyViewModel.testingProxyNames.collectAsStateWithLifecycle()
     val delayTestProgress by proxyViewModel.delayTestProgress.collectAsStateWithLifecycle()
@@ -173,6 +176,16 @@ fun ProxyShellNodeDetail(mainInnerPadding: PaddingValues, onNavigateToProviders:
                 onHideNode = proxyViewModel::hideNode,
                 onDeleteNode = proxyViewModel::deleteNode,
                 onRestoreNode = proxyViewModel::restoreNode,
+                appBindings = appBindings,
+                bindableApps = bindableApps,
+                bindableAppsLoading = bindableAppsLoading,
+                onEnsureBindableApps = proxyViewModel::ensureBindableAppsLoaded,
+                onSetNodeBindings = proxyViewModel::setNodeBindings,
+                onBindApp = proxyViewModel::bindApp,
+                onUnbindApp = proxyViewModel::unbindApp,
+                onSetBindingEnabled = proxyViewModel::setBindingEnabled,
+                onConfirmBindingEnvironment = proxyViewModel::confirmBindingEnvironment,
+                bindingBypassWarning = proxyViewModel::bindingBypassWarning,
             )
         }
     }

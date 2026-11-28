@@ -36,6 +36,7 @@ import com.suanran.dreambox.runtime.service.config.ServiceStore
 import com.suanran.dreambox.runtime.service.records.ImportedDao
 import com.suanran.dreambox.runtime.service.root.EbpfOverride
 import com.suanran.dreambox.runtime.service.root.RootTunConfigFactory
+import com.suanran.dreambox.runtime.service.session.AppBindingOverride
 import com.suanran.dreambox.runtime.service.session.DelayTuningOverride
 import com.suanran.dreambox.runtime.service.session.GlobalUaOverride
 import com.suanran.dreambox.runtime.service.session.NodeFilterOverride
@@ -66,7 +67,10 @@ class SessionRuntimeSpecFactory(
             }
         val overrideSpecs =
             listOf(delayTuningOverrideSpec(profileDir)) + userOverrides + GlobalUaOverride.materialize(profileDir) +
-                listOfNotNull(NodeFilterOverride.materialize(profileDir))
+                listOfNotNull(
+                    NodeFilterOverride.materialize(profileDir),
+                    AppBindingOverride.materialize(context.filesDir, profileDir),
+                )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
             owner = RuntimeOwner.LocalTun,
@@ -106,7 +110,10 @@ class SessionRuntimeSpecFactory(
             }
         val overrideSpecs =
             listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides + GlobalUaOverride.materialize(profileDir) +
-                listOfNotNull(NodeFilterOverride.materialize(profileDir))
+                listOfNotNull(
+                    NodeFilterOverride.materialize(profileDir),
+                    AppBindingOverride.materialize(context.filesDir, profileDir),
+                )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
             owner = RuntimeOwner.RootTun,
@@ -162,7 +169,10 @@ class SessionRuntimeSpecFactory(
         // eBPF keeps the profile authoritative — skip GlobalUaOverride.
         val overrideSpecs =
             listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides +
-                listOfNotNull(NodeFilterOverride.materialize(profileDir))
+                listOfNotNull(
+                    NodeFilterOverride.materialize(profileDir),
+                    AppBindingOverride.materialize(context.filesDir, profileDir),
+                )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
             owner = RuntimeOwner.RootTun,

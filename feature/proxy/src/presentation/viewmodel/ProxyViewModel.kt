@@ -22,6 +22,8 @@
 package com.suanran.dreambox.feature.proxy.presentation.viewmodel
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import androidx.lifecycle.viewModelScope
 import com.suanran.dreambox.core.contract.AppSettingsReader
 import com.suanran.dreambox.core.contract.ConnectionRepository
@@ -31,11 +33,15 @@ import com.suanran.dreambox.core.contract.ProxyDisplaySettingsReader
 import com.suanran.dreambox.core.contract.ProxyGroupRepository
 import com.suanran.dreambox.core.contract.ProxySelectTimeoutException
 import com.suanran.dreambox.core.importedDir
+import com.suanran.dreambox.core.model.AccessControlMode
 import com.suanran.dreambox.core.model.proxy.DelayTestMode
 import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyDisplayMode
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
 import com.suanran.dreambox.core.model.proxy.ProxySortMode
+import com.suanran.dreambox.core.util.AppBinding
+import com.suanran.dreambox.core.util.AppBindingStore
+import com.suanran.dreambox.core.util.EnvironmentProbe
 import com.suanran.dreambox.core.util.NodeVisibility
 import com.suanran.dreambox.core.util.NodeVisibilityStore
 import com.suanran.dreambox.feature.proxy.domain.ProxyHealthCheckUseCase
@@ -149,6 +155,23 @@ class ProxyViewModel(
     private val _nodeVisibility = MutableStateFlow(NodeVisibility())
     val nodeVisibility: StateFlow<NodeVisibility> = _nodeVisibility.asStateFlow()
 
+    /** 可被隔离绑定的已安装应用（绑定抽屉打开时懒加载）。 */
+    data class BindableApp(
+        val packageName: String,
+        val label: String,
+        val isSystem: Boolean,
+    )
+
+    /** 应用隔离绑定（全局存储，见 AppBindingStore）：绑定的应用只走指定节点，节点不在或不通就断网。 */
+    private val _appBindings = MutableStateFlow<List<AppBinding>>(emptyList())
+    val appBindings: StateFlow<List<AppBinding>> = _appBindings.asStateFlow()
+
+    private val _bindableApps = MutableStateFlow<List<BindableApp>>(emptyList())
+    val bindableApps: StateFlow<List<BindableApp>> = _bindableApps.asStateFlow()
+
+    private val _bindableAppsLoading = MutableStateFlow(false)
+    val bindableAppsLoading: StateFlow<Boolean> = _bindableAppsLoading.asStateFlow()
+
     val proxyGroups: StateFlow<List<ProxyGroupInfo>> =
         combine(
             proxyGroupRepository.proxyGroups,
@@ -199,6 +222,7 @@ class ProxyViewModel(
                 }
                 .collect { reloadNodeVisibility() }
         }
+        viewModelScope.launch { reloadAppBindings() }
     }
 
     val sortedProxyGroups: StateFlow<List<ProxyGroupInfo>> =
@@ -460,6 +484,295 @@ class ProxyViewModel(
     private suspend fun reloadNodeVisibility() {
         val profileDir = resolveActiveProfileDir() ?: return
         _nodeVisibility.value = withContext(Dispatchers.IO) { NodeVisibilityStore.load(profileDir) }
+    }
+
+    /** 绑定抽屉打开时调用：首次加载已安装应用列表，之后复用。 */
+    fun ensureBindableAppsLoaded() {
+        if (_bindableApps.value.isNotEmpty() || _bindableAppsLoading.value) return
+        viewModelScope.launch {
+            _bindableAppsLoading.value = true
+            try {
+                _bindableApps.value = withContext(Dispatchers.IO) { loadBindableApps() }
+            } finally {
+                _bindableAppsLoading.value = false
+            }
+        }
+    }
+
+    private fun loadBindableApps(): List<BindableApp> {
+        val packageManager = appContext.packageManager
+        val apps =
+            runCatching {
+                    packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
+                }
+                .getOrDefault(emptyList<ApplicationInfo>())
+        return apps
+            .filter { it.packageName != appContext.packageName }
+            .map { info ->
+                BindableApp(
+                    packageName = info.packageName,
+                    label =
+                        runCatching { info.loadLabel(packageManager).toString().trim() }
+                            .getOrDefault(info.packageName)
+                            .ifBlank { info.packageName },
+                    isSystem = info.flags and ApplicationInfo.FLAG_SYSTEM != 0,
+                )
+            }
+            .distinctBy { it.packageName }
+            .sortedWith(
+                compareBy<BindableApp> { it.isSystem }
+                    .thenBy { it.label.lowercase() }
+                    .thenBy { it.packageName },
+            )
+    }
+
+    /**
+     * 节点详情里的「绑定应用」保存：[selectedApps] 成为绑定到 [nodeName] 的全部应用；
+     * 原先绑在该节点但这次没勾选的应用解除绑定，勾选了别的应用则改绑到该节点。
+     */
+    fun setNodeBindings(nodeName: String, selectedApps: List<BindableApp>) {
+        viewModelScope.launch {
+            val selectedPackages = selectedApps.map { it.packageName }.toSet()
+            val baseline =
+                if (selectedApps.isEmpty()) Baseline.EMPTY else captureBaseline(nodeName)
+            val updated =
+                withContext(Dispatchers.IO) {
+                    val current = AppBindingStore.load(appContext.filesDir)
+                    val currentByPackage = current.associateBy { it.packageName }
+                    val kept =
+                        current.filter {
+                            it.nodeName != nodeName && it.packageName !in selectedPackages
+                        }
+                    val next =
+                        kept +
+                            selectedApps.map { app ->
+                                val existing = currentByPackage[app.packageName]
+                                if (
+                                    existing != null &&
+                                        existing.nodeName == nodeName &&
+                                        existing.baselineEndpoint.isNotBlank()
+                                ) {
+                                    existing.copy(appLabel = app.label)
+                                } else {
+                                    AppBinding(
+                                        packageName = app.packageName,
+                                        appLabel = app.label,
+                                        nodeName = nodeName,
+                                        enabled = existing?.enabled ?: true,
+                                        baselineEndpoint = baseline.endpoint,
+                                        baselineIp = baseline.ip,
+                                        baselineAsn = baseline.asn,
+                                    )
+                                }
+                            }
+                    AppBindingStore.save(appContext.filesDir, next)
+                    AppBindingStore.load(appContext.filesDir)
+                }
+            _appBindings.value = updated
+            networkSettingsController.requestRestartIfRunning()
+            showMessage(
+                if (selectedApps.isEmpty()) {
+                    "已解除「$nodeName」的全部应用隔离"
+                } else {
+                    "已把 ${selectedApps.size} 个应用隔离到「$nodeName」"
+                },
+            )
+        }
+    }
+
+    /** 总览里添加单条绑定：把 [app] 改绑到 [nodeName]（原绑定被替换）。 */
+    fun bindApp(app: BindableApp, nodeName: String) {
+        viewModelScope.launch {
+            val baseline = captureBaseline(nodeName)
+            val updated =
+                withContext(Dispatchers.IO) {
+                    val current = AppBindingStore.load(appContext.filesDir)
+                    val existing = current.firstOrNull { it.packageName == app.packageName }
+                    val binding =
+                        if (
+                            existing != null &&
+                                existing.nodeName == nodeName &&
+                                existing.baselineEndpoint.isNotBlank()
+                        ) {
+                            existing.copy(appLabel = app.label, enabled = true)
+                        } else {
+                            AppBinding(
+                                packageName = app.packageName,
+                                appLabel = app.label,
+                                nodeName = nodeName,
+                                enabled = true,
+                                baselineEndpoint = baseline.endpoint,
+                                baselineIp = baseline.ip,
+                                baselineAsn = baseline.asn,
+                            )
+                        }
+                    val next = current.filter { it.packageName != app.packageName } + binding
+                    AppBindingStore.save(appContext.filesDir, next)
+                    AppBindingStore.load(appContext.filesDir)
+                }
+            _appBindings.value = updated
+            networkSettingsController.requestRestartIfRunning()
+            showMessage("已把「${app.label}」隔离到「$nodeName」")
+        }
+    }
+
+    fun unbindApp(packageName: String) {
+        viewModelScope.launch {
+            val label =
+                _appBindings.value.firstOrNull { it.packageName == packageName }?.appLabel
+                    ?: packageName
+            val updated =
+                withContext(Dispatchers.IO) {
+                    val next =
+                        AppBindingStore.load(appContext.filesDir)
+                            .filter { it.packageName != packageName }
+                    AppBindingStore.save(appContext.filesDir, next)
+                    AppBindingStore.load(appContext.filesDir)
+                }
+            _appBindings.value = updated
+            networkSettingsController.requestRestartIfRunning()
+            showMessage("已解除「$label」的隔离")
+        }
+    }
+
+    fun setBindingEnabled(packageName: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val updated =
+                withContext(Dispatchers.IO) {
+                    val next =
+                        AppBindingStore.load(appContext.filesDir).map {
+                            if (it.packageName == packageName) it.copy(enabled = enabled) else it
+                        }
+                    AppBindingStore.save(appContext.filesDir, next)
+                    AppBindingStore.load(appContext.filesDir)
+                }
+            _appBindings.value = updated
+            networkSettingsController.requestRestartIfRunning()
+        }
+    }
+
+    /** 环境变化触发断网后，用户确认新环境：以当前端点/IP/ASN 为新基线，恢复隔离。 */
+    fun confirmBindingEnvironment(packageName: String) {
+        viewModelScope.launch {
+            val binding =
+                _appBindings.value.firstOrNull { it.packageName == packageName } ?: return@launch
+            val fresh = captureBaseline(binding.nodeName)
+            val updated =
+                withContext(Dispatchers.IO) {
+                    val next =
+                        AppBindingStore.load(appContext.filesDir).map {
+                            if (it.packageName == packageName) {
+                                it.copy(
+                                    baselineEndpoint =
+                                        fresh.endpoint.ifBlank { it.baselineEndpoint },
+                                    baselineIp = fresh.ip.ifBlank { it.observedIp },
+                                    baselineAsn = fresh.asn.ifBlank { it.observedAsn },
+                                    guardTripped = false,
+                                    observedIp = "",
+                                    observedAsn = "",
+                                )
+                            } else {
+                                it
+                            }
+                        }
+                    AppBindingStore.save(appContext.filesDir, next)
+                    AppBindingStore.load(appContext.filesDir)
+                }
+            _appBindings.value = updated
+            networkSettingsController.requestRestartIfRunning()
+            showMessage("已确认「${binding.appLabel.ifBlank { packageName }}」的新环境")
+        }
+    }
+
+    private data class Baseline(
+        val endpoint: String,
+        val ip: String,
+        val asn: String,
+    ) {
+        companion object {
+            val EMPTY = Baseline("", "", "")
+        }
+    }
+
+    /**
+     * 绑定时抓环境基线：当前配置里该节点的端点指纹（server|port|type）+ 端点解析 IP + 该 IP 的 ASN。
+     * 任一步失败就留空对应字段，守卫只查抓到的部分，不因抓取失败误伤。
+     */
+    private suspend fun captureBaseline(nodeName: String): Baseline {
+        val profileDir = resolveActiveProfileDir() ?: return Baseline.EMPTY
+        return withContext(Dispatchers.IO) {
+            val endpoint = parseNodeEndpoint(profileDir, nodeName) ?: return@withContext Baseline.EMPTY
+            val host = endpoint.substringBefore('|')
+            val ip = EnvironmentProbe.resolveHostIp(host).orEmpty()
+            val asn = if (ip.isBlank()) "" else EnvironmentProbe.lookupAsn(ip)
+            Baseline(endpoint = endpoint, ip = ip, asn = asn)
+        }
+    }
+
+    /**
+     * 从编译后配置（runtime.yaml，缺失时退回 config.yaml）的 proxies 段里读某个节点的
+     * server/port/type，拼成与 AppBindingOverride 里一致的指纹格式。只做行扫描，不引 YAML 库。
+     */
+    private fun parseNodeEndpoint(profileDir: java.io.File, nodeName: String): String? {
+        val configFile =
+            listOf("runtime.yaml", "config.yaml")
+                .map { profileDir.resolve(it) }
+                .firstOrNull { it.isFile }
+                ?: return null
+        val lines = runCatching { configFile.readLines() }.getOrNull() ?: return null
+        var inProxies = false
+        var inTarget = false
+        var server = ""
+        var port = ""
+        var type = ""
+        fun unquote(value: String): String =
+            value.trim().trim('"', '\'').trim()
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (!inProxies) {
+                if (line == "proxies:") inProxies = true
+                continue
+            }
+            // proxies 段结束：回到顶层键。
+            if (rawLine.isNotEmpty() && !rawLine[0].isWhitespace() && !line.startsWith("-")) {
+                break
+            }
+            val nameMatch = Regex("""^-\s+name:\s*(.+)$""").find(line)
+            if (nameMatch != null) {
+                if (inTarget) break
+                inTarget = unquote(nameMatch.groupValues[1]) == nodeName
+                continue
+            }
+            if (!inTarget) continue
+            when {
+                line.startsWith("server:") -> server = unquote(line.removePrefix("server:"))
+                line.startsWith("port:") -> port = unquote(line.removePrefix("port:"))
+                line.startsWith("type:") -> type = unquote(line.removePrefix("type:"))
+            }
+            if (server.isNotBlank() && port.isNotBlank() && type.isNotBlank()) break
+        }
+        if (!inTarget || server.isBlank()) return null
+        return "${server.lowercase()}|$port|${type.lowercase()}"
+    }
+
+    /**
+     * 接入控制会让绑定失效时的提醒文案：应用根本不进 VPN 时，隔离规则永远匹配不到它。
+     * 返回 null 表示当前接入控制下该应用会进 VPN。
+     */
+    fun bindingBypassWarning(packageName: String): String? {
+        val packages = networkSettings.accessControlPackages.value
+        return when (networkSettings.accessControlMode.value) {
+            AccessControlMode.ALLOW_ALL -> null
+            AccessControlMode.ALLOW_SPECIFIC ->
+                if (packageName in packages) null else "接入控制未包含此应用，隔离不生效"
+            AccessControlMode.DENY_SPECIFIC ->
+                if (packageName in packages) "接入控制已排除此应用，隔离不生效" else null
+        }
+    }
+
+    private suspend fun reloadAppBindings() {
+        _appBindings.value =
+            withContext(Dispatchers.IO) { AppBindingStore.load(appContext.filesDir) }
     }
 
     private suspend fun resolveActiveProfileDir(): java.io.File? {

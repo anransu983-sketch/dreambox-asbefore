@@ -93,6 +93,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.suanran.dreambox.core.model.proxy.DelayTestMode
 import com.suanran.dreambox.core.model.proxy.Proxy
+import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.core.model.proxy.ProxyDisplayMode
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
 import com.suanran.dreambox.core.model.proxy.ProxySortMode
@@ -203,6 +204,9 @@ fun ProxyPager(
     val primaryNode by proxyControl.resolvedPrimaryNode.collectAsStateWithLifecycle()
     val proxyGroups by proxyViewModel.sortedProxyGroups.collectAsStateWithLifecycle()
     val nodeVisibility by proxyViewModel.nodeVisibility.collectAsStateWithLifecycle()
+    val appBindings by proxyViewModel.appBindings.collectAsStateWithLifecycle()
+    val bindableApps by proxyViewModel.bindableApps.collectAsStateWithLifecycle()
+    val bindableAppsLoading by proxyViewModel.bindableAppsLoading.collectAsStateWithLifecycle()
     val testingGroupNames by proxyViewModel.testingGroupNames.collectAsStateWithLifecycle()
     val testingProxyNames by proxyViewModel.testingProxyNames.collectAsStateWithLifecycle()
     val delayTestProgress by proxyViewModel.delayTestProgress.collectAsStateWithLifecycle()
@@ -574,6 +578,17 @@ fun ProxyPager(
                             onHideNode = proxyViewModel::hideNode,
                             onDeleteNode = proxyViewModel::deleteNode,
                             onRestoreNode = proxyViewModel::restoreNode,
+                            appBindings = appBindings,
+                            bindableApps = bindableApps,
+                            bindableAppsLoading = bindableAppsLoading,
+                            onEnsureBindableApps = proxyViewModel::ensureBindableAppsLoaded,
+                            onSetNodeBindings = proxyViewModel::setNodeBindings,
+                            onBindApp = proxyViewModel::bindApp,
+                            onUnbindApp = proxyViewModel::unbindApp,
+                            onSetBindingEnabled = proxyViewModel::setBindingEnabled,
+                            onConfirmBindingEnvironment =
+                                proxyViewModel::confirmBindingEnvironment,
+                            bindingBypassWarning = proxyViewModel::bindingBypassWarning,
                         )
                     }
                 }
@@ -869,6 +884,16 @@ internal fun NodeListPage(
     onHideNode: (String) -> Unit = {},
     onDeleteNode: (String) -> Unit = {},
     onRestoreNode: (String) -> Unit = {},
+    appBindings: List<AppBinding> = emptyList(),
+    bindableApps: List<ProxyViewModel.BindableApp> = emptyList(),
+    bindableAppsLoading: Boolean = false,
+    onEnsureBindableApps: () -> Unit = {},
+    onSetNodeBindings: (String, List<ProxyViewModel.BindableApp>) -> Unit = { _, _ -> },
+    onBindApp: (ProxyViewModel.BindableApp, String) -> Unit = { _, _ -> },
+    onUnbindApp: (String) -> Unit = {},
+    onSetBindingEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onConfirmBindingEnvironment: (String) -> Unit = {},
+    bindingBypassWarning: (String) -> String? = { null },
 ) {
     if (group == null) {
         CenteredText(
@@ -896,6 +921,12 @@ internal fun NodeListPage(
     var detailProxy by remember { mutableStateOf<Proxy?>(null) }
     var pendingDeleteProxy by remember { mutableStateOf<Proxy?>(null) }
     var hiddenSheetVisible by remember { mutableStateOf(false) }
+    var bindingsSheetVisible by remember { mutableStateOf(false) }
+    var bindingNodeName by remember { mutableStateOf<String?>(null) }
+    val leafNodes =
+        remember(allGroups) {
+            allGroups.flatMap { it.proxies }.filter { it.isBindableLeaf() }.distinctBy { it.name }
+        }
     // 节点自定义图标（与策略组同一套 CustomIcons 机制，key=node_<md5>）。
     val nodeIconContext = LocalContext.current
     var pendingNodeIconKey by remember { mutableStateOf<String?>(null) }
@@ -969,6 +1000,25 @@ internal fun NodeListPage(
                     top = if (group.chainPath.isNotEmpty()) UiDp.dp10 else UiDp.dp12,
                     bottom = UiDp.dp8,
                 ),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = UiDp.dp12, vertical = UiDp.dp6)
+                .clickable { bindingsSheetVisible = true },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "应用隔离（${appBindings.size}）",
+                style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "管理",
+                style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.primary,
             )
         }
         if (hiddenNodes.isNotEmpty()) {
@@ -1053,6 +1103,16 @@ internal fun NodeListPage(
             detailProxy = null
             pendingDeleteProxy = p
         },
+        boundAppLabels =
+            detailProxy?.let { proxy ->
+                appBindings
+                    .filter { it.nodeName == proxy.name }
+                    .map { it.appLabel.ifBlank { it.packageName } }
+            } ?: emptyList(),
+        onBindApps = { p ->
+            detailProxy = null
+            bindingNodeName = p.name
+        },
     )
     HiddenNodesSheet(
         show = hiddenSheetVisible,
@@ -1061,6 +1121,32 @@ internal fun NodeListPage(
         onRestore = { name ->
             onRestoreNode(name)
             if (hiddenNodes.size <= 1) hiddenSheetVisible = false
+        },
+    )
+    AppBindingsSheet(
+        show = bindingsSheetVisible,
+        bindings = appBindings,
+        apps = bindableApps,
+        appsLoading = bindableAppsLoading,
+        leafNodes = leafNodes,
+        bypassWarning = bindingBypassWarning,
+        onDismiss = { bindingsSheetVisible = false },
+        onEnsureAppsLoaded = onEnsureBindableApps,
+        onBindApp = onBindApp,
+        onUnbindApp = onUnbindApp,
+        onSetBindingEnabled = onSetBindingEnabled,
+        onConfirmEnvironment = onConfirmBindingEnvironment,
+    )
+    NodeBindingSheet(
+        show = bindingNodeName != null,
+        nodeName = bindingNodeName.orEmpty(),
+        apps = bindableApps,
+        appsLoading = bindableAppsLoading,
+        bindings = appBindings,
+        onDismiss = { bindingNodeName = null },
+        onEnsureAppsLoaded = onEnsureBindableApps,
+        onSave = { selectedApps ->
+            bindingNodeName?.let { nodeName -> onSetNodeBindings(nodeName, selectedApps) }
         },
     )
     AppConfirmDialog(
@@ -1211,6 +1297,8 @@ private fun NodeDetailSheet(
     onIconReset: (Proxy) -> Unit,
     onHide: (Proxy) -> Unit = {},
     onDelete: (Proxy) -> Unit = {},
+    boundAppLabels: List<String> = emptyList(),
+    onBindApps: (Proxy) -> Unit = {},
 ) {
     val spacing = LocalSpacing.current
     AppActionBottomSheet(
@@ -1348,6 +1436,27 @@ private fun NodeDetailSheet(
                 }
                 Text(
                     text = "隐藏后可在已隐藏节点里恢复；删除后想恢复只能重新配置。",
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(bottom = spacing.space8),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+                    horizontalArrangement = Arrangement.spacedBy(spacing.space10),
+                ) {
+                    top.yukonga.miuix.kmp.basic.TextButton(
+                        text = "绑定应用",
+                        onClick = { onBindApps(proxy) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Text(
+                    text =
+                        if (boundAppLabels.isEmpty()) {
+                            "未绑定应用。绑定的应用只走此节点，环境一变就断网。"
+                        } else {
+                            "已隔离：${boundAppLabels.joinToString("、")}"
+                        },
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     modifier = Modifier.padding(bottom = spacing.space8),
