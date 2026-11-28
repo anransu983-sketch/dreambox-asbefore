@@ -24,11 +24,13 @@ package com.suanran.dreambox.runtime.service.shizuku
 import android.content.Context
 import com.suanran.dreambox.core.contract.PrivilegedAccessReader
 import com.suanran.dreambox.runtime.service.notification.HyperIsland
+import com.suanran.dreambox.runtime.service.root.RootPackageShell
 
 /** 通过核心契约将 Shizuku / Super Island 状态暴露给设置界面。 */
 object ShizukuAccess : PrivilegedAccessReader {
     override val isSuperIslandSupported: Boolean
         get() = HyperIsland.isSupported()
+    override fun hasRootAccess(): Boolean = RootPackageShell.hasRootAccess()
     override fun isShizukuRunning(): Boolean = ShizukuManager.isRunning()
     override fun hasShizukuPermission(): Boolean = ShizukuManager.hasPermission()
     override fun requestShizukuPermission(callback: (Boolean) -> Unit) = ShizukuManager.requestPermission(callback)

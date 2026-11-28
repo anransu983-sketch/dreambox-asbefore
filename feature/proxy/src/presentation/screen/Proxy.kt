@@ -209,6 +209,7 @@ fun ProxyPager(
         proxyViewModel.appBindingForceStopOnTrip.collectAsStateWithLifecycle()
     val appBindingFreezeOnTrip by
         proxyViewModel.appBindingFreezeOnTrip.collectAsStateWithLifecycle()
+    val appBindingPrivilege by proxyViewModel.appBindingPrivilege.collectAsStateWithLifecycle()
     val bindableApps by proxyViewModel.bindableApps.collectAsStateWithLifecycle()
     val bindableAppsLoading by proxyViewModel.bindableAppsLoading.collectAsStateWithLifecycle()
     val testingGroupNames by proxyViewModel.testingGroupNames.collectAsStateWithLifecycle()
@@ -599,6 +600,11 @@ fun ProxyPager(
                             appBindingFreezeOnTrip = appBindingFreezeOnTrip,
                             onSetAppBindingFreezeOnTrip =
                                 proxyViewModel::setAppBindingFreezeOnTrip,
+                            appBindingPrivilegeChecked = appBindingPrivilege.checked,
+                            appBindingRootGranted = appBindingPrivilege.rootGranted,
+                            appBindingShizukuGranted = appBindingPrivilege.shizukuGranted,
+                            onRefreshAppBindingPrivilege =
+                                proxyViewModel::refreshAppBindingPrivilege,
                         )
                     }
                 }
@@ -908,6 +914,10 @@ internal fun NodeListPage(
     onSetAppBindingForceStopOnTrip: (Boolean) -> Unit = {},
     appBindingFreezeOnTrip: Boolean = false,
     onSetAppBindingFreezeOnTrip: (Boolean) -> Unit = {},
+    appBindingPrivilegeChecked: Boolean = false,
+    appBindingRootGranted: Boolean = false,
+    appBindingShizukuGranted: Boolean = false,
+    onRefreshAppBindingPrivilege: () -> Unit = {},
 ) {
     if (group == null) {
         CenteredText(
@@ -1154,6 +1164,10 @@ internal fun NodeListPage(
         onSetForceStopOnTrip = onSetAppBindingForceStopOnTrip,
         freezeOnTrip = appBindingFreezeOnTrip,
         onSetFreezeOnTrip = onSetAppBindingFreezeOnTrip,
+        privilegeChecked = appBindingPrivilegeChecked,
+        rootGranted = appBindingRootGranted,
+        shizukuGranted = appBindingShizukuGranted,
+        onRefreshPrivilege = onRefreshAppBindingPrivilege,
     )
     NodeBindingSheet(
         show = bindingNodeName != null,

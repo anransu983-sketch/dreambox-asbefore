@@ -50,7 +50,6 @@ import com.suanran.dreambox.runtime.service.ServiceNetworkObserver
 import com.suanran.dreambox.runtime.service.ServicePowerController
 import com.suanran.dreambox.runtime.service.records.SelectionDao
 import com.suanran.dreambox.runtime.service.records.SelectionRestoreExecutor
-import com.suanran.dreambox.runtime.service.shizuku.ShizukuManager
 import com.suanran.dreambox.runtime.service.session.spec.CompiledConfigPipeline
 import com.suanran.dreambox.runtime.service.session.spec.CompiledTunPackages
 import com.suanran.dreambox.runtime.service.session.spec.RuntimeLogChunk
@@ -877,7 +876,7 @@ class SessionRuntime(
                 }
             var cleared = uids.isNotEmpty()
             for (uid in uids) {
-                if (!ShizukuManager.setUidNetworkingBlocked(context, uid, blocked = false)) {
+                if (!IsolationPrivilegedActions.setUidNetworkingBlocked(context, uid, blocked = false)) {
                     cleared = false
                 }
             }
@@ -888,7 +887,7 @@ class SessionRuntime(
             val uids = AppBindingUids.resolveUids(context, binding)
             var blocked = uids.isNotEmpty()
             for (uid in uids) {
-                if (!ShizukuManager.setUidNetworkingBlocked(context, uid, blocked = true)) {
+                if (!IsolationPrivilegedActions.setUidNetworkingBlocked(context, uid, blocked = true)) {
                     blocked = false
                 }
             }
@@ -899,7 +898,7 @@ class SessionRuntime(
                 if (binding.packageName in isolationForceStopped) continue
                 var stopped = false
                 for (userId in AppBindingUids.userIdsOf(binding)) {
-                    if (ShizukuManager.forceStopPackage(context, binding.packageName, userId)) {
+                    if (IsolationPrivilegedActions.forceStopPackage(context, binding.packageName, userId)) {
                         stopped = true
                     }
                 }
@@ -920,7 +919,8 @@ class SessionRuntime(
                     }
                 var standby = false
                 for (userId in AppBindingUids.userIdsOf(binding)) {
-                    if (ShizukuManager.setPackageStandbyRestricted(
+                    if (IsolationPrivilegedActions.setStandbyRestricted(
+                            context,
                             binding.packageName,
                             userId,
                             restricted = true,
@@ -947,7 +947,7 @@ class SessionRuntime(
                     listOf(AppBindingUids.currentUserId())
                 }
             for (userId in userIds) {
-                ShizukuManager.setPackageStandbyRestricted(packageName, userId, restricted = false)
+                IsolationPrivilegedActions.setStandbyRestricted(context, packageName, userId, restricted = false)
             }
             isolationFrozen.remove(packageName)
         }

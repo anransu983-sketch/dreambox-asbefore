@@ -39,7 +39,6 @@ import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.runtime.api.constants.Components
 import com.suanran.dreambox.runtime.service.R
-import com.suanran.dreambox.runtime.service.shizuku.ShizukuManager
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import kotlinx.coroutines.CoroutineScope
@@ -104,7 +103,7 @@ class IsolationGuardService : VpnService() {
                 var blocked = false
                 for (uid in com.suanran.dreambox.runtime.service.session.AppBindingUids
                     .resolveUids(applicationContext, binding)) {
-                    if (ShizukuManager.setUidNetworkingBlocked(
+                    if (com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.setUidNetworkingBlocked(
                             applicationContext,
                             uid,
                             blocked = true,
@@ -119,7 +118,7 @@ class IsolationGuardService : VpnService() {
                 for (binding in bindings) {
                     for (userId in com.suanran.dreambox.runtime.service.session.AppBindingUids
                         .userIdsOf(binding)) {
-                        ShizukuManager.forceStopPackage(
+                        com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.forceStopPackage(
                             applicationContext,
                             binding.packageName,
                             userId,
@@ -135,7 +134,8 @@ class IsolationGuardService : VpnService() {
                     )
                     for (userId in com.suanran.dreambox.runtime.service.session.AppBindingUids
                         .userIdsOf(binding)) {
-                        ShizukuManager.setPackageStandbyRestricted(
+                        com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.setStandbyRestricted(
+                            applicationContext,
                             binding.packageName,
                             userId,
                             restricted = true,
@@ -156,18 +156,24 @@ class IsolationGuardService : VpnService() {
         Thread {
             runBlocking {
                 for (packageName in toClear) {
-                    ShizukuManager.setPackageNetworkingBlocked(
-                        applicationContext,
-                        packageName,
-                        blocked = false,
-                    )
+                    val uid =
+                        runCatching {
+                                packageManager.getPackageUid(packageName, 0)
+                            }
+                            .getOrNull()
+                    if (uid != null) {
+                        com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions
+                            .setUidNetworkingBlocked(applicationContext, uid, blocked = false)
+                    }
                 }
                 for (packageName in toThaw) {
                     com.suanran.dreambox.runtime.service.root.RootFreeze.setFrozen(
                         packageName,
                         frozen = false,
                     )
-                    ShizukuManager.setPackageStandbyRestricted(
+                    com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions
+                        .setStandbyRestricted(
+                        applicationContext,
                         packageName,
                         android.os.Process.myUid() / 100000,
                         restricted = false,

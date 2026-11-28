@@ -107,6 +107,7 @@ fun interface AppShutdownHandler {
  */
 interface PrivilegedAccessReader {
     val isSuperIslandSupported: Boolean
+    fun hasRootAccess(): Boolean
     fun isShizukuRunning(): Boolean
     fun hasShizukuPermission(): Boolean
     fun requestShizukuPermission(callback: (Boolean) -> Unit)

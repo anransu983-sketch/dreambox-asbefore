@@ -74,6 +74,7 @@ class ProxyViewModel(
     private val networkSettings: NetworkSettingsReader,
     private val profileRepository: ProfileRepositoryContract,
     private val networkSettingsController: NetworkSettingsControllerContract,
+    private val privilegedAccess: com.suanran.dreambox.core.contract.PrivilegedAccessReader,
     private val appContext: Context,
 ) :
     ContractStateViewModel<ProxyViewModel.ProxyUiState, ProxyViewModel.ProxyUiEffect>(
@@ -185,6 +186,37 @@ class ProxyViewModel(
     /** 触发时冻结绑定应用（需 root/Shizuku，默认关）。 */
     private val _appBindingFreezeOnTrip = MutableStateFlow(false)
     val appBindingFreezeOnTrip: StateFlow<Boolean> = _appBindingFreezeOnTrip.asStateFlow()
+
+    /** 强隔离特权状态：root / Shizuku 是否已授权，决定强停与冻结开关能不能开。 */
+    data class AppBindingPrivilegeStatus(
+        val rootGranted: Boolean = false,
+        val shizukuGranted: Boolean = false,
+        val checked: Boolean = false,
+    ) {
+        val available: Boolean
+            get() = rootGranted || shizukuGranted
+    }
+
+    private val _appBindingPrivilege = MutableStateFlow(AppBindingPrivilegeStatus())
+    val appBindingPrivilege: StateFlow<AppBindingPrivilegeStatus> =
+        _appBindingPrivilege.asStateFlow()
+
+    /** 打开应用隔离页时重新检测 root / Shizuku 授权状态。 */
+    fun refreshAppBindingPrivilege() {
+        viewModelScope.launch {
+            val status =
+                withContext(Dispatchers.IO) {
+                    AppBindingPrivilegeStatus(
+                        rootGranted = privilegedAccess.hasRootAccess(),
+                        shizukuGranted =
+                            privilegedAccess.isShizukuRunning() &&
+                                privilegedAccess.hasShizukuPermission(),
+                        checked = true,
+                    )
+                }
+            _appBindingPrivilege.value = status
+        }
+    }
 
     private val _bindableApps = MutableStateFlow<List<BindableApp>>(emptyList())
     val bindableApps: StateFlow<List<BindableApp>> = _bindableApps.asStateFlow()
@@ -858,6 +890,9 @@ class ProxyViewModel(
     }
 
     fun setAppBindingForceStopOnTrip(enabled: Boolean) {
+        if (enabled && _appBindingPrivilege.value.checked && !_appBindingPrivilege.value.available) {
+            return
+        }
         _appBindingForceStopOnTrip.value = enabled
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
@@ -867,6 +902,9 @@ class ProxyViewModel(
     }
 
     fun setAppBindingFreezeOnTrip(enabled: Boolean) {
+        if (enabled && _appBindingPrivilege.value.checked && !_appBindingPrivilege.value.available) {
+            return
+        }
         _appBindingFreezeOnTrip.value = enabled
         viewModelScope.launch {
             withContext(Dispatchers.IO) {

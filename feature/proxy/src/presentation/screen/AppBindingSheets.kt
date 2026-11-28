@@ -98,7 +98,12 @@ internal fun AppBindingsSheet(
     onSetForceStopOnTrip: (Boolean) -> Unit = {},
     freezeOnTrip: Boolean = false,
     onSetFreezeOnTrip: (Boolean) -> Unit = {},
+    privilegeChecked: Boolean = false,
+    rootGranted: Boolean = false,
+    shizukuGranted: Boolean = false,
+    onRefreshPrivilege: () -> Unit = {},
 ) {
+    val privilegeAvailable = rootGranted || shizukuGranted
     val spacing = LocalSpacing.current
     var step by remember { mutableStateOf(BindingStep.Overview) }
     var pendingApp by remember { mutableStateOf<ProxyViewModel.BindableApp?>(null) }
@@ -106,6 +111,7 @@ internal fun AppBindingsSheet(
         if (show) {
             step = BindingStep.Overview
             pendingApp = null
+            onRefreshPrivilege()
         }
     }
     AppActionBottomSheet(
@@ -130,6 +136,23 @@ internal fun AppBindingsSheet(
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(bottom = spacing.space8),
                     )
+                    Text(
+                        text =
+                            if (!privilegeChecked) {
+                                "正在检测 root / Shizuku 状态…"
+                            } else {
+                                "强隔离权限：root ${if (rootGranted) "已授权" else "未授权"} · Shizuku ${if (shizukuGranted) "已授权" else "未授权"}" +
+                                    if (privilegeAvailable) "" else "，强停与冻结暂不可用"
+                            },
+                        style = MiuixTheme.textStyles.footnote1,
+                        color =
+                            if (privilegeChecked && !privilegeAvailable) {
+                                MiuixTheme.colorScheme.error
+                            } else {
+                                MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            },
+                        modifier = Modifier.padding(bottom = spacing.space8),
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                         verticalAlignment = Alignment.CenterVertically,
@@ -141,12 +164,16 @@ internal fun AppBindingsSheet(
                                 color = MiuixTheme.colorScheme.onSurface,
                             )
                             Text(
-                                text = "需 Shizuku；环境变化或守护期间直接强停绑定应用",
+                                text = "需 root/Shizuku；环境变化或守护期间直接强停绑定应用",
                                 style = MiuixTheme.textStyles.footnote1,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )
                         }
-                        Switch(checked = forceStopOnTrip, onCheckedChange = onSetForceStopOnTrip)
+                        Switch(
+                            checked = forceStopOnTrip,
+                            onCheckedChange = onSetForceStopOnTrip,
+                            enabled = privilegeAvailable || forceStopOnTrip,
+                        )
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
@@ -164,7 +191,11 @@ internal fun AppBindingsSheet(
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )
                         }
-                        Switch(checked = freezeOnTrip, onCheckedChange = onSetFreezeOnTrip)
+                        Switch(
+                            checked = freezeOnTrip,
+                            onCheckedChange = onSetFreezeOnTrip,
+                            enabled = privilegeAvailable || freezeOnTrip,
+                        )
                     }
                     if (bindings.isEmpty()) {
                         Text(
@@ -193,7 +224,7 @@ internal fun AppBindingsSheet(
                         }
                     }
                     Text(
-                        text = "请保持规则模式；全局/直连模式下隔离不生效。梦盒关闭后隔离守护会让绑定应用保持断网；授权 Shizuku 后还会下系统防火墙规则，梦盒被强停也继续断网（重启或恢复后撤掉）。",
+                        text = "请保持规则模式；全局/直连模式下隔离不生效。梦盒关闭后隔离守护会让绑定应用保持断网；有 root/Shizuku 后还会下系统防火墙规则，梦盒被强停也继续断网（重启或恢复后撤掉）。",
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = spacing.space8, bottom = spacing.space8),
