@@ -89,6 +89,11 @@ internal class RuntimeForegroundController(
                     // 下方的IO协程可能在到达 stopForegroundService() 之前因作用域取消 (cancelAndJoinBlocking) 而被取消。
                     stopForegroundService()
                     scope.launch(Dispatchers.IO) {
+                        // 先拉隔离守护再停主代理：守护接口建立会替换主 TUN，绑定应用全程被捕获，
+                        // 避免主 TUN 先下、守护后起之间出现直连空窗。
+                        if (mode == RunMode.VpnService) {
+                            IsolationGuardService.refresh(service)
+                        }
                         if (isRuntimeInitialized) {
                             // 审计 1.201：此前 runCatching{}.getOrNull() 会把 stop 抛异常的路径静默丢掉，
                             // 只有 Result 失败才处理；现在异常与 Result 失败都记失败并上报。
@@ -110,10 +115,6 @@ internal class RuntimeForegroundController(
                                     Log.e("$logTag runtime stop failed: $error")
                                 }
                             }
-                        }
-                        // 代理关闭后隔离守护接管：绑定应用保持断网，其余应用直连不受影响。
-                        if (mode == RunMode.VpnService) {
-                            IsolationGuardService.refresh(service)
                         }
                         service.stopSelf()
                     }

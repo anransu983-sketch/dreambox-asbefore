@@ -29,6 +29,7 @@ import android.net.VpnService
 import android.os.Build
 import com.suanran.dreambox.core.Clash.startHttp
 import com.suanran.dreambox.core.Clash.startTun
+import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.core.Clash.stopHttp
 import com.suanran.dreambox.core.Clash.stopTun
 import com.suanran.dreambox.core.util.network.parseInetSocketAddress
@@ -56,6 +57,10 @@ class VpnTunTransport(
 
     override fun start(spec: RuntimeSpec) {
         startupLogStore.append("LOCAL_TUN transport start: begin")
+        // 应用隔离启用时强制捕获 IPv6 且不允许绕过 VPN：否则绑定应用的 v6 流量会直连泄漏。
+        val isolationActive =
+            AppBindingStore.load(vpnService.filesDir).any { it.enabled }
+        val ipv6Enabled = store.allowIpv6 || isolationActive
         val device =
             with(vpnService.Builder()) {
                 val explicitRouteExcludes =
@@ -63,18 +68,18 @@ class VpnTunTransport(
                 val hasExplicitRouteExcludes = explicitRouteExcludes.isNotEmpty()
 
                 addAddress(TUN_GATEWAY, TUN_SUBNET_PREFIX)
-                if (store.allowIpv6) {
+                if (ipv6Enabled) {
                     addAddress(TUN_GATEWAY6, TUN_SUBNET_PREFIX6)
                 }
 
-                configureRoutes(explicitRouteExcludes)
+                configureRoutes(explicitRouteExcludes, ipv6Enabled)
                 configurePerAppRouting()
 
                 setBlocking(false)
                 setMtu(TUN_MTU)
                 setSession("FlyCat")
                 addDnsServer(TUN_DNS)
-                if (store.allowIpv6) {
+                if (ipv6Enabled) {
                     addDnsServer(TUN_DNS6)
                 }
                 setConfigureIntent(
@@ -98,7 +103,7 @@ class VpnTunTransport(
 
                 configureHttpProxy(hasExplicitRouteExcludes)
 
-                if (store.allowBypass) {
+                if (store.allowBypass && !isolationActive) {
                     allowBypass()
                 }
 
@@ -107,13 +112,13 @@ class VpnTunTransport(
                     stack = store.tunStackMode,
                     gateway =
                         "$TUN_GATEWAY/$TUN_SUBNET_PREFIX" +
-                            if (store.allowIpv6) ",$TUN_GATEWAY6/$TUN_SUBNET_PREFIX6" else "",
-                    portal = TUN_PORTAL + if (store.allowIpv6) ",$TUN_PORTAL6" else "",
+                            if (ipv6Enabled) ",$TUN_GATEWAY6/$TUN_SUBNET_PREFIX6" else "",
+                    portal = TUN_PORTAL + if (ipv6Enabled) ",$TUN_PORTAL6" else "",
                     dns =
                         if (store.dnsHijacking) {
                             NET_ANY
                         } else {
-                            (TUN_DNS + if (store.allowIpv6) ",$TUN_DNS6" else "")
+                            (TUN_DNS + if (ipv6Enabled) ",$TUN_DNS6" else "")
                         },
                 )
             }
@@ -134,14 +139,17 @@ class VpnTunTransport(
      * Route table: explicit config route excludes win (native excludeRoute on API 33+, computed
      * included routes below), then the private-network bypass list, otherwise route everything.
      */
-    private fun VpnService.Builder.configureRoutes(explicitRouteExcludes: List<String>) {
+    private fun VpnService.Builder.configureRoutes(
+        explicitRouteExcludes: List<String>,
+        ipv6Enabled: Boolean,
+    ) {
         val hasExplicitRouteExcludes = explicitRouteExcludes.isNotEmpty()
         val canUseExcludeRoute = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         val includedRoutes =
             if (hasExplicitRouteExcludes && !canUseExcludeRoute) {
                 buildIncludedRoutesFromExcludedCidrs(
                     cidrs = explicitRouteExcludes,
-                    includeIpv6 = store.allowIpv6,
+                    includeIpv6 = ipv6Enabled,
                 )
             } else {
                 null
@@ -149,7 +157,7 @@ class VpnTunTransport(
 
         if (hasExplicitRouteExcludes && canUseExcludeRoute) {
             addRoute(NET_ANY, 0)
-            if (store.allowIpv6) {
+            if (ipv6Enabled) {
                 addRoute(NET_ANY6, 0)
             }
             explicitRouteExcludes.map(::parseCIDR).forEach {
@@ -158,16 +166,16 @@ class VpnTunTransport(
                 }
             }
             addRoute(TUN_DNS, 32)
-            if (store.allowIpv6) {
+            if (ipv6Enabled) {
                 addRoute(TUN_DNS6, 128)
             }
         } else if (includedRoutes != null) {
             includedRoutes.ipv4.forEach { addRoute(it.ip, it.prefix) }
-            if (store.allowIpv6) {
+            if (ipv6Enabled) {
                 includedRoutes.ipv6.forEach { addRoute(it.ip, it.prefix) }
             }
             addRoute(TUN_DNS, 32)
-            if (store.allowIpv6) {
+            if (ipv6Enabled) {
                 addRoute(TUN_DNS6, 128)
             }
         } else if (store.bypassPrivateNetwork) {
@@ -175,19 +183,19 @@ class VpnTunTransport(
                 .getStringArray(R.array.bypass_private_route)
                 .map(::parseCIDR)
                 .forEach { addRoute(it.ip, it.prefix) }
-            if (store.allowIpv6) {
+            if (ipv6Enabled) {
                 vpnService.resources
                     .getStringArray(R.array.bypass_private_route6)
                     .map(::parseCIDR)
                     .forEach { addRoute(it.ip, it.prefix) }
             }
             addRoute(TUN_DNS, 32)
-            if (store.allowIpv6) {
+            if (ipv6Enabled) {
                 addRoute(TUN_DNS6, 128)
             }
         } else {
             addRoute(NET_ANY, 0)
-            if (store.allowIpv6) {
+            if (ipv6Enabled) {
                 addRoute(NET_ANY6, 0)
             }
         }

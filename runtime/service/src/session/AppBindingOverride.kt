@@ -65,16 +65,22 @@ object AppBindingOverride {
         return OverrideSpec(path = file.absolutePath, ext = "js")
     }
 
+    /** SOCKS probe listener port for the binding at [index] in the enabled, package-sorted list. */
+    fun probePort(index: Int): Int = PROBE_PORT_BASE + index
+
+    private const val PROBE_PORT_BASE = 28190
+
     fun buildScript(bindings: List<AppBinding>): String {
         val bindingsJson =
             JsonArray(
-                bindings.map {
+                bindings.mapIndexed { index, binding ->
                     JsonObject(
                         mapOf(
-                            "packageName" to JsonPrimitive(it.packageName),
-                            "nodeName" to JsonPrimitive(it.nodeName),
-                            "baselineEndpoint" to JsonPrimitive(it.baselineEndpoint),
-                            "guardTripped" to JsonPrimitive(it.guardTripped),
+                            "packageName" to JsonPrimitive(binding.packageName),
+                            "nodeName" to JsonPrimitive(binding.nodeName),
+                            "baselineEndpoint" to JsonPrimitive(binding.baselineEndpoint),
+                            "guardTripped" to JsonPrimitive(binding.guardTripped),
+                            "probePort" to JsonPrimitive(probePort(index)),
                         ),
                     )
                 },
@@ -92,12 +98,49 @@ object AppBindingOverride {
             |      if (p && typeof p.name === "string") proxyByName[p.name] = p;
             |    }
             |  }
+            |  function str(v) {
+            |    return typeof v === "string" ? v.trim().toLowerCase() : "";
+            |  }
             |  function endpointOf(proxy) {
             |    if (!proxy) return "";
-            |    var server = typeof proxy.server === "string" ? proxy.server.trim().toLowerCase() : "";
+            |    var server = str(proxy.server);
             |    var port = proxy.port === undefined || proxy.port === null ? "" : String(proxy.port).trim();
-            |    var type = typeof proxy.type === "string" ? proxy.type.trim().toLowerCase() : "";
-            |    return server + "|" + port + "|" + type;
+            |    var type = str(proxy.type);
+            |    var dialer = str(proxy["dialer-proxy"]);
+            |    var sni = str(proxy.sni) || str(proxy.servername);
+            |    var network = str(proxy.network);
+            |    var wsPath = proxy["ws-opts"] ? str(proxy["ws-opts"].path) : "";
+            |    var realityKey = proxy["reality-opts"] ? str(proxy["reality-opts"]["public-key"]) : "";
+            |    var iface = str(proxy["interface-name"]);
+            |    return [server, port, type, dialer, sni, network, wsPath, realityKey, iface].join("|");
+            |  }
+            |  function legacyEndpointOf(proxy) {
+            |    if (!proxy) return "";
+            |    var port = proxy.port === undefined || proxy.port === null ? "" : String(proxy.port).trim();
+            |    return str(proxy.server) + "|" + port + "|" + str(proxy.type);
+            |  }
+            |  function dialerLeadsDirect(proxy) {
+            |    var dialer = proxy ? str(proxy["dialer-proxy"]) : "";
+            |    if (!dialer) return false;
+            |    if (dialer === "direct") return true;
+            |    var target = null;
+            |    for (var k in proxyByName) {
+            |      if (k.toLowerCase() === dialer) { target = proxyByName[k]; break; }
+            |    }
+            |    if (target) return str(target.type) === "direct";
+            |    var allGroups = Array.isArray(profile["proxy-groups"]) ? profile["proxy-groups"] : [];
+            |    for (var gi = 0; gi < allGroups.length; gi++) {
+            |      var g = allGroups[gi];
+            |      if (!g || str(g.name) !== dialer || !Array.isArray(g.proxies) || !g.proxies.length) continue;
+            |      var allDirect = true;
+            |      for (var pi = 0; pi < g.proxies.length; pi++) {
+            |        var member = proxyByName[g.proxies[pi]];
+            |        var memberType = member ? str(member.type) : str(g.proxies[pi]);
+            |        if (memberType !== "direct") { allDirect = false; break; }
+            |      }
+            |      return allDirect;
+            |    }
+            |    return false;
             |  }
             |  var groups = Array.isArray(profile["proxy-groups"]) ? profile["proxy-groups"] : [];
             |  groups = groups.filter(function (g) {
@@ -117,7 +160,8 @@ object AppBindingOverride {
             |    var proxy = proxyByName[nodeName];
             |    var baseline = typeof bindings[b].baselineEndpoint === "string" ? bindings[b].baselineEndpoint : "";
             |    var environmentOk = !!proxy && !bindings[b].guardTripped &&
-            |      (baseline === "" || endpointOf(proxy) === baseline);
+            |      (baseline === "" || endpointOf(proxy) === baseline || legacyEndpointOf(proxy) === baseline) &&
+            |      !dialerLeadsDirect(proxy);
             |    groups.push({
             |      name: groupName,
             |      type: "select",
@@ -128,6 +172,20 @@ object AppBindingOverride {
             |  }
             |  profile["proxy-groups"] = groups;
             |  profile.rules = bindRules.concat(rules);
+            |  var listeners = Array.isArray(profile.listeners) ? profile.listeners : [];
+            |  listeners = listeners.filter(function (l) {
+            |    return !(l && typeof l.name === "string" && l.name.indexOf("__appbind_probe_") === 0);
+            |  });
+            |  for (var p = 0; p < bindings.length; p++) {
+            |    listeners.push({
+            |      name: "__appbind_probe_" + p,
+            |      type: "socks",
+            |      port: bindings[p].probePort,
+            |      listen: "127.0.0.1",
+            |      proxy: "__appbind_" + p
+            |    });
+            |  }
+            |  profile.listeners = listeners;
             |  return profile;
             |}
             """.trimMargin()

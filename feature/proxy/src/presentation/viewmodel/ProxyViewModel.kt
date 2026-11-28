@@ -675,6 +675,9 @@ class ProxyViewModel(
                                         fresh.endpoint.ifBlank { it.baselineEndpoint },
                                     baselineIp = fresh.ip.ifBlank { it.observedIp },
                                     baselineAsn = fresh.asn.ifBlank { it.observedAsn },
+                                    // 出口基线清空，由监视器下一次成功探针重新采纳。
+                                    baselineExitIp = "",
+                                    baselineExitAsn = "",
                                     guardTripped = false,
                                     observedIp = "",
                                     observedAsn = "",
@@ -734,6 +737,13 @@ class ProxyViewModel(
         var server = ""
         var port = ""
         var type = ""
+        var dialer = ""
+        var sni = ""
+        var servername = ""
+        var network = ""
+        var wsPath = ""
+        var realityKey = ""
+        var iface = ""
         fun unquote(value: String): String =
             value.trim().trim('"', '\'').trim()
         for (rawLine in lines) {
@@ -757,11 +767,23 @@ class ProxyViewModel(
                 line.startsWith("server:") -> server = unquote(line.removePrefix("server:"))
                 line.startsWith("port:") -> port = unquote(line.removePrefix("port:"))
                 line.startsWith("type:") -> type = unquote(line.removePrefix("type:"))
+                line.startsWith("dialer-proxy:") ->
+                    dialer = unquote(line.removePrefix("dialer-proxy:"))
+                line.startsWith("sni:") -> sni = unquote(line.removePrefix("sni:"))
+                line.startsWith("servername:") ->
+                    servername = unquote(line.removePrefix("servername:"))
+                line.startsWith("network:") -> network = unquote(line.removePrefix("network:"))
+                line.startsWith("interface-name:") ->
+                    iface = unquote(line.removePrefix("interface-name:"))
+                line.startsWith("path:") -> wsPath = unquote(line.removePrefix("path:"))
+                line.startsWith("public-key:") ->
+                    realityKey = unquote(line.removePrefix("public-key:"))
             }
-            if (server.isNotBlank() && port.isNotBlank() && type.isNotBlank()) break
         }
         if (!inTarget || server.isBlank()) return null
-        return "${server.lowercase()}|$port|${type.lowercase()}"
+        val effectiveSni = sni.ifBlank { servername }
+        return listOf(server, port, type, dialer, effectiveSni, network, wsPath, realityKey, iface)
+            .joinToString("|") { it.lowercase() }
     }
 
     /**

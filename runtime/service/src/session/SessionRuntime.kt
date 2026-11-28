@@ -735,13 +735,68 @@ class SessionRuntime(
         if (currentSnapshot.phase != RuntimePhase.Running) return
         val filesDir = host.context.appContextOrSelf.filesDir
         val allBindings = AppBindingStore.load(filesDir)
-        val guarded =
-            allBindings.filter { it.enabled && !it.guardTripped && it.baselineIp.isNotBlank() }
-        if (guarded.isEmpty()) return
+        val enabled = allBindings.filter { it.enabled }
+        if (enabled.isEmpty()) return
+        // 隔离只在规则模式下成立：模式被切到全局/直连时立即切回规则模式。
+        val liveMode = runCatching { Clash.queryTunnelState().mode }.getOrNull()
+        if (liveMode != null && liveMode != TunnelState.Mode.Rule) {
+            runCatching { Clash.patchTunnelMode(TunnelState.Mode.Rule) }
+            startupLog(spec, "environment guard restored rule mode")
+        }
         val trippedPackages = mutableSetOf<String>()
         val updatedByPackage = mutableMapOf<String, com.suanran.dreambox.core.util.AppBinding>()
-        for (binding in guarded) {
-            val hostName = binding.baselineEndpoint.substringBefore('|')
+        var baselineAdopted = false
+        for ((index, binding) in enabled.withIndex()) {
+            if (binding.guardTripped) continue
+            var current = binding
+            // 真实出口探针：经绑定节点的探针入站请求 IP 回显，比对落地 IP/ASN。
+            val exitIp =
+                withContext(Dispatchers.IO) {
+                    EnvironmentProbe.probeExitIpViaSocks(AppBindingOverride.probePort(index))
+                }
+            if (exitIp != null) {
+                if (current.baselineExitIp.isBlank()) {
+                    val exitAsn =
+                        withContext(Dispatchers.IO) { EnvironmentProbe.lookupAsn(exitIp) }
+                    current = current.copy(baselineExitIp = exitIp, baselineExitAsn = exitAsn)
+                    updatedByPackage[current.packageName] = current
+                    baselineAdopted = true
+                    startupLog(
+                        spec,
+                        "environment guard adopted exit baseline: ${current.packageName} $exitIp/$exitAsn",
+                    )
+                } else {
+                    val exitAsn =
+                        environmentAsnCache[exitIp]
+                            ?: withContext(Dispatchers.IO) {
+                                    EnvironmentProbe.lookupAsn(exitIp)
+                                }
+                                .also { if (it.isNotBlank()) environmentAsnCache[exitIp] = it }
+                    val exitChanged = exitIp != current.baselineExitIp
+                    val exitAsnChanged =
+                        exitAsn.isNotBlank() &&
+                            current.baselineExitAsn.isNotBlank() &&
+                            exitAsn != current.baselineExitAsn
+                    if (exitChanged || exitAsnChanged) {
+                        trippedPackages += current.packageName
+                        updatedByPackage[current.packageName] =
+                            current.copy(
+                                guardTripped = true,
+                                observedIp = exitIp,
+                                observedAsn = exitAsn,
+                            )
+                        startupLog(
+                            spec,
+                            "environment guard tripped (exit): ${current.packageName} " +
+                                "${current.baselineExitIp}/${current.baselineExitAsn} -> $exitIp/$exitAsn",
+                        )
+                        continue
+                    }
+                }
+            }
+            // 入口端点探针（次级信号）：端点解析 IP/ASN 漂移同样触发。
+            if (current.baselineIp.isBlank()) continue
+            val hostName = current.baselineEndpoint.substringBefore('|')
             if (hostName.isBlank()) continue
             val ip =
                 withContext(Dispatchers.IO) { EnvironmentProbe.resolveHostIp(hostName) }
@@ -750,25 +805,26 @@ class SessionRuntime(
                 environmentAsnCache[ip]
                     ?: withContext(Dispatchers.IO) { EnvironmentProbe.lookupAsn(ip) }
                         .also { if (it.isNotBlank()) environmentAsnCache[ip] = it }
-            val ipChanged = ip != binding.baselineIp
+            val ipChanged = ip != current.baselineIp
             val asnChanged =
-                asn.isNotBlank() && binding.baselineAsn.isNotBlank() && asn != binding.baselineAsn
+                asn.isNotBlank() && current.baselineAsn.isNotBlank() && asn != current.baselineAsn
             if (ipChanged || asnChanged) {
-                trippedPackages += binding.packageName
-                updatedByPackage[binding.packageName] =
-                    binding.copy(guardTripped = true, observedIp = ip, observedAsn = asn)
+                trippedPackages += current.packageName
+                updatedByPackage[current.packageName] =
+                    current.copy(guardTripped = true, observedIp = ip, observedAsn = asn)
                 startupLog(
                     spec,
-                    "environment guard tripped: ${binding.packageName} " +
-                        "${binding.baselineIp}/${binding.baselineAsn} -> $ip/$asn",
+                    "environment guard tripped: ${current.packageName} " +
+                        "${current.baselineIp}/${current.baselineAsn} -> $ip/$asn",
                 )
             }
         }
-        if (trippedPackages.isEmpty()) return
+        if (updatedByPackage.isEmpty()) return
         AppBindingStore.save(
             filesDir,
             allBindings.map { updatedByPackage[it.packageName] ?: it },
         )
+        if (trippedPackages.isEmpty()) return
         AppBindingOverride.materialize(filesDir, File(spec.profileDir))
         closeBoundConnections(trippedPackages)
         reload(spec)

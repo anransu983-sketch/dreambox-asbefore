@@ -81,8 +81,8 @@ object RuntimeServiceLauncher : LocalRuntimeServiceContract {
         StatusProvider.markTunStarting()
         StatusProvider.markRuntimeStarting(mode)
 
-        // 主代理启动前先撤隔离守护，避免两个 VPN 接口互相顶替。
-        IsolationGuardService.stop(appContext)
+        // 不预先撤隔离守护：主 TUN 建立时系统会替换守护接口并触发其 onRevoke 自行停止，
+        // 启动期间绑定应用始终被守护捕获，不出现直连空窗。
 
         val intent =
             Intent(appContext, TunService::class.java).putExtra(EXTRA_REQUEST_SOURCE, source)
@@ -119,8 +119,8 @@ object RuntimeServiceLauncher : LocalRuntimeServiceContract {
     ) {
         val appContext = context.appContextOrSelf
         appContext.sendBroadcast(Intent(clashRequestStopAction).setPackage(appContext.packageName))
-        appContext.stopService(Intent(appContext, TunService::class.java))
-        // 控制器停机路径也会拉起守护；这里再拉一次兜底（重复启动只是刷新接口）。
+        // 先拉守护再停主服务，缩小绑定应用直连空窗（重复启动只是刷新接口）。
         IsolationGuardService.refresh(appContext)
+        appContext.stopService(Intent(appContext, TunService::class.java))
     }
 }

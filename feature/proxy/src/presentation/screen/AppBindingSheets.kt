@@ -323,7 +323,8 @@ private fun BindingOverviewRow(
             ) {
                 Text(
                     text =
-                        "出口 ${binding.baselineIp} ${binding.baselineAsn} → " +
+                        "出口 ${binding.baselineExitIp.ifBlank { binding.baselineIp }} " +
+                            "${binding.baselineExitAsn.ifBlank { binding.baselineAsn }} → " +
                             "${binding.observedIp} ${binding.observedAsn}",
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,

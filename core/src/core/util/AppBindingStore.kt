@@ -50,6 +50,9 @@ data class AppBinding(
     val baselineEndpoint: String = "",
     val baselineIp: String = "",
     val baselineAsn: String = "",
+    /** 真实出口基线（经绑定节点探针测得）；为空时由监视器首次成功探针时采纳。 */
+    val baselineExitIp: String = "",
+    val baselineExitAsn: String = "",
     /** True once the environment drifted from the baseline; the binding compiles to REJECT until the user confirms the new environment. */
     val guardTripped: Boolean = false,
     val observedIp: String = "",

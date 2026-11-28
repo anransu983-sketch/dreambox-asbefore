@@ -21,8 +21,11 @@
 
 package com.suanran.dreambox.core.util
 
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.Socket
 import java.net.URL
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -48,6 +51,69 @@ object EnvironmentProbe {
             }
             .getOrNull()
     }
+
+    /**
+     * Real exit IP seen through a bound node: SOCKS5 CONNECT via the core's probe listener
+     * (bound to the binding's group) to an IP echo service. Returns null on any failure;
+     * callers must treat null as "unknown", never as a change.
+     */
+    fun probeExitIpViaSocks(port: Int): String? {
+        return try {
+            Socket().use { socket ->
+                socket.connect(java.net.InetSocketAddress("127.0.0.1", port), TIMEOUT_MS)
+                socket.soTimeout = TIMEOUT_MS
+                val out = socket.getOutputStream()
+                val input = socket.getInputStream()
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                val greeting = ByteArray(2)
+                if (readFully(input, greeting) != 2 || greeting[0] != 0x05.toByte()) return null
+                val host = "api.ipify.org".toByteArray(Charsets.US_ASCII)
+                val request =
+                    byteArrayOf(0x05, 0x01, 0x00, 0x03, host.size.toByte()) + host +
+                        byteArrayOf(0x00, 0x50)
+                out.write(request)
+                out.flush()
+                val header = ByteArray(4)
+                if (readFully(input, header) != 4) return null
+                if (header[0] != 0x05.toByte() || header[1] != 0x00.toByte()) return null
+                val boundLength =
+                    when (header[3].toInt()) {
+                        0x01 -> 4
+                        0x03 -> {
+                            val lenByte = ByteArray(1)
+                            if (readFully(input, lenByte) != 1) return null
+                            lenByte[0].toInt() and 0xFF
+                        }
+                        0x04 -> 16
+                        else -> return null
+                    }
+                if (readFully(input, ByteArray(boundLength + 2)) != boundLength + 2) return null
+                out.write(
+                    "GET / HTTP/1.0\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n"
+                        .toByteArray(Charsets.US_ASCII),
+                )
+                out.flush()
+                val body = BufferedReader(InputStreamReader(input, Charsets.US_ASCII)).readText()
+                val ip = body.substringAfter("\r\n\r\n", "").trim()
+                ip.takeIf { it.isNotEmpty() && it.length <= 45 && it.none(Char::isWhitespace) }
+            }
+        } catch (error: Exception) {
+            null
+        }
+    }
+
+    private fun readFully(input: java.io.InputStream, buffer: ByteArray): Int {
+        var total = 0
+        while (total < buffer.size) {
+            val read = input.read(buffer, total, buffer.size - total)
+            if (read < 0) return total
+            total += read
+        }
+        return total
+    }
+
+    private const val TIMEOUT_MS = 5_000
 
     /** ASN (e.g. `AS7018`) owning [ip]; empty string when the lookup fails or has no answer. */
     fun lookupAsn(ip: String): String {
