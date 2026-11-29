@@ -25,6 +25,7 @@ import android.content.Context
 import com.suanran.dreambox.core.importedDir
 import com.suanran.dreambox.core.model.tunnel.TunConfig
 import com.suanran.dreambox.core.model.tunnel.TunDnsMode
+import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.runtime.api.root.rootTunEncode
 import com.suanran.dreambox.runtime.service.config.LEGACY_INCLUDE_ANDROID_USERS
 import com.suanran.dreambox.runtime.service.config.ServiceStore
@@ -173,6 +174,10 @@ class RootTunConfigFactory(
 
         val uidPlan = packageResolver.resolve()
         val dnsMode = store.tunDnsMode
+        // Capture IPv6 whenever isolation is active so bound apps cannot leak around the tun;
+        // non-bound apps keep the user's IPv6 policy via the rule layer (see AppBindingOverride).
+        val isolationActive = AppBindingStore.load(context.filesDir).any { it.enabled }
+        val captureIpv6 = store.allowIpv6 || isolationActive
         val plan =
             StaticRootTunPlan(
                 fingerprint = fingerprint,
@@ -185,7 +190,7 @@ class RootTunConfigFactory(
                 includeUid = uidPlan.includeUid,
                 excludeUid = uidPlan.excludeUid,
                 includeAndroidUser = resolveIncludeAndroidUser(store.rootTunIncludeAndroidUser),
-                routeAddress = resolveRouteAddress(store.allowIpv6),
+                routeAddress = resolveRouteAddress(captureIpv6),
                 routeExcludeAddress =
                     store.rootTunRouteExcludeAddress.map(String::trim).filter(String::isNotEmpty),
                 dnsMode = dnsMode,
@@ -201,7 +206,7 @@ class RootTunConfigFactory(
                         store.rootTunFakeIpRange6,
                         FAKE_IP_RANGE6,
                     ),
-                allowIpv6 = store.allowIpv6,
+                allowIpv6 = captureIpv6,
                 missingPackages = uidPlan.missingPackages,
             )
         cachedStaticPlan = plan
@@ -215,6 +220,8 @@ class RootTunConfigFactory(
                 append(store.accessControlPackages.sorted().joinToString(","))
                 append('|')
                 append(store.allowIpv6)
+                append('|')
+                append(AppBindingStore.load(context.filesDir).any { it.enabled })
                 append('|')
                 append(store.bypassPrivateNetwork)
                 append('|')

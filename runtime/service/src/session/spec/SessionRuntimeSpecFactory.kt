@@ -70,7 +70,7 @@ class SessionRuntimeSpecFactory(
             listOf(delayTuningOverrideSpec(profileDir)) + userOverrides + GlobalUaOverride.materialize(profileDir) +
                 listOfNotNull(
                     NodeFilterOverride.materialize(profileDir),
-                    AppBindingOverride.materialize(context.filesDir, profileDir),
+                    AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                 )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
@@ -113,7 +113,7 @@ class SessionRuntimeSpecFactory(
             listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides + GlobalUaOverride.materialize(profileDir) +
                 listOfNotNull(
                     NodeFilterOverride.materialize(profileDir),
-                    AppBindingOverride.materialize(context.filesDir, profileDir),
+                    AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                 )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
@@ -172,7 +172,7 @@ class SessionRuntimeSpecFactory(
             listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides +
                 listOfNotNull(
                     NodeFilterOverride.materialize(profileDir),
-                    AppBindingOverride.materialize(context.filesDir, profileDir),
+                    AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                 )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(

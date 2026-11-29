@@ -47,6 +47,13 @@ import java.io.File
  *   matches the baseline captured at bind time, or the runtime monitor has tripped the guard
  *   (resolved IP / ASN drifted), the group member becomes REJECT until the user confirms the
  *   new environment in the app.
+ * - IPv6 scoping: the TUN captures IPv6 whenever a binding is enabled so bound apps cannot
+ *   leak around it, but that capture must not change other apps' IPv6 policy. When the user
+ *   has IPv6 disabled, an `IP-CIDR6,::/0,REJECT,no-resolve` rule sits right behind the
+ *   PROCESS-NAME rules: bound apps match their PROCESS-NAME rule first (IPv4 and IPv6 alike),
+ *   while non-bound apps' IPv6 destinations are rejected immediately so they fall back to
+ *   IPv4 instead of stalling on the captured IPv6 path. When the user has IPv6 enabled, no
+ *   such rule is added and non-bound apps keep normal IPv6 routing.
  *
  * Applied after [NodeFilterOverride] so a hidden/deleted bound node is already gone from
  * `profile.proxies` when this pass decides between the node and REJECT, and applied even when
@@ -56,12 +63,12 @@ import java.io.File
 object AppBindingOverride {
     const val FILE_NAME = "__app_binding__.js"
 
-    fun materialize(filesDir: File, profileDir: File): OverrideSpec? {
+    fun materialize(filesDir: File, profileDir: File, userAllowIpv6: Boolean): OverrideSpec? {
         val bindings = AppBindingStore.load(filesDir).filter { it.enabled }
         if (bindings.isEmpty()) return null
         profileDir.mkdirs()
         val file = File(profileDir, FILE_NAME)
-        file.writeText(buildScript(bindings))
+        file.writeText(buildScript(bindings, userAllowIpv6))
         return OverrideSpec(path = file.absolutePath, ext = "js")
     }
 
@@ -70,7 +77,7 @@ object AppBindingOverride {
 
     private const val PROBE_PORT_BASE = 28190
 
-    fun buildScript(bindings: List<AppBinding>): String {
+    fun buildScript(bindings: List<AppBinding>, userAllowIpv6: Boolean): String {
         val bindingsJson =
             JsonArray(
                 bindings.mapIndexed { index, binding ->
@@ -88,6 +95,8 @@ object AppBindingOverride {
         return """
             |function main(profile) {
             |  var bindings = $bindingsJson;
+            |  var userAllowIpv6 = $userAllowIpv6;
+            |  var ipv6RejectRule = "IP-CIDR6,::/0,REJECT,no-resolve";
             |  if (!bindings.length) return profile;
             |  profile["find-process-mode"] = "always";
             |  profile.mode = "rule";
@@ -149,6 +158,7 @@ object AppBindingOverride {
             |  var rules = Array.isArray(profile.rules) ? profile.rules : [];
             |  rules = rules.filter(function (r) {
             |    if (typeof r !== "string") return true;
+            |    if (!userAllowIpv6 && r === ipv6RejectRule) return false;
             |    var parts = r.split(",");
             |    var target = parts[parts.length - 1].trim();
             |    return target.indexOf("__appbind_") !== 0;
@@ -170,6 +180,7 @@ object AppBindingOverride {
             |    });
             |    bindRules.push("PROCESS-NAME," + bindings[b].packageName + "," + groupName);
             |  }
+            |  if (!userAllowIpv6) bindRules.push(ipv6RejectRule);
             |  profile["proxy-groups"] = groups;
             |  profile.rules = bindRules.concat(rules);
             |  var listeners = Array.isArray(profile.listeners) ? profile.listeners : [];

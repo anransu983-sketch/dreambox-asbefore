@@ -48,6 +48,7 @@ import com.suanran.dreambox.runtime.api.root.rootTunEncode
 import com.suanran.dreambox.runtime.api.session.RuntimeSpec
 import com.suanran.dreambox.runtime.service.ServiceNetworkObserver
 import com.suanran.dreambox.runtime.service.ServicePowerController
+import com.suanran.dreambox.runtime.service.config.ServiceStore
 import com.suanran.dreambox.runtime.service.records.SelectionDao
 import com.suanran.dreambox.runtime.service.records.SelectionRestoreExecutor
 import com.suanran.dreambox.runtime.service.session.spec.CompiledConfigPipeline
@@ -845,7 +846,7 @@ class SessionRuntime(
         }
         syncIsolationPrivileges(effectiveBindings)
         if (trippedPackages.isEmpty()) return
-        AppBindingOverride.materialize(filesDir, File(spec.profileDir))
+        AppBindingOverride.materialize(filesDir, File(spec.profileDir), ServiceStore().allowIpv6)
         closeBoundConnections(trippedPackages)
         reload(spec)
         closeBoundConnections(trippedPackages)

@@ -57,7 +57,9 @@ class VpnTunTransport(
 
     override fun start(spec: RuntimeSpec) {
         startupLogStore.append("LOCAL_TUN transport start: begin")
-        // 应用隔离启用时强制捕获 IPv6 且不允许绕过 VPN：否则绑定应用的 v6 流量会直连泄漏。
+        // 应用隔离启用时 TUN 仍捕获 IPv6 且不允许绕过 VPN：否则绑定应用的 v6 流量会直连泄漏。
+        // 非绑定应用不因此改变 IPv6 策略：用户关 IPv6 时，AppBindingOverride 在绑定规则后
+        // 放 IP-CIDR6 REJECT，让非绑定 v6 立即回落 IPv4，不再卡在捕获的 v6 路径上。
         val boundPackages =
             AppBindingStore.load(vpnService.filesDir)
                 .filter { it.enabled }
