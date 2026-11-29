@@ -142,7 +142,11 @@ internal fun AppBindingsSheet(
                                 "正在检测 root / Shizuku 状态…"
                             } else {
                                 "强隔离权限：root ${if (rootGranted) "已授权" else "未授权"} · Shizuku ${if (shizukuGranted) "已授权" else "未授权"}" +
-                                    if (privilegeAvailable) "" else "，强停与冻结暂不可用"
+                                    when {
+                                        rootGranted -> "，常驻内核规则生效"
+                                        privilegeAvailable -> "，强隔离降级（无常驻内核规则）"
+                                        else -> "，强隔离降级，强停与冻结暂不可用"
+                                    }
                             },
                         style = MiuixTheme.textStyles.footnote1,
                         color =
@@ -224,7 +228,7 @@ internal fun AppBindingsSheet(
                         }
                     }
                     Text(
-                        text = "请保持规则模式；全局/直连模式下隔离不生效。梦盒关闭后隔离守护会让绑定应用保持断网；有 root/Shizuku 后还会下系统防火墙规则，梦盒被强停也继续断网（重启或恢复后撤掉）。",
+                        text = "隔离在规则模式下生效，模式被切走会自动切回。梦盒关闭后隔离守护让绑定应用保持断网；有 root 时绑定应用只允许经 TUN 出口、其余出站由内核拦截，梦盒被强停也继续断网。重启手机后内核规则消失，重新取得 root 后自动恢复。",
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = spacing.space8, bottom = spacing.space8),

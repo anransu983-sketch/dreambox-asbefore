@@ -89,7 +89,11 @@ class RootTunService : BaseService() {
         remoteStartRejected = false
         when (intent?.action) {
             ACTION_STOP -> {
-                launch { runCatching { RootTunServiceBridge.stop(appContextOrSelf) } }
+                launch {
+                    runCatching { RootTunServiceBridge.stop(appContextOrSelf) }
+                    // Root TUN 停后拉隔离守护，绑定应用不落回直连。
+                    IsolationGuardService.refresh(appContextOrSelf)
+                }
                 return START_NOT_STICKY
             }
 

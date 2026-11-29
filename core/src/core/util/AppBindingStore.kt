@@ -78,6 +78,8 @@ object AppBindingStore {
         val forceStopOnTrip: Boolean = false,
         /** 触发时冻结绑定应用（需 root/Shizuku）：冻结进程并压待机，恢复时解冻。 */
         val freezeOnTrip: Boolean = false,
+        /** 已下常驻内核规则（只放行 TUN 出口）的 UID 列表；解绑/停用时据此撤掉对应规则。 */
+        val residentUids: List<Int> = emptyList(),
     )
 
     @Serializable
@@ -137,6 +139,14 @@ object AppBindingStore {
         writePayload(filesDir, current.copy(freezeOnTrip = enabled))
     }
 
+    fun loadResidentUids(filesDir: File): List<Int> =
+        readPayload(filesDir)?.residentUids.orEmpty()
+
+    fun saveResidentUids(filesDir: File, uids: List<Int>) {
+        val current = readPayload(filesDir) ?: Payload()
+        writePayload(filesDir, current.copy(residentUids = uids.distinct().sorted()))
+    }
+
     fun load(filesDir: File): List<AppBinding> {
         return runCatching {
                 val payload = readPayload(filesDir) ?: return emptyList()
@@ -168,6 +178,7 @@ object AppBindingStore {
             Payload(
                 forceStopOnTrip = readPayload(filesDir)?.forceStopOnTrip ?: false,
                 freezeOnTrip = readPayload(filesDir)?.freezeOnTrip ?: false,
+                residentUids = readPayload(filesDir)?.residentUids.orEmpty(),
                 bindings =
                     sanitize(bindings).map {
                         Entry(

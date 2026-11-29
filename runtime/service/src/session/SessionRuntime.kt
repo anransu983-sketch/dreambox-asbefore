@@ -103,11 +103,10 @@ class SessionRuntime(
     private var networkObserver: ServiceNetworkObserver? = null
     private var timeZoneReceiver: BroadcastReceiver? = null
     private var environmentGuardJob: Job? = null
+    private var modeGuardJob: Job? = null
 
     /** Last ASN seen per resolved IP, so the guard only hits the ASN lookup when an IP changes. */
     private val environmentAsnCache = mutableMapOf<String, String>()
-    /** 已下系统防火墙规则的包名（强隔离同步状态）。 */
-    private val isolationFirewallBlocked = mutableSetOf<String>()
     /** 本轮触发已强停过的包名，避免每轮监视重复强停。 */
     private val isolationForceStopped = mutableSetOf<String>()
     /** 已冻结/压待机的包名，恢复时解冻。 */
@@ -727,11 +726,38 @@ class SessionRuntime(
                     }
                 }
         }
+        if (modeGuardJob == null) {
+            modeGuardJob =
+                scope.launch {
+                    while (isActive) {
+                        delay(MODE_GUARD_INTERVAL_MS)
+                        runCatching { restoreRuleModeIfNeeded() }
+                            .onFailure { error ->
+                                if (error is CancellationException) throw error
+                                Timber.w(error, "mode guard check failed")
+                            }
+                    }
+                }
+        }
+    }
+
+    /** 隔离只在规则模式下成立：模式被切走后尽快切回，不等 60 秒的环境监视周期。 */
+    private fun restoreRuleModeIfNeeded() {
+        if (currentSnapshot.phase != RuntimePhase.Running) return
+        val filesDir = host.context.appContextOrSelf.filesDir
+        if (AppBindingStore.load(filesDir).none { it.enabled }) return
+        val liveMode = runCatching { Clash.queryTunnelState().mode }.getOrNull()
+        if (liveMode != null && liveMode != TunnelState.Mode.Rule) {
+            runCatching { Clash.patchTunnelMode(TunnelState.Mode.Rule) }
+            currentSpec?.let { startupLog(it, "mode guard restored rule mode") }
+        }
     }
 
     private fun stopObservers() {
         runCatching { environmentGuardJob?.cancel() }
         environmentGuardJob = null
+        runCatching { modeGuardJob?.cancel() }
+        modeGuardJob = null
         runCatching { networkObserver?.stop() }
         networkObserver = null
         timeZoneReceiver?.let { receiver ->
@@ -853,8 +879,9 @@ class SessionRuntime(
     }
 
     /**
-     * 强隔离同步：已触发的绑定经 Shizuku 下系统防火墙规则（进程被杀规则还在），
-     * 恢复/确认/解绑后撤掉；开了触发强停则对新触发的绑定强停一次。Shizuku 不可用时静默跳过。
+     * 强隔离同步：启用绑定常驻内核规则（root 下只放行 TUN 出口，进程被杀与 TUN 切换都不
+     * 出现直连空窗）；root 不可用时退回触发式系统防火墙（已触发绑定全断）。解绑/停用后
+     * 撤掉对应 UID 的常驻规则；开了触发强停则对新触发的绑定强停一次。
      */
     private suspend fun syncIsolationPrivileges(bindings: List<AppBinding>) {
         if (currentSnapshot.phase != RuntimePhase.Running) return
@@ -862,38 +889,32 @@ class SessionRuntime(
         val desired = bindings.filter { it.enabled && it.guardTripped }
         val desiredPackages = desired.map { it.packageName }.toSet()
         val byPackage = bindings.associateBy { it.packageName }
-        for (packageName in isolationFirewallBlocked - desiredPackages) {
-            val binding = byPackage[packageName]
-            val uids =
-                if (binding != null) {
-                    AppBindingUids.resolveUids(context, binding)
-                } else {
-                    listOfNotNull(
-                        runCatching {
-                                context.packageManager.getPackageUid(packageName, 0)
-                            }
-                            .getOrNull(),
-                    )
-                }
-            var cleared = uids.isNotEmpty()
-            for (uid in uids) {
-                if (!IsolationPrivilegedActions.setUidNetworkingBlocked(context, uid, blocked = false)) {
-                    cleared = false
-                }
-            }
-            if (cleared) isolationFirewallBlocked.remove(packageName)
-        }
-        for (binding in desired) {
-            if (binding.packageName in isolationFirewallBlocked) continue
+        val enabledBindings = bindings.filter { it.enabled }
+        val residentUids = mutableSetOf<Int>()
+        for (binding in enabledBindings) {
             val uids = AppBindingUids.resolveUids(context, binding)
-            var blocked = uids.isNotEmpty()
+            residentUids += uids
+            var rootResidentOk = uids.isNotEmpty()
             for (uid in uids) {
-                if (!IsolationPrivilegedActions.setUidNetworkingBlocked(context, uid, blocked = true)) {
-                    blocked = false
+                if (!IsolationPrivilegedActions.setUidTunOnly(uid, enabled = true)) {
+                    rootResidentOk = false
+                }
+                // 清掉旧版触发式全断规则，常驻规则已覆盖其作用且不抢守护的快速失败。
+                IsolationPrivilegedActions.clearUidNetworkingBlocks(context, uid)
+            }
+            if (!rootResidentOk && binding.guardTripped) {
+                for (uid in uids) {
+                    IsolationPrivilegedActions.setUidNetworkingBlocked(context, uid, blocked = true)
                 }
             }
-            if (blocked) isolationFirewallBlocked.add(binding.packageName)
         }
+        val previousResidentUids = AppBindingStore.loadResidentUids(context.filesDir)
+        for (uid in previousResidentUids) {
+            if (uid in residentUids) continue
+            IsolationPrivilegedActions.setUidTunOnly(uid, enabled = false)
+            IsolationPrivilegedActions.clearUidNetworkingBlocks(context, uid)
+        }
+        AppBindingStore.saveResidentUids(context.filesDir, residentUids.toList())
         if (AppBindingStore.loadForceStopOnTrip(context.filesDir)) {
             for (binding in desired) {
                 if (binding.packageName in isolationForceStopped) continue
@@ -1122,6 +1143,7 @@ class SessionRuntime(
         private const val PROXY_NODES_READY_DELAY_MS = 300L
         private const val ENVIRONMENT_GUARD_INITIAL_DELAY_MS = 20_000L
         private const val ENVIRONMENT_GUARD_INTERVAL_MS = 60_000L
+        private const val MODE_GUARD_INTERVAL_MS = 5_000L
 
         /** The session instance currently owning the process-wide Go core. */
         @Volatile private var coreOwner: SessionRuntime? = null

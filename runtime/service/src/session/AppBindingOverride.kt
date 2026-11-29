@@ -47,13 +47,19 @@ import java.io.File
  *   matches the baseline captured at bind time, or the runtime monitor has tripped the guard
  *   (resolved IP / ASN drifted), the group member becomes REJECT until the user confirms the
  *   new environment in the app.
+ * - Unknown-process fail-closed: a `PROCESS-NAME-REGEX,^$,REJECT` rule sits right behind the
+ *   PROCESS-NAME rules. When socket-owner lookup fails (isolated processes, system-mediated
+ *   traffic, lookup races) the process name is empty; without this rule such a connection
+ *   would fall through to the profile rules and could leave DIRECT. Rejecting it keeps the
+ *   failure closed for bound and non-bound apps alike.
  * - IPv6 scoping: the TUN captures IPv6 whenever a binding is enabled so bound apps cannot
  *   leak around it, but that capture must not change other apps' IPv6 policy. When the user
- *   has IPv6 disabled, an `IP-CIDR6,::/0,REJECT,no-resolve` rule sits right behind the
- *   PROCESS-NAME rules: bound apps match their PROCESS-NAME rule first (IPv4 and IPv6 alike),
- *   while non-bound apps' IPv6 destinations are rejected immediately so they fall back to
- *   IPv4 instead of stalling on the captured IPv6 path. When the user has IPv6 enabled, no
- *   such rule is added and non-bound apps keep normal IPv6 routing.
+ *   has IPv6 disabled, `dns.ipv6` is forced off so AAAA answers are not issued, and an
+ *   `IP-CIDR6,::/0,REJECT,no-resolve` rule sits right behind the PROCESS-NAME rules: bound
+ *   apps match their PROCESS-NAME rule first (IPv4 and IPv6 alike), while non-bound apps'
+ *   IPv6 destinations (literal or DoH-obtained) are rejected so they fall back to IPv4
+ *   instead of stalling on the captured IPv6 path. When the user has IPv6 enabled, no such
+ *   rule is added and non-bound apps keep normal IPv6 routing.
  *
  * Applied after [NodeFilterOverride] so a hidden/deleted bound node is already gone from
  * `profile.proxies` when this pass decides between the node and REJECT, and applied even when
@@ -180,7 +186,12 @@ object AppBindingOverride {
             |    });
             |    bindRules.push("PROCESS-NAME," + bindings[b].packageName + "," + groupName);
             |  }
-            |  if (!userAllowIpv6) bindRules.push(ipv6RejectRule);
+            |  bindRules.push("PROCESS-NAME-REGEX,^$,REJECT");
+            |  if (!userAllowIpv6) {
+            |    bindRules.push(ipv6RejectRule);
+            |    if (!profile.dns || typeof profile.dns !== "object") profile.dns = {};
+            |    profile.dns.ipv6 = false;
+            |  }
             |  profile["proxy-groups"] = groups;
             |  profile.rules = bindRules.concat(rules);
             |  var listeners = Array.isArray(profile.listeners) ? profile.listeners : [];

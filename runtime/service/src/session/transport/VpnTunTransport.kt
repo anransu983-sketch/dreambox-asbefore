@@ -107,7 +107,11 @@ class VpnTunTransport(
                     setMetered(false)
                 }
 
-                configureHttpProxy(hasExplicitRouteExcludes)
+                // 隔离启用时不设系统 HTTP 代理：代理入站的进程识别不可靠，绑定应用的流量
+                // 必须走 TUN 入站才能命中 PROCESS-NAME 规则。
+                if (!isolationActive) {
+                    configureHttpProxy(hasExplicitRouteExcludes)
+                }
 
                 if (store.allowBypass && !isolationActive) {
                     allowBypass()

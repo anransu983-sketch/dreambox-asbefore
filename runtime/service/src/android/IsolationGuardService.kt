@@ -65,9 +65,10 @@ class IsolationGuardService : VpnService() {
     private var tunFd: ParcelFileDescriptor? = null
     private var drainThread: Thread? = null
     private val guardScope = CoroutineScope(Dispatchers.IO)
-    /** 已下系统防火墙规则的包名；守护正常退出时逐个恢复，进程被杀则规则留在 netd 里。 */
-    private val firewallBlockedPackages = mutableSetOf<String>()
+    /** 已下 Shizuku 全断规则的 UID；守护正常退出时逐个恢复，进程被杀则规则留在 netd 里。 */
+    private val firewallBlockedUids = mutableSetOf<Int>()
     private val frozenPackages = mutableSetOf<String>()
+    private var residentJob: kotlinx.coroutines.Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -94,26 +95,57 @@ class IsolationGuardService : VpnService() {
     }
 
     /**
-     * 强隔离增强：守护就位后再经 Shizuku 给绑定应用下系统防火墙规则（梦盒进程被杀规则还在），
-     * 开了触发强停则一并强停。Shizuku 不可用时静默跳过，VPN 守护本身照常工作。
+     * 强隔离增强：守护就位后给绑定应用下常驻内核规则（root 只放行 TUN 出口，梦盒进程
+     * 被杀规则还在）；root 不可用时退回 Shizuku 全断规则。开了触发强停则一并强停。
+     * 特权层不可用时静默跳过，VPN 守护本身照常工作。
      */
     private fun applyPrivilegedIsolation(bindings: List<AppBinding>) {
         guardScope.launch {
+            val residentUids = mutableSetOf<Int>()
             for (binding in bindings) {
-                var blocked = false
-                for (uid in com.suanran.dreambox.runtime.service.session.AppBindingUids
-                    .resolveUids(applicationContext, binding)) {
-                    if (com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.setUidNetworkingBlocked(
-                            applicationContext,
+                val uids = com.suanran.dreambox.runtime.service.session.AppBindingUids
+                    .resolveUids(applicationContext, binding)
+                residentUids += uids
+                var rootResidentOk = uids.isNotEmpty()
+                for (uid in uids) {
+                    if (!com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.setUidTunOnly(
                             uid,
-                            blocked = true,
+                            enabled = true,
                         )
                     ) {
-                        blocked = true
+                        rootResidentOk = false
+                    }
+                    com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.clearUidNetworkingBlocks(
+                        applicationContext,
+                        uid,
+                    )
+                }
+                if (!rootResidentOk) {
+                    for (uid in uids) {
+                        if (com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.setUidNetworkingBlocked(
+                                applicationContext,
+                                uid,
+                                blocked = true,
+                            )
+                        ) {
+                            firewallBlockedUids += uid
+                        }
                     }
                 }
-                if (blocked) firewallBlockedPackages += binding.packageName
             }
+            val previousResidentUids = AppBindingStore.loadResidentUids(filesDir)
+            for (uid in previousResidentUids) {
+                if (uid in residentUids) continue
+                com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.setUidTunOnly(
+                    uid,
+                    enabled = false,
+                )
+                com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.clearUidNetworkingBlocks(
+                    applicationContext,
+                    uid,
+                )
+            }
+            AppBindingStore.saveResidentUids(filesDir, residentUids.toList())
             if (AppBindingStore.loadForceStopOnTrip(filesDir)) {
                 for (binding in bindings) {
                     for (userId in com.suanran.dreambox.runtime.service.session.AppBindingUids
@@ -148,23 +180,33 @@ class IsolationGuardService : VpnService() {
     }
 
     private fun clearFirewallBlocks() {
-        val toClear = firewallBlockedPackages.toList()
-        firewallBlockedPackages.clear()
+        val toClear = firewallBlockedUids.toList()
+        firewallBlockedUids.clear()
         val toThaw = frozenPackages.toList()
         frozenPackages.clear()
-        if (toClear.isEmpty() && toThaw.isEmpty()) return
+        // 常驻内核规则不随守护退出撤销：主 TUN 接管后仍靠它堵直连空窗。
+        // 只在已无启用绑定时撤掉全部常驻规则。
+        val residentToClear =
+            if (AppBindingStore.load(filesDir).none { it.enabled }) {
+                AppBindingStore.loadResidentUids(filesDir)
+            } else {
+                emptyList()
+            }
+        if (toClear.isEmpty() && toThaw.isEmpty() && residentToClear.isEmpty()) return
         Thread {
             runBlocking {
-                for (packageName in toClear) {
-                    val uid =
-                        runCatching {
-                                packageManager.getPackageUid(packageName, 0)
-                            }
-                            .getOrNull()
-                    if (uid != null) {
-                        com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions
-                            .setUidNetworkingBlocked(applicationContext, uid, blocked = false)
-                    }
+                for (uid in toClear) {
+                    com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions
+                        .setUidNetworkingBlocked(applicationContext, uid, blocked = false)
+                }
+                for (uid in residentToClear) {
+                    com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions
+                        .setUidTunOnly(uid, enabled = false)
+                    com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions
+                        .clearUidNetworkingBlocks(applicationContext, uid)
+                }
+                if (residentToClear.isNotEmpty()) {
+                    AppBindingStore.saveResidentUids(filesDir, emptyList())
                 }
                 for (packageName in toThaw) {
                     com.suanran.dreambox.runtime.service.root.RootFreeze.setFrozen(
@@ -280,10 +322,28 @@ class IsolationGuardService : VpnService() {
         getSystemService(NotificationManager::class.java)
             ?.notify(NOTIFICATION_ID, buildNotification(labels))
         applyPrivilegedIsolation(bindings)
+        residentJob?.cancel()
+        residentJob =
+            guardScope.launch {
+                while (true) {
+                    kotlinx.coroutines.delay(RESIDENT_REASSERT_INTERVAL_MS)
+                    val current = AppBindingStore.load(filesDir).filter { it.enabled }
+                    if (current.isEmpty()) break
+                    for (binding in current) {
+                        for (uid in com.suanran.dreambox.runtime.service.session.AppBindingUids
+                            .resolveUids(applicationContext, binding)) {
+                            com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions
+                                .setUidTunOnly(uid, enabled = true)
+                        }
+                    }
+                }
+            }
         Timber.i("Isolation guard active for ${bindings.size} app(s)")
     }
 
     private fun closeTun() {
+        residentJob?.cancel()
+        residentJob = null
         runCatching { tunFd?.close() }
         tunFd = null
         drainThread = null
@@ -326,6 +386,7 @@ class IsolationGuardService : VpnService() {
         private const val TUN_DNS6 = "fdfe:dcba:9876::2"
         private const val NET_ANY = "0.0.0.0"
         private const val NET_ANY6 = "::"
+        private const val RESIDENT_REASSERT_INTERVAL_MS = 60_000L
 
         const val SERVICE_CLASS_NAME =
             "com.suanran.dreambox.runtime.service.android.IsolationGuardService"

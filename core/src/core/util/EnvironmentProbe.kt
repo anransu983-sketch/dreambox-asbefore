@@ -54,10 +54,18 @@ object EnvironmentProbe {
 
     /**
      * Real exit IP seen through a bound node: SOCKS5 CONNECT via the core's probe listener
-     * (bound to the binding's group) to an IP echo service. Returns null on any failure;
+     * (bound to the binding's group) to an IP echo service. Tries each echo host in turn so a
+     * single echo service outage does not blind the guard. Returns null on any failure;
      * callers must treat null as "unknown", never as a change.
      */
     fun probeExitIpViaSocks(port: Int): String? {
+        for (echoHost in ECHO_HOSTS) {
+            probeExitIpViaSocks(port, echoHost)?.let { return it }
+        }
+        return null
+    }
+
+    private fun probeExitIpViaSocks(port: Int, echoHost: String): String? {
         return try {
             Socket().use { socket ->
                 socket.connect(java.net.InetSocketAddress("127.0.0.1", port), TIMEOUT_MS)
@@ -68,7 +76,7 @@ object EnvironmentProbe {
                 out.flush()
                 val greeting = ByteArray(2)
                 if (readFully(input, greeting) != 2 || greeting[0] != 0x05.toByte()) return null
-                val host = "api.ipify.org".toByteArray(Charsets.US_ASCII)
+                val host = echoHost.toByteArray(Charsets.US_ASCII)
                 val request =
                     byteArrayOf(0x05, 0x01, 0x00, 0x03, host.size.toByte()) + host +
                         byteArrayOf(0x00, 0x50)
@@ -90,7 +98,7 @@ object EnvironmentProbe {
                     }
                 if (readFully(input, ByteArray(boundLength + 2)) != boundLength + 2) return null
                 out.write(
-                    "GET / HTTP/1.0\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n"
+                    "GET / HTTP/1.0\r\nHost: $echoHost\r\nConnection: close\r\n\r\n"
                         .toByteArray(Charsets.US_ASCII),
                 )
                 out.flush()
@@ -113,7 +121,9 @@ object EnvironmentProbe {
         return total
     }
 
-    private const val TIMEOUT_MS = 5_000
+    private const val TIMEOUT_MS = 4_000
+
+    private val ECHO_HOSTS = listOf("api.ipify.org", "icanhazip.com", "ifconfig.me")
 
     /** ASN (e.g. `AS7018`) owning [ip]; empty string when the lookup fails or has no answer. */
     fun lookupAsn(ip: String): String {
