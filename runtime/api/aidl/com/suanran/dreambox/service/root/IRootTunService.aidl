@@ -3,6 +3,8 @@ package com.suanran.dreambox.service.root;
 import com.suanran.dreambox.service.root.IRootTunStateObserver;
 
 interface IRootTunService {
+    int getProtocolVersion();
+    void registerClient(in IBinder token);
     String startRootTun(String requestJson);
     String restartRootTun(String requestJson);
     String reloadActiveProfile(String requestJson);

@@ -24,11 +24,14 @@ package com.suanran.dreambox.runtime.service.root
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.os.Binder
+import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
 import android.os.Process
 import com.suanran.dreambox.runtime.service.session.telemetry.RuntimeStartupLogStore
 import java.io.File
+import java.io.RandomAccessFile
 
 /**
  * Root-process entry point launched directly via app_process with the payload dex on
@@ -40,6 +43,10 @@ import java.io.File
  * service class is never found. Here the payload dex is on the system classpath, so this
  * class and [RootTunRootService] load directly; the package context only supplies
  * resources, files and native library locations.
+ *
+ * The binder is pushed to the app process through [RootTunBinderProvider] (uid 0 bypasses
+ * the provider's exported=false gate) and also registered with ServiceManager as a
+ * fallback lookup path.
  */
 object RootTunMain {
     const val SERVICE_NAME_PREFIX = "dreambox-root-tun-"
@@ -53,14 +60,22 @@ object RootTunMain {
         try {
             val context = createPackageContext(uid)
             val log = RuntimeStartupLogStore(context, RuntimeStartupLogStore.Scope.ROOT_TUN)
+            if (!acquireSingleInstanceLock(context)) {
+                log.append("ROOT_TUN root-main: another instance holds the lock, exiting")
+                return
+            }
             log.append("ROOT_TUN root-main: context ok uid=$uid pid=${Process.myPid()}")
             File(context.filesDir, "root_tun.pid").writeText(Process.myPid().toString())
+            RootTunRootService.expectedClientUid = uid
+            preloadNativeLibraries(context, log)
             val service = RootTunRootService()
             attachBaseContext(service, context)
             service.onCreate()
             val binder = service.onBind(Intent())
-            addService(serviceName(uid), binder)
-            log.append("ROOT_TUN root-main: binder registered")
+            runCatching { addService(serviceName(uid), binder) }
+                .onFailure { log.append("ROOT_TUN root-main: addService failed ${it.message}") }
+            pushBinderToApp(uid, binder, log)
+            log.append("ROOT_TUN root-main: binder published")
         } catch (error: Throwable) {
             runCatching {
                 android.util.Log.e("IPC", "Error in RootTunMain", error)
@@ -69,6 +84,73 @@ object RootTunMain {
             return
         }
         Looper.loop()
+    }
+
+    private fun acquireSingleInstanceLock(context: Context): Boolean {
+        val lockFile = File(context.filesDir, "root_tun.lock")
+        val channel = RandomAccessFile(lockFile, "rw").channel
+        val lock = runCatching { channel.tryLock() }.getOrNull() ?: return false
+        // Keep the channel referenced for the process lifetime via the lock object graph.
+        lock.hashCode()
+        return true
+    }
+
+    private fun preloadNativeLibraries(context: Context, log: RuntimeStartupLogStore) {
+        val candidates =
+            listOfNotNull(
+                context.applicationInfo.nativeLibraryDir?.let { File(it, "libmmkv.so") },
+            )
+        for (candidate in candidates) {
+            if (candidate.isFile) {
+                runCatching { System.load(candidate.absolutePath) }
+                    .onFailure { log.append("ROOT_TUN root-main: mmkv preload failed ${it.message}") }
+            }
+        }
+    }
+
+    private fun pushBinderToApp(uid: Int, binder: IBinder, log: RuntimeStartupLogStore) {
+        runCatching {
+            val activityManagerClass = Class.forName("android.app.IActivityManager")
+            val activityManager =
+                Class.forName("android.app.ActivityManager")
+                    .getMethod("getService")
+                    .invoke(null)
+            val holder =
+                activityManagerClass
+                    .getMethod(
+                        "getContentProviderExternal",
+                        String::class.java,
+                        Int::class.javaPrimitiveType,
+                        IBinder::class.java,
+                        String::class.java,
+                    )
+                    .invoke(activityManager, RootTunBinderProvider.AUTHORITY, uid / 100000, Binder(), "roottun")
+            val provider =
+                holder.javaClass.getField("provider").get(holder)
+                    ?: error("provider holder empty")
+            val extras = Bundle()
+            extras.putBinder(RootTunBinderProvider.KEY_BINDER, binder)
+            provider.javaClass
+                .getMethod(
+                    "call",
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    Bundle::class.java,
+                )
+                .invoke(
+                    provider,
+                    "com.suanran.dreambox2",
+                    null,
+                    RootTunBinderProvider.METHOD_DELIVER,
+                    serviceName(uid),
+                    extras,
+                )
+            log.append("ROOT_TUN root-main: binder pushed via provider")
+        }.onFailure {
+            log.append("ROOT_TUN root-main: provider push failed ${it.javaClass.simpleName}: ${it.message}")
+        }
     }
 
     private fun createPackageContext(uid: Int): Context {

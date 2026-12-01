@@ -50,9 +50,13 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 
 class RootTunRootService : RootService() {
-    private companion object {
-        const val BINDER_CALL_TIMEOUT_MS = 5_000L
-        const val MAX_CONCURRENT_BINDER_CALLS = 4
+    companion object {
+        const val PROTOCOL_VERSION = 2
+        private const val CLIENT_DEATH_GRACE_MS = 15_000L
+        private const val BINDER_CALL_TIMEOUT_MS = 5_000L
+        private const val MAX_CONCURRENT_BINDER_CALLS = 4
+
+        @Volatile var expectedClientUid: Int = -1
     }
     private lateinit var runtime: SessionRuntime
     private lateinit var stateStore: RootTunStateStore
@@ -64,6 +68,31 @@ class RootTunRootService : RootService() {
 
     private val binder =
         object : IRootTunService.Stub() {
+            override fun onTransact(code: Int, data: android.os.Parcel, reply: android.os.Parcel?, flags: Int): Boolean {
+                val callingUid = android.os.Binder.getCallingUid()
+                if (callingUid != 0 && callingUid != expectedClientUid) return false
+                return super.onTransact(code, data, reply, flags)
+            }
+
+            override fun getProtocolVersion(): Int = PROTOCOL_VERSION
+
+            override fun registerClient(token: android.os.IBinder) {
+                clientToken = token
+                runCatching {
+                    token.linkToDeath(
+                        {
+                            if (clientToken === token) {
+                                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                                    { if (clientToken === token) scheduleShutdown() },
+                                    CLIENT_DEATH_GRACE_MS,
+                                )
+                            }
+                        },
+                        0,
+                    )
+                }
+            }
+
             override fun startRootTun(requestJson: String): String {
                 val request = decodeRequest(requestJson)
                 startupLogStore.append(
@@ -150,7 +179,7 @@ class RootTunRootService : RootService() {
             override fun stopRootTun(): String {
                 val result = binderTimed { runtime.stop() } ?: return encodeTimeoutResult()
                 if (result.success) {
-                    stopSelf()
+                    scheduleShutdown()
                 }
                 return encodeResult(result)
             }
@@ -232,7 +261,7 @@ class RootTunRootService : RootService() {
             override fun requestStop() {
                 runtime.requestStop()
                 binderTimed { runtime.stop() }
-                stopSelf()
+                scheduleShutdown()
             }
 
             override fun queryRecentLogsJson(sinceSeq: Long): String = binderTimed {
@@ -272,6 +301,15 @@ class RootTunRootService : RootService() {
         runtimeHost = RootTunRuntimeHost(this, RootTunStatePublisher(stateStore))
         startupLogStore.append("ROOT_TUN root-service: onCreate")
         runtime = SessionRuntime(host = runtimeHost, transport = RootTunTransport())
+    }
+
+    @Volatile private var clientToken: android.os.IBinder? = null
+
+    private fun scheduleShutdown() {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching { onDestroy() }
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
     }
 
     override fun onBind(intent: Intent): IBinder = binder

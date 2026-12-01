@@ -105,6 +105,11 @@
             android:name="com.suanran.dreambox.runtime.service.root.RootTunRootService"
             android:exported="false" />
 
+        <provider
+            android:name="com.suanran.dreambox.runtime.service.root.RootTunBinderProvider"
+            android:authorities="com.suanran.dreambox2.roottun"
+            android:exported="false" />
+
         <service
             android:name="com.suanran.dreambox.runtime.service.android.WifiAutomationService"
             android:exported="false"

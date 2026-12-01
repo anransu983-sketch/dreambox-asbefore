@@ -59,6 +59,13 @@ class RootTunBinding {
         private const val BIND_TIMEOUT_MS = 15_000L
         private const val POLL_INTERVAL_MS = 100L
 
+        @Volatile private var deliveredBinder: IRootTunService? = null
+
+        /** Called by [RootTunBinderProvider] when the root process pushes its binder. */
+        fun onBinderDelivered(service: IRootTunService) {
+            deliveredBinder = service
+        }
+
         // Declared before `shared`: companion properties initialize top to bottom.
         private val statusObserver =
             object : IRootTunStateObserver.Stub() {
@@ -90,6 +97,8 @@ class RootTunBinding {
     @Volatile private var binder: IRootTunService? = null
 
     @Volatile private var deathRecipient: IBinder.DeathRecipient? = null
+
+    @Volatile private var clientToken: android.os.Binder? = null
 
     /**
      * Invoked once per freshly-established binder. Lets the owner (re)register
@@ -172,26 +181,53 @@ class RootTunBinding {
         }
 
     private suspend fun awaitBinding(appContext: Context): IRootTunService {
-        lookupBinder()?.let { remote ->
-            return adoptBinder(appContext, remote)
-        }
-        launchRootProcess(appContext)
+        var relaunchedForVersion = false
         while (true) {
-            lookupBinder()?.let { remote ->
-                return adoptBinder(appContext, remote)
+            val candidate = deliveredBinder ?: lookupBinder(appContext)
+            if (candidate != null) {
+                if (isCompatible(candidate)) {
+                    return adoptBinder(appContext, candidate)
+                }
+                if (!relaunchedForVersion) {
+                    relaunchedForVersion = true
+                    logBind(appContext, "incompatible root process, killing and relaunching")
+                    deliveredBinder = null
+                    killRootProcess()
+                    launchRootProcess(appContext)
+                }
+            } else if (!isRootProcessRunning(appContext)) {
+                launchRootProcess(appContext)
             }
             delay(POLL_INTERVAL_MS)
         }
     }
 
-    private fun lookupBinder(): IRootTunService? {
+    private fun isCompatible(remote: IRootTunService): Boolean =
+        runCatching { remote.protocolVersion == RootTunRootService.PROTOCOL_VERSION }
+            .getOrDefault(false)
+
+    private fun isRootProcessRunning(appContext: Context): Boolean {
+        val pid =
+            runCatching { File(appContext.filesDir, "root_tun.pid").readText().trim().toInt() }
+                .getOrNull() ?: return false
+        val cmdline =
+            runCatching { File("/proc/$pid/cmdline").readText() }.getOrNull() ?: return false
+        return cmdline.contains("RootTunMain")
+    }
+
+    private fun killRootProcess() {
+        runCatching { Shell.cmd("pkill -f 'RootTunMai[n]'; true").exec() }
+    }
+
+    private fun lookupBinder(appContext: Context): IRootTunService? {
         val raw =
             runCatching {
                 val serviceManager = Class.forName("android.os.ServiceManager")
                 serviceManager
                     .getMethod("getService", String::class.java)
                     .invoke(null, RootTunMain.serviceName(Process.myUid())) as? IBinder
-            }.getOrNull() ?: return null
+            }.onFailure { logBind(appContext, "getService failed ${it.javaClass.simpleName}") }
+                .getOrNull() ?: return null
         if (!raw.pingBinder()) return null
         return IRootTunService.Stub.asInterface(raw)
     }
@@ -203,6 +239,9 @@ class RootTunBinding {
                 invalidateConnection(appContext, "RootTun binder died")
             }
         runCatching { remote.asBinder().linkToDeath(recipient, 0) }
+        val token = android.os.Binder()
+        clientToken = token
+        runCatching { remote.registerClient(token) }
         synchronized(connectionStateLock) {
             binder = remote
             deathRecipient = recipient
@@ -222,29 +261,36 @@ class RootTunBinding {
                     payloadNativeDir(appContext)?.absolutePath,
                 )
                 .joinToString(":")
+        val stderrFile = File(appContext.filesDir, "root_tun_stderr.log")
         val command =
-            "(CLASSPATH=$classpath /system/bin/app_process64 -Djava.library.path=$libraryPath " +
-                "/system/bin com.suanran.dreambox.runtime.service.root.RootTunMain " +
-                "${Process.myUid()} >/dev/null 2>&1)&"
+            "(setsid env CLASSPATH=$classpath /system/bin/app_process64 " +
+                "-Djava.library.path=$libraryPath /system/bin " +
+                "com.suanran.dreambox.runtime.service.root.RootTunMain " +
+                "${Process.myUid()} </dev/null >${stderrFile.absolutePath} 2>&1)&"
         logBind(appContext, "launch root process dex=${dexFiles.size}")
         val result = Shell.cmd(command).exec()
         check(result.isSuccess) { "root process launch failed: ${result.err}" }
         logBind(appContext, "root process launch posted")
     }
 
-    private fun payloadDexFiles(appContext: Context): List<File> {
+    private fun payloadDirs(appContext: Context): List<File> {
         val loaderRoot = File(appContext.filesDir, "code_cache/loader")
-        val payloadDirs =
-            loaderRoot
-                .listFiles { file -> file.isDirectory }
-                ?.sortedByDescending { it.lastModified() }
-                .orEmpty()
-        for (dir in payloadDirs) {
+        return loaderRoot
+            .listFiles { file -> file.isDirectory }
+            .orEmpty()
+            .sortedWith(
+                compareByDescending<File> { File(it, ".complete").exists() }
+                    .thenByDescending { it.lastModified() },
+            )
+    }
+
+    private fun payloadDexFiles(appContext: Context): List<File> {
+        for (dir in payloadDirs(appContext)) {
             val dexDir = File(dir, "dex")
             val files =
                 dexDir
                     .listFiles { file -> file.isFile && file.name.endsWith(".dex") }
-                    ?.sortedBy { it.name }
+                    ?.sortedWith(compareBy({ it.name.length }, { it.name }))
                     .orEmpty()
             if (files.isNotEmpty()) return files
         }
@@ -252,16 +298,12 @@ class RootTunBinding {
     }
 
     private fun payloadNativeDir(appContext: Context): File? {
-        val loaderRoot = File(appContext.filesDir, "code_cache/loader")
-        val payloadDirs =
-            loaderRoot
-                .listFiles { file -> file.isDirectory }
-                ?.sortedByDescending { it.lastModified() }
-                .orEmpty()
-        for (dir in payloadDirs) {
+        for (dir in payloadDirs(appContext)) {
             val libDir = File(dir, "lib")
-            val abiDirs = libDir.listFiles { file -> file.isDirectory }.orEmpty()
-            if (abiDirs.isNotEmpty()) return abiDirs.first()
+            for (abi in android.os.Build.SUPPORTED_ABIS) {
+                val abiDir = File(libDir, abi)
+                if (abiDir.isDirectory) return abiDir
+            }
         }
         return null
     }
@@ -273,8 +315,13 @@ class RootTunBinding {
             runCatching { beforeUnbind?.invoke(current) }
             clearBinder(current)
             withContext(Dispatchers.IO) {
-                runCatching {
-                    Shell.cmd("pkill -f 'RootTunMai[n]'; true").exec()
+                runCatching { current.requestStop() }
+                val deadline = System.currentTimeMillis() + 3_000L
+                while (System.currentTimeMillis() < deadline && current.asBinder().pingBinder()) {
+                    Thread.sleep(100L)
+                }
+                if (current.asBinder().pingBinder()) {
+                    killRootProcess()
                 }
             }
         }
