@@ -60,7 +60,6 @@ class NetworkSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = e
     override val runMode by enumFlow(RunMode.VpnService)
     override val bypassPrivateNetwork by boolFlow(true)
     override val ebpfBypassCn by boolFlow(false)
-    override val cnDirectEnabled by boolFlow(true)
     override val simAutomationEnabled by boolFlow(false)
     override val simAutomationRules: Preference<List<SimAutomationRule>> by
         jsonListFlow(

@@ -62,7 +62,6 @@ class NetworkSettingsViewModel(
     val runMode: Preference<RunMode> = settings.runMode
     val bypassPrivateNetwork: Preference<Boolean> = settings.bypassPrivateNetwork
     val ebpfBypassCn: Preference<Boolean> = settings.ebpfBypassCn
-    val cnDirectEnabled: Preference<Boolean> = settings.cnDirectEnabled
     val dnsHijack: Preference<Boolean> = settings.dnsHijack
     val allowBypass: Preference<Boolean> = settings.allowBypass
     val enableIPv6: Preference<Boolean> = settings.enableIPv6
@@ -317,10 +316,6 @@ class NetworkSettingsViewModel(
 
     fun onEbpfBypassCnChange(enabled: Boolean) {
         controller.setAndRestartIfNeeded(ebpfBypassCn, enabled)
-    }
-
-    fun onCnDirectChange(enabled: Boolean) {
-        controller.setAndRestartIfNeeded(cnDirectEnabled, enabled)
     }
 
     suspend fun evaluateRootAccess(): RootAccessStatus {

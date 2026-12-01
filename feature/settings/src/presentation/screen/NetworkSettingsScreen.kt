@@ -238,12 +238,6 @@ private fun NetworkAdvancedSection(
             checked = viewModel.disableAllOverride.value,
             onCheckedChange = viewModel::onDisableAllOverrideChange,
         )
-        BocchiSwitchItem(
-            title = "CN IP 直连",
-            summary = "国内 IP 直接连接，不走代理节点",
-            checked = viewModel.cnDirectEnabled.value,
-            onCheckedChange = viewModel::onCnDirectChange,
-        )
         BocchiArrowItem(
             title = "客户端测速",
             summary = "测当前路径（经节点）的延迟、下载与上传速度",

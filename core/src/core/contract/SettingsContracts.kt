@@ -62,8 +62,6 @@ interface NetworkSettingsReader {
     val wifiAutomationLocationRequested: Preference<Boolean>
     val wifiAutomationRules: Preference<List<WifiAutomationRule>>
     val ebpfBypassCn: Preference<Boolean>
-    /** CN IP 直连（1.220）：国内 IP 在核心规则层直接 DIRECT，不走代理节点。 */
-    val cnDirectEnabled: Preference<Boolean>
     val simAutomationEnabled: Preference<Boolean>
     val simAutomationRules: Preference<List<SimAutomationRule>>
     val unifiedDelay: Preference<Boolean>
