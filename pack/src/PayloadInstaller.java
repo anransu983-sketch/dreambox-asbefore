@@ -87,7 +87,9 @@ final class PayloadInstaller {
                             dexFiles,
                             nativeDir
                     );
-                    RuntimeBootstrap.installClassLoader(loadedApk, payloadLoader);
+                    if (loadedApk != null) {
+                        RuntimeBootstrap.installClassLoader(loadedApk, payloadLoader);
+                    }
                     installedPayload = new Installation(metadata, payloadLoader);
                 }
                 return installedPayload;

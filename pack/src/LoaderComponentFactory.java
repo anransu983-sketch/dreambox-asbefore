@@ -16,6 +16,25 @@ public final class LoaderComponentFactory extends AppComponentFactory {
     private volatile ClassLoader payloadLoader;
 
     @Override
+    public ClassLoader instantiateClassLoader(ClassLoader classLoader, ApplicationInfo appInfo) {
+        // libsu 根进程（app_process + systemMain）没有 bound application，
+        // createPackageContextAsUser 只建 LoadedApk、不走 instantiateApplication，
+        // 默认类加载器只有 base.apk（loader dex），载荷类全部找不到。
+        // 根进程以 uid 0 运行、能读应用数据目录，在此直接安装载荷并返回其类加载器；
+        // shell 身份的 Shizuku 进程读不了数据目录，保持默认行为。
+        if (!RuntimeBootstrap.hasBoundApplication() && android.os.Process.myUid() == 0) {
+            PayloadInstaller.Installation installation = PayloadInstaller.install(
+                    appInfo,
+                    classLoader,
+                    null
+            );
+            payloadLoader = installation.classLoader;
+            return installation.classLoader;
+        }
+        return super.instantiateClassLoader(classLoader, appInfo);
+    }
+
+    @Override
     public Application instantiateApplication(ClassLoader classLoader, String className)
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
         PayloadInstaller.Installation installation = prepare(classLoader);
