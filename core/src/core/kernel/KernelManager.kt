@@ -285,12 +285,10 @@ object KernelManager {
             }
             check(expanded.length() > 0L) { "Kernel archive is empty" }
             check(isValidCore(expanded, kernel.abi)) { "Downloaded file is not a valid Android core" }
-            val metadata = metadataFile(context, kernel.id)
-            if (metadata.exists()) check(metadata.delete()) { "Unable to replace kernel metadata" }
+            val pendingMetadata = writeInstalledKernelPending(context, kernel)
             replace(target, expanded)
-            runCatching { writeInstalledKernel(context, kernel) }.onFailure {
-                Timber.tag("KernelManager").w(it, "Unable to save installed kernel version")
-            }
+            val metadata = metadataFile(context, kernel.id)
+            check(pendingMetadata.renameTo(metadata)) { "Unable to install kernel metadata" }
         } finally {
             expanded.delete()
         }
@@ -449,10 +447,27 @@ object KernelManager {
 
     private fun writeInstalledKernel(context: Context, metadata: InstalledKernel) {
         val target = metadataFile(context, metadata.id)
+        val pending = writeInstalledKernelPending(context, metadata)
+        check(pending.renameTo(target)) { "Unable to install kernel metadata" }
+    }
+
+    private fun writeInstalledKernelPending(context: Context, kernel: Kernel): File =
+        writeInstalledKernelPending(
+            context,
+            InstalledKernel(
+                kernel.id,
+                kernel.name,
+                kernel.version,
+                kernel.commit,
+                kernel.capabilities,
+            ),
+        )
+
+    private fun writeInstalledKernelPending(context: Context, metadata: InstalledKernel): File {
+        val target = metadataFile(context, metadata.id)
         val pending = File(target.parentFile, "${target.name}.pending")
         pending.writeText(json.encodeToString(metadata))
-        if (target.exists()) check(target.delete()) { "Unable to replace kernel metadata" }
-        check(pending.renameTo(target)) { "Unable to install kernel metadata" }
+        return pending
     }
 
     private fun libraryDirectory(context: Context): File = context.filesDir.resolve("lib")

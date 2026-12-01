@@ -741,7 +741,16 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
 
         safeRun("ProxyFacade", "Stop runtime control") { runtimeControl.stop(owner) }
             .onFailure {
-                publishRuntimeSnapshot(previousSnapshot)
+                // Publish what is actually true now: still running only if the owner
+                // is still active, otherwise idle with the stop error attached.
+                if (detectActiveOwner() != RuntimeOwner.None) {
+                    publishRuntimeSnapshot(previousSnapshot)
+                } else {
+                    publishRuntimeSnapshot(
+                        RuntimeStateMapper.idleSnapshot(targetMode, generation = generation)
+                            .copy(lastError = it.message)
+                    )
+                }
                 throw it
             }
         if (owner == RuntimeOwner.RootTun) {

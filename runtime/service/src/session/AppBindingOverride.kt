@@ -74,16 +74,35 @@ object AppBindingOverride {
         if (bindings.isEmpty()) return null
         profileDir.mkdirs()
         val file = File(profileDir, FILE_NAME)
-        file.writeText(buildScript(bindings, userAllowIpv6))
+        file.writeText(buildScript(bindings, userAllowIpv6, probeCredentials(filesDir)))
         return OverrideSpec(path = file.absolutePath, ext = "js")
     }
 
     /** SOCKS probe listener port for the binding at [index] in the enabled, package-sorted list. */
     fun probePort(index: Int): Int = PROBE_PORT_BASE + index
 
-    private const val PROBE_PORT_BASE = 28190
+    /** Random SOCKS credentials for the probe listeners, persisted app-private. */
+    fun probeCredentials(filesDir: File): Pair<String, String> {
+        val file = File(filesDir, PROBE_AUTH_FILE)
+        val existing = runCatching { file.readText().trim() }.getOrNull()
+        val parts = existing?.split(":").orEmpty()
+        if (parts.size == 2 && parts.all { it.isNotEmpty() }) return parts[0] to parts[1]
+        val random = java.security.SecureRandom()
+        fun hex(bytes: Int): String =
+            ByteArray(bytes).also(random::nextBytes).joinToString("") { "%02x".format(it) }
+        val credentials = "probe" + hex(4) to hex(16)
+        runCatching { file.writeText("${credentials.first}:${credentials.second}") }
+        return credentials
+    }
 
-    fun buildScript(bindings: List<AppBinding>, userAllowIpv6: Boolean): String {
+    private const val PROBE_PORT_BASE = 28190
+    private const val PROBE_AUTH_FILE = "appbind_probe_auth.txt"
+
+    fun buildScript(
+        bindings: List<AppBinding>,
+        userAllowIpv6: Boolean,
+        probeCredentials: Pair<String, String>,
+    ): String {
         val bindingsJson =
             JsonArray(
                 bindings.mapIndexed { index, binding ->
@@ -94,6 +113,8 @@ object AppBindingOverride {
                             "baselineEndpoint" to JsonPrimitive(binding.baselineEndpoint),
                             "guardTripped" to JsonPrimitive(binding.guardTripped),
                             "probePort" to JsonPrimitive(probePort(index)),
+                            "probeUser" to JsonPrimitive(probeCredentials.first),
+                            "probePassword" to JsonPrimitive(probeCredentials.second),
                         ),
                     )
                 },
@@ -211,7 +232,8 @@ object AppBindingOverride {
             |      type: "socks",
             |      port: bindings[p].probePort,
             |      listen: "127.0.0.1",
-            |      proxy: "__appbind_" + p
+            |      proxy: "__appbind_" + p,
+            |      users: [{ username: bindings[p].probeUser, password: bindings[p].probePassword }]
             |    });
             |  }
             |  profile.listeners = listeners;

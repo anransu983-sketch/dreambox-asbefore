@@ -46,6 +46,46 @@ class NetworkSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = e
         migrateBool("enableIPv6", "allow_ipv6", false)
         migrateBool("allowBypass", "allow_bypass", true)
         migrateBool("systemProxy", "system_proxy", true)
+        migrateBool("ebpfBypassCn", "ebpf_bypass_cn", false)
+        migrateBool("unifiedDelay", "unifiedDelay", false)
+        migrateBool("tcpConcurrent", "tcpConcurrent", false)
+        migrateBool("disableAllOverride", "disable_all_override", false)
+        migrateBool("tunAutoRoute", "root_tun_auto_route", true)
+        migrateBool("tunStrictRoute", "root_tun_strict_route", false)
+        migrateBool("tunAutoRedirect", "root_tun_auto_redirect", true)
+        if (!mmkv.containsKey("tunMtu") && legacy.containsKey("root_tun_mtu")) {
+            mmkv.encode("tunMtu", legacy.decodeInt("root_tun_mtu", 9000))
+        }
+        if (!mmkv.containsKey("tunIfName") && legacy.containsKey("root_tun_if_name")) {
+            mmkv.encode("tunIfName", legacy.decodeString("root_tun_if_name", "FlyCat") ?: "FlyCat")
+        }
+        if (!mmkv.containsKey("tunFakeIpRange") && legacy.containsKey("root_tun_fake_ip_range")) {
+            mmkv.encode(
+                "tunFakeIpRange",
+                legacy.decodeString("root_tun_fake_ip_range", "198.18.0.1/16") ?: "198.18.0.1/16",
+            )
+        }
+        if (!mmkv.containsKey("tunFakeIpRange6") && legacy.containsKey("root_tun_fake_ip_range6")) {
+            mmkv.encode(
+                "tunFakeIpRange6",
+                legacy.decodeString("root_tun_fake_ip_range6", "fc00::/18") ?: "fc00::/18",
+            )
+        }
+        if (!mmkv.containsKey("accessControlPackages") && legacy.containsKey("access_control_packages")) {
+            mmkv.encode(
+                "accessControlPackages",
+                legacy.decodeStringSet("access_control_packages", emptySet()) ?: emptySet(),
+            )
+        }
+        if (!mmkv.containsKey("accessControlMode") && legacy.containsKey("access_control_mode")) {
+            val mapped = when (legacy.decodeString("access_control_mode", "AcceptAll")) {
+                "AcceptSelected" -> "ALLOW_SPECIFIC"
+                "RejectSelected" -> "DENY_SPECIFIC"
+                "AcceptAll" -> "ALLOW_ALL"
+                else -> null
+            }
+            if (mapped != null) mmkv.encode("accessControlMode", mapped)
+        }
         if (!mmkv.containsKey("tunStack") && legacy.containsKey("tun_stack_mode")) {
             val raw = legacy.decodeString("tun_stack_mode", "system")?.lowercase() ?: "system"
             val mapped = when (raw) {

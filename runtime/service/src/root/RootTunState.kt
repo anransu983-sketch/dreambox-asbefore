@@ -39,6 +39,7 @@ class RootTunStateStore(@Suppress("UNUSED_PARAMETER") context: Context) : RootTu
 
     @Volatile private var cachedStatus: RootTunStatus? = null
 
+    @Synchronized
     override fun snapshot(): RootTunStatus {
         val encoded = store.decodeString(KEY_STATUS_JSON)
         if (!encoded.isNullOrBlank()) {
@@ -63,6 +64,7 @@ class RootTunStateStore(@Suppress("UNUSED_PARAMETER") context: Context) : RootTu
 
     override fun isRunning(): Boolean = snapshot().running
 
+    @Synchronized
     override fun updateStatus(status: RootTunStatus) {
         val normalized = status.copy(running = status.state.isActiveOrStopping)
         val encoded = rootTunEncode(normalized)
@@ -86,6 +88,7 @@ class RootTunStateStore(@Suppress("UNUSED_PARAMETER") context: Context) : RootTu
         )
     }
 
+    @Synchronized
     override fun clear() {
         store.clearAll()
         cachedEncoded = null

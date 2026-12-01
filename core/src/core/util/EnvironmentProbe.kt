@@ -58,24 +58,54 @@ object EnvironmentProbe {
      * single echo service outage does not blind the guard. Returns null on any failure;
      * callers must treat null as "unknown", never as a change.
      */
-    fun probeExitIpViaSocks(port: Int): String? {
+    fun probeExitIpViaSocks(
+        port: Int,
+        username: String = "",
+        password: String = "",
+    ): String? {
         for (echoHost in ECHO_HOSTS) {
-            probeExitIpViaSocks(port, echoHost)?.let { return it }
+            probeExitIpViaSocks(port, echoHost, username, password)?.let { return it }
         }
         return null
     }
 
-    private fun probeExitIpViaSocks(port: Int, echoHost: String): String? {
+    private fun probeExitIpViaSocks(
+        port: Int,
+        echoHost: String,
+        username: String,
+        password: String,
+    ): String? {
         return try {
             Socket().use { socket ->
                 socket.connect(java.net.InetSocketAddress("127.0.0.1", port), TIMEOUT_MS)
                 socket.soTimeout = TIMEOUT_MS
                 val out = socket.getOutputStream()
                 val input = socket.getInputStream()
-                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                val useAuth = username.isNotEmpty()
+                out.write(
+                    if (useAuth) byteArrayOf(0x05, 0x01, 0x02) else byteArrayOf(0x05, 0x01, 0x00)
+                )
                 out.flush()
                 val greeting = ByteArray(2)
                 if (readFully(input, greeting) != 2 || greeting[0] != 0x05.toByte()) return null
+                if (useAuth) {
+                    if (greeting[1] != 0x02.toByte()) return null
+                    val user = username.toByteArray(Charsets.US_ASCII)
+                    val pass = password.toByteArray(Charsets.US_ASCII)
+                    out.write(
+                        byteArrayOf(0x01, user.size.toByte()) + user +
+                            byteArrayOf(pass.size.toByte()) + pass
+                    )
+                    out.flush()
+                    val authReply = ByteArray(2)
+                    if (
+                        readFully(input, authReply) != 2 ||
+                            authReply[0] != 0x01.toByte() ||
+                            authReply[1] != 0x00.toByte()
+                    ) {
+                        return null
+                    }
+                }
                 val host = echoHost.toByteArray(Charsets.US_ASCII)
                 val request =
                     byteArrayOf(0x05, 0x01, 0x00, 0x03, host.size.toByte()) + host +

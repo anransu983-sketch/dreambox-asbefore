@@ -106,9 +106,8 @@ class RootTunRootService : ContextWrapper(null) {
                 startupLogStore.append(
                     "ROOT_TUN root-service: binder branch=start transport=${spec.transportFingerprint}"
                 )
-                stateStore.updateStatus(
-                    stateStore
-                        .snapshot()
+                runtimeHost.statePublisher.update(
+                    runtimeHost.statePublisher.snapshot()
                         .copy(
                             state = RuntimePhase.Starting,
                             running = true,
@@ -144,8 +143,8 @@ class RootTunRootService : ContextWrapper(null) {
                 )
                 val spec = createSpec("restart", request.mode)
                 lastRunMode = request.mode
-                stateStore.updateStatus(
-                    stateStore.snapshot().copy(
+                runtimeHost.statePublisher.update(
+                    runtimeHost.statePublisher.snapshot().copy(
                         state = RuntimePhase.Starting,
                         runtimeReady = false,
                         lastError = null,
@@ -164,7 +163,7 @@ class RootTunRootService : ContextWrapper(null) {
                     "ROOT_TUN root-service: binder branch=reload source=${request.source} mode=${request.mode}"
                 )
                 val spec = createSpec("reload", lastRunMode)
-                val currentTransport = stateStore.snapshot().transportFingerprint
+                val currentTransport = runtimeHost.statePublisher.snapshot().transportFingerprint
                 return if (
                     currentTransport != null && currentTransport != spec.transportFingerprint
                 ) {
@@ -192,7 +191,7 @@ class RootTunRootService : ContextWrapper(null) {
             override fun queryStatus(): String =
                 RootTunJson.Default.encodeToString(
                     RootTunStatus.serializer(),
-                    stateStore.snapshot(),
+                    runtimeHost.statePublisher.snapshot(),
                 )
 
             override fun queryTunnelStateJson(): String =

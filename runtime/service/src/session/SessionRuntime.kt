@@ -814,7 +814,11 @@ class SessionRuntime(
             // 真实出口探针：经绑定节点的探针入站请求 IP 回显，比对落地 IP/ASN。
             val exitIp =
                 withContext(Dispatchers.IO) {
-                    EnvironmentProbe.probeExitIpViaSocks(AppBindingOverride.probePort(index))
+                    EnvironmentProbe.probeExitIpViaSocks(
+                        AppBindingOverride.probePort(index),
+                        AppBindingOverride.probeCredentials(filesDir).first,
+                        AppBindingOverride.probeCredentials(filesDir).second,
+                    )
                 }
             if (exitIp != null) {
                 if (current.baselineExitIp.isBlank()) {
