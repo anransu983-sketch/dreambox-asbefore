@@ -4,6 +4,8 @@ import com.suanran.dreambox.core.model.OverrideSpec
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import timber.log.Timber
 
 /**
  * CN IP 直连覆写（1.220 借鉴 BoxProxy 的 CNIP 分流）：给编译配置注入 CN IP 规则集
@@ -20,12 +22,23 @@ object CnDirectOverride {
     private const val PROVIDER_URL =
         "https://github.com/MetaCubeX/meta-rules-dat/raw/meta/geo/geoip/cn.mrs"
 
-    fun materialize(profileDir: File): OverrideSpec {
+    private val downloading = AtomicBoolean(false)
+
+    /**
+     * 1.221：规则集文件不在时绝不在启动路径上同步下载——createSpec 在 RootTun
+     * binder 线程里跑，同步下载会把整个启动拖住。文件缺失时本轮跳过 CN 直连并
+     * 后台下载，下一次启动/重载文件就位后自动生效；空文件（上次下载中断的残留）
+     * 按缺失处理，避免把坏文件喂给核心。
+     */
+    fun materialize(profileDir: File): OverrideSpec? {
         profileDir.mkdirs()
         val providerFile = File(profileDir, "rule_provider/cn-ip.mrs")
         providerFile.parentFile?.mkdirs()
-        if (!providerFile.exists()) {
-            preDownload(providerFile)
+        if (!providerFile.isFile || providerFile.length() == 0L) {
+            if (providerFile.exists()) providerFile.delete()
+            startBackgroundDownload(providerFile)
+            Timber.i("CnDirectOverride provider missing, skip this start and download in background")
+            return null
         }
         val file = File(profileDir, FILE_NAME)
         file.writeText(buildScript(providerFile.absolutePath))
@@ -60,16 +73,49 @@ object CnDirectOverride {
             """.trimMargin()
     }
 
-    private fun preDownload(target: File) {
-        runCatching {
-            val conn = URL(PROVIDER_URL).openConnection() as HttpURLConnection
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 30_000
-            conn.connect()
-            if (conn.responseCode != 200) return@runCatching
-            conn.inputStream.use { input ->
-                target.outputStream().use { output -> input.copyTo(output) }
+    private fun startBackgroundDownload(target: File) {
+        if (!downloading.compareAndSet(false, true)) return
+        Thread(
+                {
+                    try {
+                        downloadTo(target)
+                    } finally {
+                        downloading.set(false)
+                    }
+                },
+                "cn-direct-provider-download",
+            )
+            .apply {
+                isDaemon = true
+                start()
             }
-        }
+    }
+
+    private fun downloadTo(target: File) {
+        runCatching {
+                val temp = File(target.parentFile, target.name + ".tmp")
+                val conn = URL(PROVIDER_URL).openConnection() as HttpURLConnection
+                conn.connectTimeout = 10_000
+                conn.readTimeout = 30_000
+                conn.connect()
+                if (conn.responseCode != 200) {
+                    Timber.w("CnDirectOverride provider download http ${conn.responseCode}")
+                    return@runCatching
+                }
+                conn.inputStream.use { input ->
+                    temp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (temp.length() == 0L) {
+                    temp.delete()
+                    return@runCatching
+                }
+                if (target.exists()) target.delete()
+                if (!temp.renameTo(target)) {
+                    temp.copyTo(target, overwrite = true)
+                    temp.delete()
+                }
+                Timber.i("CnDirectOverride provider downloaded bytes=${target.length()}")
+            }
+            .onFailure { error -> Timber.w(error, "CnDirectOverride provider download failed") }
     }
 }

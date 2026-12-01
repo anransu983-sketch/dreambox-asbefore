@@ -39,6 +39,7 @@ import com.topjohnwu.superuser.ipc.RootService
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -139,12 +140,25 @@ class RootTunBinding {
                 return it
             }
 
-            withTimeout(BIND_TIMEOUT_MS) {
-                RootAccessSupport.requireRootTunAccess(appContext)
-                awaitBinding(appContext)
+            // 1.221：首次绑定超时后重试一次。首次尝试可能已经把根进程拉起来，
+            // 只是没在 15 秒内完成连接；第二次绑定能直接连上已启动的根进程，
+            // 而不是把一次慢启动直接报成连接失败。
+            try {
+                bindOnce(appContext)
+            } catch (timeout: TimeoutCancellationException) {
+                cachedBinder(appContext)?.let {
+                    return it
+                }
+                bindOnce(appContext)
             }
         }
     }
+
+    private suspend fun bindOnce(appContext: Context): IRootTunService =
+        withTimeout(BIND_TIMEOUT_MS) {
+            RootAccessSupport.requireRootTunAccess(appContext)
+            awaitBinding(appContext)
+        }
 
     // tryResume/completeResume (internal API) are the only two-phase resume that can hand the
     // race between onServiceConnected and cancellation without leaking a live binding.

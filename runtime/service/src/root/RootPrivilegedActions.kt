@@ -2,6 +2,7 @@ package com.suanran.dreambox.runtime.service.root
 
 import com.suanran.dreambox.core.util.AppBindingStore
 import com.topjohnwu.superuser.Shell
+import java.util.concurrent.atomic.AtomicBoolean
 import timber.log.Timber
 
 /**
@@ -24,34 +25,56 @@ internal object RootPrivilegedActions {
     @Volatile
     private var ebpfMatcherSupported: Boolean? = null
 
+    private val ebpfDetecting = AtomicBoolean(false)
+
     fun isRootAvailable(): Boolean =
         runCatching { Shell.getShell().isRoot }.getOrDefault(false)
 
     /**
      * eBPF xt_bpf 匹配器能力检测（BoxProxy boxbpf 同路）：内核配置与 iptables 模块
-     * 两处都确认才算支持。结果缓存；检测只决定日志与后续可选路径，隔离规则本身
-     * 仍走 owner 匹配，不因检测结果切换数据面。
+     * 两处都确认才算支持。1.221 起检测只在后台线程跑、结果缓存，同步路径只读缓存，
+     * 绝不让一次能力探测占住主 shell 拖慢 RootService 绑定。检测只决定日志与后续
+     * 可选路径，隔离规则本身仍走 owner 匹配，不因检测结果切换数据面。
      */
     fun detectEbpfMatcherSupport(): Boolean {
         ebpfMatcherSupported?.let { return it }
         if (!isRootAvailable()) return false
-        val supported =
-            runCatching {
-                    val stdout = mutableListOf<String>()
-                    val result =
-                        Shell.cmd(
-                                "zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_NETFILTER_XT_MATCH_BPF=[ym]' " +
-                                    "&& iptables -w -m bpf --help >/dev/null 2>&1 && echo BPF_OK"
+        if (ebpfDetecting.compareAndSet(false, true)) {
+            Thread(
+                    {
+                        try {
+                            val supported = computeEbpfMatcherSupport()
+                            ebpfMatcherSupported = supported
+                            Timber.i(
+                                "RootPrivilegedActions eBPF xt_bpf matcher supported=$supported"
                             )
-                            .to(stdout)
-                            .exec()
-                    result.isSuccess && stdout.any { it.contains("BPF_OK") }
+                        } finally {
+                            ebpfDetecting.set(false)
+                        }
+                    },
+                    "ebpf-matcher-detect",
+                )
+                .apply {
+                    isDaemon = true
+                    start()
                 }
-                .getOrDefault(false)
-        ebpfMatcherSupported = supported
-        Timber.i("RootPrivilegedActions eBPF xt_bpf matcher supported=$supported")
-        return supported
+        }
+        return false
     }
+
+    private fun computeEbpfMatcherSupport(): Boolean =
+        runCatching {
+                val stdout = mutableListOf<String>()
+                val result =
+                    Shell.cmd(
+                            "zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_NETFILTER_XT_MATCH_BPF=[ym]' " +
+                                "&& iptables -w 3 -m bpf --help >/dev/null 2>&1 && echo BPF_OK"
+                        )
+                        .to(stdout)
+                        .exec()
+                result.isSuccess && stdout.any { it.contains("BPF_OK") }
+            }
+            .getOrDefault(false)
 
     /**
      * 常驻规则：绑定 UID 的出站只放行回环与 TUN 接口，其余 DROP。规则常驻内核，
@@ -85,30 +108,32 @@ internal object RootPrivilegedActions {
         val script = buildString {
             if (enabling.isNotEmpty()) {
                 // 1) 建链并把 DROP 顶到链首：链一旦被挂上，默认即断网。
-                append("$binary -w -N $ISO_CHAIN 2>/dev/null; ")
-                append("$binary -w -C $ISO_CHAIN -j DROP 2>/dev/null || $binary -w -I $ISO_CHAIN 1 -j DROP; ")
+                append("$binary -w 3 -N $ISO_CHAIN 2>/dev/null; ")
+                append("$binary -w 3 -C $ISO_CHAIN -j DROP 2>/dev/null || $binary -w 3 -I $ISO_CHAIN 1 -j DROP; ")
                 // 2) 先挂 OUTPUT 跳转再补放行：跳转生效瞬间 UID 已被 DROP 兜底，无直连空窗。
                 for (uid in enabling) {
                     append(
-                        "$binary -w -C OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN 2>/dev/null || " +
-                            "$binary -w -I OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN; "
+                        "$binary -w 3 -C OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN 2>/dev/null || " +
+                            "$binary -w 3 -I OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN; "
                     )
                 }
                 // 3) 放行插到链首（DROP 之上）：回环与当前 TUN 接口。
-                append("$binary -w -C $ISO_CHAIN -o lo -j ACCEPT 2>/dev/null || $binary -w -I $ISO_CHAIN 1 -o lo -j ACCEPT; ")
+                append("$binary -w 3 -C $ISO_CHAIN -o lo -j ACCEPT 2>/dev/null || $binary -w 3 -I $ISO_CHAIN 1 -o lo -j ACCEPT; ")
                 for (iface in tunIfaces) {
                     append(
-                        "$binary -w -C $ISO_CHAIN -o $iface -j ACCEPT 2>/dev/null || " +
-                            "$binary -w -I $ISO_CHAIN 1 -o $iface -j ACCEPT; "
+                        "$binary -w 3 -C $ISO_CHAIN -o $iface -j ACCEPT 2>/dev/null || " +
+                            "$binary -w 3 -I $ISO_CHAIN 1 -o $iface -j ACCEPT; "
                     )
                 }
                 // 不删 DROP：链首 DROP 被 ACCEPT 逐条顶到链尾，全程至少一条 DROP 在链内，
                 // 任何瞬间掉出链尾的流量都被 DROP 兜住，不出现重建空窗。
             }
             for (uid in disabling) {
+                // 1.221：删除循环封顶并在删除失败时退出，绝不让 shell 任务无限转圈
+                // 堵住 RootService 的根进程启动任务。
                 append(
-                    "while $binary -w -C OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN 2>/dev/null; " +
-                        "do $binary -w -D OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN; done; "
+                    "n=0; while [ \$n -lt 16 ] && $binary -w 3 -C OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN 2>/dev/null; " +
+                        "do $binary -w 3 -D OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN || break; n=\$((n+1)); done; "
                 )
             }
             append("true")
@@ -122,11 +147,11 @@ internal object RootPrivilegedActions {
             if (enabling.isNotEmpty()) {
                 runCatching {
                     Shell.cmd(
-                            "$binary -w -N $ISO_CHAIN 2>/dev/null; " +
-                                "$binary -w -C $ISO_CHAIN -j DROP 2>/dev/null || $binary -w -A $ISO_CHAIN -j DROP; " +
+                            "$binary -w 3 -N $ISO_CHAIN 2>/dev/null; " +
+                                "$binary -w 3 -C $ISO_CHAIN -j DROP 2>/dev/null || $binary -w 3 -A $ISO_CHAIN -j DROP; " +
                                 enabling.joinToString("") { uid ->
-                                    "$binary -w -C OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN 2>/dev/null || " +
-                                        "$binary -w -I OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN; "
+                                    "$binary -w 3 -C OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN 2>/dev/null || " +
+                                        "$binary -w 3 -I OUTPUT -m owner --uid-owner $uid -j $ISO_CHAIN; "
                                 } + "true"
                         )
                         .exec()
@@ -141,7 +166,7 @@ internal object RootPrivilegedActions {
         val stale = staleAcceptIfaces(binary, tunIfaces.toSet() + "lo")
         for (iface in stale) {
             runCatching {
-                Shell.cmd("$binary -w -D $ISO_CHAIN -o $iface -j ACCEPT").exec()
+                Shell.cmd("$binary -w 3 -D $ISO_CHAIN -o $iface -j ACCEPT").exec()
             }
         }
         return true
@@ -150,7 +175,7 @@ internal object RootPrivilegedActions {
     private fun verifyChainShape(binary: String): Boolean {
         val stdout = mutableListOf<String>()
         val result =
-            runCatching { Shell.cmd("$binary -w -S $ISO_CHAIN").to(stdout).exec() }.getOrNull()
+            runCatching { Shell.cmd("$binary -w 3 -S $ISO_CHAIN").to(stdout).exec() }.getOrNull()
                 ?: return false
         if (!result.isSuccess) return false
         val rules = stdout.map { it.trim() }.filter { it.startsWith("-A $ISO_CHAIN") }
@@ -162,7 +187,7 @@ internal object RootPrivilegedActions {
 
     private fun staleAcceptIfaces(binary: String, keep: Set<String>): List<String> {
         val stdout = mutableListOf<String>()
-        val result = runCatching { Shell.cmd("$binary -w -S $ISO_CHAIN").to(stdout).exec() }
+        val result = runCatching { Shell.cmd("$binary -w 3 -S $ISO_CHAIN").to(stdout).exec() }
             .getOrNull() ?: return emptyList()
         if (!result.isSuccess) return emptyList()
         val pattern = Regex("""^-A $ISO_CHAIN -o (\S+) -j ACCEPT$""")
@@ -203,9 +228,9 @@ internal object RootPrivilegedActions {
         val rule = "OUTPUT -m owner --uid-owner $uid -j DROP"
         val command =
             if (blocked) {
-                "$binary -w -C $rule 2>/dev/null || $binary -w -I $rule"
+                "$binary -w 3 -C $rule 2>/dev/null || $binary -w 3 -I $rule"
             } else {
-                "while $binary -w -C $rule 2>/dev/null; do $binary -w -D $rule; done; true"
+                "n=0; while [ \$n -lt 16 ] && $binary -w 3 -C $rule 2>/dev/null; do $binary -w 3 -D $rule || break; n=\$((n+1)); done; true"
             }
         return runCatching { Shell.cmd(command).exec().isSuccess }
             .onFailure { error -> Timber.w(error, "RootPrivilegedActions $binary failed") }
