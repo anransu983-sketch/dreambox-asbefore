@@ -41,7 +41,7 @@ import com.suanran.dreambox.runtime.service.session.transport.RootTunTransport
 import com.suanran.dreambox.service.root.IRootTunService
 import com.suanran.dreambox.service.root.IRootTunStateObserver
 import com.tencent.mmkv.MMKV
-import com.topjohnwu.superuser.ipc.RootService
+import android.content.ContextWrapper
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -49,7 +49,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 
-class RootTunRootService : RootService() {
+class RootTunRootService : ContextWrapper(null) {
     companion object {
         const val PROTOCOL_VERSION = 2
         private const val CLIENT_DEATH_GRACE_MS = 15_000L
@@ -288,8 +288,7 @@ class RootTunRootService : RootService() {
             }
         }
 
-    override fun onCreate() {
-        super.onCreate()
+    fun onCreate() {
         // 1.222：先落一行日志再做其它初始化，文件存在即证明根进程走到了服务创建。
         startupLogStore = RuntimeStartupLogStore(this, RuntimeStartupLogStore.Scope.ROOT_TUN)
         startupLogStore.append("ROOT_TUN root-service: onCreate begin")
@@ -312,17 +311,14 @@ class RootTunRootService : RootService() {
         }
     }
 
-    override fun onBind(intent: Intent): IBinder = binder
+    fun onBind(intent: Intent): IBinder = binder
 
-    override fun onUnbind(intent: Intent): Boolean = false
-
-    override fun onDestroy() {
+    fun onDestroy() {
         EbpfBridgeMigration.clearLegacyBridgeState()
         if (this::runtime.isInitialized && runtime.snapshot().phase.running) {
             runtime.requestStop("runtime destroyed")
             binderTimed { runtime.destroy() }
         }
-        super.onDestroy()
     }
 
     private fun decodeRequest(requestJson: String): RootTunStartRequest =

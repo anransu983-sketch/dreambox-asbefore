@@ -70,15 +70,20 @@ object RootTunMain {
             preloadNativeLibraries(context, log)
             val service = RootTunRootService()
             attachBaseContext(service, context)
+            log.append("ROOT_TUN root-main: attached")
             service.onCreate()
+            log.append("ROOT_TUN root-main: onCreate done")
             val binder = service.onBind(Intent())
             runCatching { addService(serviceName(uid), binder) }
                 .onFailure { log.append("ROOT_TUN root-main: addService failed ${it.message}") }
             pushBinderToApp(uid, binder, log)
             log.append("ROOT_TUN root-main: binder published")
         } catch (error: Throwable) {
+            runCatching { error.printStackTrace() }
             runCatching {
-                android.util.Log.e("IPC", "Error in RootTunMain", error)
+                val context = createPackageContext(uid)
+                RuntimeStartupLogStore(context, RuntimeStartupLogStore.Scope.ROOT_TUN)
+                    .append("ROOT_TUN root-main: fatal ${error.javaClass.name}: ${error.message}")
             }
             Process.killProcess(Process.myPid())
             return

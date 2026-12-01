@@ -58,6 +58,7 @@ class RootTunBinding {
     companion object {
         private const val BIND_TIMEOUT_MS = 15_000L
         private const val POLL_INTERVAL_MS = 100L
+        private const val LAUNCH_COOLDOWN_MS = 3_000L
 
         @Volatile private var deliveredBinder: IRootTunService? = null
 
@@ -182,6 +183,7 @@ class RootTunBinding {
 
     private suspend fun awaitBinding(appContext: Context): IRootTunService {
         var relaunchedForVersion = false
+        var lastLaunchAt = 0L
         while (true) {
             val candidate = deliveredBinder ?: lookupBinder(appContext)
             if (candidate != null) {
@@ -194,9 +196,14 @@ class RootTunBinding {
                     deliveredBinder = null
                     killRootProcess()
                     launchRootProcess(appContext)
+                    lastLaunchAt = System.currentTimeMillis()
                 }
-            } else if (!isRootProcessRunning(appContext)) {
+            } else if (
+                !isRootProcessRunning(appContext) &&
+                    System.currentTimeMillis() - lastLaunchAt >= LAUNCH_COOLDOWN_MS
+            ) {
                 launchRootProcess(appContext)
+                lastLaunchAt = System.currentTimeMillis()
             }
             delay(POLL_INTERVAL_MS)
         }
