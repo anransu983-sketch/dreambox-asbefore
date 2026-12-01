@@ -274,7 +274,7 @@ class RootTunBinding {
     }
 
     private fun payloadDirs(appContext: Context): List<File> {
-        val loaderRoot = File(appContext.filesDir, "code_cache/loader")
+        val loaderRoot = File(appContext.applicationInfo.dataDir, "code_cache/loader")
         return loaderRoot
             .listFiles { file -> file.isDirectory }
             .orEmpty()
