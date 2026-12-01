@@ -216,14 +216,20 @@ class ClashGateway(
 
     override suspend fun patchSelector(group: String, name: String): Boolean =
         dispatchSuspend(
-            localCall = { withContext(Dispatchers.IO) { Clash.patchSelector(group, name) } },
+            localCall = {
+                withContext(Dispatchers.IO) { Clash.patchSelector(group, name) }
+                    .also { patched -> if (patched) sessionHelpers.persistManualSelection(group, name) }
+            },
             rootCall = { withContext(Dispatchers.IO) { RootTunController.patchSelector(appContext, group, name) } },
             remoteCall = { remote.patchSelector(group, name) },
         )
 
     override suspend fun patchForceSelector(group: String, name: String): Boolean =
         dispatchSuspend(
-            localCall = { withContext(Dispatchers.IO) { Clash.patchForceSelector(group, name) } },
+            localCall = {
+                withContext(Dispatchers.IO) { Clash.patchForceSelector(group, name) }
+                    .also { patched -> if (patched) sessionHelpers.persistForcePinnedSelection(group, name) }
+            },
             rootCall = { withContext(Dispatchers.IO) { RootTunController.patchForceSelector(appContext, group, name) } },
             remoteCall = { remote.patchForceSelector(group, name) },
         )

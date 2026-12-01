@@ -152,6 +152,18 @@ class ProfilesRepository(private val context: Context) : ProfileRepositoryContra
         safeApiCall(TAG, "updateProfile") {
                 Timber.d("Updating profile: uuid=$uuid")
                 profileService().update(uuid, callback)
+                // 1.220：激活配置更新后热重载——VpnService 路径由 ProfileChanged 广播重载，
+                // Root TUN 路径此前只在切配置时重载，更新完要手动重启才生效；补上调度，
+                // 重载后选择恢复按手动记忆贴回（更新不删记忆）。
+                if (isRootTunActive()) {
+                    val updated = profileService().queryByUUID(uuid)
+                    if (updated?.active == true) {
+                        RootTunReloadScheduler.schedule(
+                            appContext,
+                            RootTunReloadScheduler.Reason.PROFILE_CHANGED,
+                        )
+                    }
+                }
             }
             .getOrThrow()
     }

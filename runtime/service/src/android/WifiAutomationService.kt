@@ -32,10 +32,12 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
+import android.telephony.SubscriptionManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.suanran.dreambox.core.contract.NetworkSettingsReader
+import com.suanran.dreambox.core.Clash
 import com.suanran.dreambox.core.model.WifiAutomationAction
 import com.suanran.dreambox.core.model.WifiAutomationFallbackAction
 import com.suanran.dreambox.core.model.tunnel.RunMode
@@ -46,6 +48,8 @@ import com.suanran.dreambox.runtime.api.wifi.WifiSsidObservation
 import com.suanran.dreambox.runtime.service.R
 import com.suanran.dreambox.runtime.service.StatusProvider
 import com.suanran.dreambox.runtime.service.session.RuntimeServiceLauncher
+import com.suanran.dreambox.runtime.service.records.SelectionDao
+import com.suanran.dreambox.runtime.service.sim.SimDataObserver
 import com.suanran.dreambox.runtime.service.wifi.WifiSsidObserver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,11 +73,17 @@ class WifiAutomationService : Service(), KoinComponent {
     private val proxyControl: ProxyControlContract by inject()
     private val profileRepository: ProfileRepositoryContract by inject()
     private var observer: WifiSsidObserver? = null
+    private var simObserver: SimDataObserver? = null
+    private var lastWifiObservation: WifiSsidObservation = WifiSsidObservation.NoWifi
     private var applyJob: Job? = null
+    private var simApplyJob: Job? = null
     private val runtimeEventsReceiver =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action == Intents.actionClashStarted(packageName)) observer?.refresh()
+                if (intent?.action == Intents.actionClashStarted(packageName)) {
+                    observer?.refresh()
+                    simObserver?.refresh()
+                }
             }
         }
 
@@ -91,22 +101,36 @@ class WifiAutomationService : Service(), KoinComponent {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!settings.wifiAutomationEnabled.value || settings.runMode.value != RunMode.VpnService) {
+        val wifiEnabled = settings.wifiAutomationEnabled.value
+        val simEnabled = settings.simAutomationEnabled.value
+        if ((!wifiEnabled && !simEnabled) || settings.runMode.value != RunMode.VpnService) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (observer == null) {
-            observer = WifiSsidObserver(this, ::onSsidObservation).also(WifiSsidObserver::start)
-        } else {
-            observer?.refresh()
+        if (wifiEnabled) {
+            if (observer == null) {
+                observer = WifiSsidObserver(this, ::onSsidObservation).also(WifiSsidObserver::start)
+            } else {
+                observer?.refresh()
+            }
+        }
+        if (simEnabled) {
+            if (simObserver == null) {
+                simObserver = SimDataObserver(this, ::onSimChanged).also(SimDataObserver::start)
+            } else {
+                simObserver?.refresh()
+            }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         applyJob?.cancel()
+        simApplyJob?.cancel()
         observer?.stop()
         observer = null
+        simObserver?.stop()
+        simObserver = null
         runCatching { unregisterReceiver(runtimeEventsReceiver) }
         serviceScope.cancel()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -114,12 +138,65 @@ class WifiAutomationService : Service(), KoinComponent {
     }
 
     private fun onSsidObservation(observation: WifiSsidObservation) {
+        lastWifiObservation = observation
         applyJob?.cancel()
         applyJob =
             serviceScope.launch {
                 delay(RULE_STABILIZATION_MILLIS)
                 applyRule(observation)
             }
+    }
+
+    private fun onSimChanged(subscriptionId: Int) {
+        simApplyJob?.cancel()
+        simApplyJob =
+            serviceScope.launch {
+                delay(RULE_STABILIZATION_MILLIS)
+                applySimRule(subscriptionId)
+            }
+    }
+
+    /**
+     * 双卡自动切（1.220）：蜂窝数据下按数据卡切配置并按卡恢复手动选择。
+     * 连着 Wi-Fi 时 Wi-Fi 规则优先，本规则不动作；切卡不关代理。
+     */
+    private suspend fun applySimRule(subscriptionId: Int) {
+        if (!settings.simAutomationEnabled.value || settings.runMode.value != RunMode.VpnService) return
+        if (proxyControl.isRemoteControllerActive()) return
+        if (subscriptionId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) return
+        if (lastWifiObservation !is WifiSsidObservation.NoWifi) return
+        val rule =
+            settings.simAutomationRules.value.firstOrNull { it.subscriptionId == subscriptionId }
+                ?: return
+        switchProfileIfNeeded(rule.profileUuid)
+        startVpnIfPossible()
+        restoreSimSelections(subscriptionId)
+    }
+
+    /** 按卡恢复手动选择：节点不在当前配置时 patch 返回 false，记忆保留不删。 */
+    private suspend fun restoreSimSelections(subscriptionId: Int) {
+        val profileUuid = profileRepository.queryActiveProfile()?.uuid ?: return
+        val selections = SelectionDao.querySimSelections(profileUuid, subscriptionId)
+        if (selections.isEmpty()) return
+        for (attemptDelay in longArrayOf(1_500L, 4_000L)) {
+            delay(attemptDelay)
+            if (!StatusProvider.isRuntimeActive(RunMode.VpnService)) continue
+            var allPatched = true
+            for ((group, node) in selections) {
+                val patched =
+                    runCatching {
+                            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                Clash.patchSelector(group, node)
+                            }
+                        }
+                        .getOrDefault(false)
+                if (!patched) allPatched = false
+            }
+            Timber.i(
+                "SIM automation restore: subId=$subscriptionId selections=$selections ok=$allPatched"
+            )
+            if (allPatched) return
+        }
     }
 
     private suspend fun applyRule(observation: WifiSsidObservation) {

@@ -16,6 +16,10 @@ internal object IsolationPrivilegedActions {
     suspend fun setUidTunOnly(uid: Int, enabled: Boolean): Boolean =
         withContext(Dispatchers.IO) { RootPrivilegedActions.setUidTunOnly(uid, enabled) }
 
+    /** 多个 UID 一次整批同步常驻规则（1.220 批量下发，守护重申走这里）。 */
+    suspend fun syncUidTunOnly(states: Map<Int, Boolean>): Boolean =
+        withContext(Dispatchers.IO) { RootPrivilegedActions.syncUidTunOnly(states) }
+
     /** 同时清掉 root 全断规则与 Shizuku 系统防火墙规则，避免旧层残留。 */
     suspend fun clearUidNetworkingBlocks(context: Context, uid: Int) {
         withContext(Dispatchers.IO) {

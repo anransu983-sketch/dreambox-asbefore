@@ -296,7 +296,10 @@ class App : Application() {
             StartupTaskCoordinator.awaitWarmup()
             // Restore Wi-Fi automation service if the user previously enabled it.
             safeRun("App", "Restore Wi-Fi automation") {
-                if (networkSettingsStorage.wifiAutomationEnabled.value) {
+                if (
+                    networkSettingsStorage.wifiAutomationEnabled.value ||
+                        networkSettingsStorage.simAutomationEnabled.value
+                ) {
                     WifiAutomationService.start(this@App)
                 }
             }

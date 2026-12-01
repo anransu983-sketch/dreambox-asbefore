@@ -58,6 +58,8 @@ class WifiAutomationViewModel(
     data class UiState(
         val enabled: Boolean = false,
         val rules: List<WifiAutomationRule> = emptyList(),
+        val simEnabled: Boolean = false,
+        val simRules: List<com.suanran.dreambox.core.model.SimAutomationRule> = emptyList(),
         val runMode: RunMode = RunMode.VpnService,
         val locationRequested: Boolean = false,
         val otherWifiAction: WifiAutomationFallbackAction = WifiAutomationFallbackAction.Keep,
@@ -137,6 +139,12 @@ class WifiAutomationViewModel(
                     scanUnavailable = scan.unavailable,
                 )
             }
+            .combine(settings.simAutomationEnabled.state) { state, simEnabled ->
+                state.copy(simEnabled = simEnabled)
+            }
+            .combine(settings.simAutomationRules.state) { state, simRules ->
+                state.copy(simRules = simRules)
+            }
             .stateIn(
                 viewModelScope,
                 SharingStarted.WhileSubscribed(5_000),
@@ -163,7 +171,50 @@ class WifiAutomationViewModel(
 
     fun disable() {
         settings.wifiAutomationEnabled.set(false)
-        wifiAutomation.stop()
+        // 双卡自动切还开着时服务要留着监听数据卡，不能整停。
+        if (!settings.simAutomationEnabled.value) wifiAutomation.stop()
+    }
+
+    fun enableSimAutomation() {
+        if (settings.runMode.value != RunMode.VpnService) return
+        settings.simAutomationEnabled.set(true)
+        wifiAutomation.start()
+    }
+
+    fun disableSimAutomation() {
+        settings.simAutomationEnabled.set(false)
+        if (!settings.wifiAutomationEnabled.value) wifiAutomation.stop()
+    }
+
+    /** 为当前数据卡加一条规则（默认切到当前激活配置，之后可在列表里改）。 */
+    fun addCurrentSimRule() {
+        val subscriptionId =
+            runCatching { android.telephony.SubscriptionManager.getDefaultDataSubscriptionId() }
+                .getOrDefault(-1)
+        if (subscriptionId < 0) return
+        if (settings.simAutomationRules.value.any { it.subscriptionId == subscriptionId }) return
+        val activeUuid = profiles.value.firstOrNull { it.active }?.uuid?.toString()
+        settings.simAutomationRules.set(
+            settings.simAutomationRules.value +
+                com.suanran.dreambox.core.model.SimAutomationRule(subscriptionId, activeUuid)
+        )
+        if (settings.simAutomationEnabled.value) wifiAutomation.start()
+    }
+
+    fun changeSimRuleProfile(subscriptionId: Int, profileUuid: String?) {
+        settings.simAutomationRules.set(
+            settings.simAutomationRules.value.map { rule ->
+                if (rule.subscriptionId == subscriptionId) rule.copy(profileUuid = profileUuid) else rule
+            }
+        )
+        if (settings.simAutomationEnabled.value) wifiAutomation.start()
+    }
+
+    fun removeSimRule(subscriptionId: Int) {
+        settings.simAutomationRules.set(
+            settings.simAutomationRules.value.filterNot { it.subscriptionId == subscriptionId }
+        )
+        if (settings.simAutomationEnabled.value) wifiAutomation.start()
     }
 
     fun markLocationPermissionRequested() {

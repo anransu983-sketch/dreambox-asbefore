@@ -82,6 +82,51 @@ object SelectionDao {
             list.add(normalized)
         }
         ProfileStore.saveSelections(list)
+        recordSimSelectionIfEnabled(normalized)
+    }
+
+    /**
+     * 双卡按卡记忆（1.220）：手动点选时同步写一份当前数据卡作用域的副本，
+     * 切卡回来时按卡恢复，不覆盖全局手动记忆。双卡自动切未开时不写。
+     */
+    private fun recordSimSelectionIfEnabled(selection: Selection) {
+        runCatching {
+            val mmkv =
+                com.tencent.mmkv.MMKV.mmkvWithID(
+                    "network_settings",
+                    com.tencent.mmkv.MMKV.MULTI_PROCESS_MODE,
+                )
+            if (!mmkv.decodeBool("simAutomationEnabled", false)) return@runCatching
+            val subscriptionId =
+                com.suanran.dreambox.runtime.service.sim.SimDataObserver
+                    .currentDataSubscriptionId(com.suanran.dreambox.core.Global.application)
+            if (subscriptionId < 0) return@runCatching
+            ProfileStore.setSelectionScopeValue(
+                makeSimKey(subscriptionId, selection.uuid, selection.proxy),
+                selection.selected,
+            )
+        }
+    }
+
+    /** 某张数据卡在某配置下记过的手动选择（组名 → 节点名），无记录返回空。 */
+    fun querySimSelections(profileUUID: UUID, subscriptionId: Int): Map<String, String> {
+        if (subscriptionId < 0) return emptyMap()
+        val prefix = makeSimKeyPrefix(subscriptionId, profileUUID)
+        return ProfileStore.querySelectionScopeValues(prefix)
+            .mapNotNull { (key, value) ->
+                val group = key.removePrefix(prefix).trim()
+                val node = value.trim()
+                if (group.isEmpty() || node.isEmpty()) null else group to node
+            }
+            .toMap()
+    }
+
+    private fun makeSimKey(subscriptionId: Int, profileUUID: UUID, proxyGroup: String): String {
+        return "${makeSimKeyPrefix(subscriptionId, profileUUID)}$proxyGroup"
+    }
+
+    private fun makeSimKeyPrefix(subscriptionId: Int, profileUUID: UUID): String {
+        return "sim_${subscriptionId}_${profileUUID}_"
     }
 
     fun clear(profileUUID: UUID) {

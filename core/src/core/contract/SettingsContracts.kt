@@ -27,6 +27,7 @@ import com.suanran.dreambox.core.model.AppLanguage
 import com.suanran.dreambox.core.model.SettingsPageStyle
 import com.suanran.dreambox.core.model.ThemeMode
 import com.suanran.dreambox.core.model.WifiAutomationFallbackAction
+import com.suanran.dreambox.core.model.SimAutomationRule
 import com.suanran.dreambox.core.model.WifiAutomationRule
 import com.suanran.dreambox.core.model.proxy.DelayTestMode
 import com.suanran.dreambox.core.model.tunnel.RunMode
@@ -61,6 +62,10 @@ interface NetworkSettingsReader {
     val wifiAutomationLocationRequested: Preference<Boolean>
     val wifiAutomationRules: Preference<List<WifiAutomationRule>>
     val ebpfBypassCn: Preference<Boolean>
+    /** CN IP 直连（1.220）：国内 IP 在核心规则层直接 DIRECT，不走代理节点。 */
+    val cnDirectEnabled: Preference<Boolean>
+    val simAutomationEnabled: Preference<Boolean>
+    val simAutomationRules: Preference<List<SimAutomationRule>>
     val unifiedDelay: Preference<Boolean>
     val tcpConcurrent: Preference<Boolean>
     val delayTestMode: Preference<DelayTestMode>

@@ -23,6 +23,7 @@ package com.suanran.dreambox.data.store
 
 import com.suanran.dreambox.core.contract.NetworkSettingsReader
 import com.suanran.dreambox.core.model.AccessControlMode
+import com.suanran.dreambox.core.model.SimAutomationRule
 import com.suanran.dreambox.core.model.WifiAutomationFallbackAction
 import com.suanran.dreambox.core.model.WifiAutomationRule
 import com.suanran.dreambox.core.model.proxy.DelayTestMode
@@ -59,6 +60,14 @@ class NetworkSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = e
     override val runMode by enumFlow(RunMode.VpnService)
     override val bypassPrivateNetwork by boolFlow(true)
     override val ebpfBypassCn by boolFlow(false)
+    override val cnDirectEnabled by boolFlow(true)
+    override val simAutomationEnabled by boolFlow(false)
+    override val simAutomationRules: Preference<List<SimAutomationRule>> by
+        jsonListFlow(
+            default = emptyList(),
+            decode = { source -> decodeFromString<List<SimAutomationRule>>(source) },
+            encode = { rules -> encodeToString(rules) },
+        )
     override val unifiedDelay by boolFlow(false)
     override val tcpConcurrent by boolFlow(false)
     override val delayTestMode by enumFlow(DelayTestMode.PANEL)

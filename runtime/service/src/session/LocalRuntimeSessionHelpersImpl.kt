@@ -97,6 +97,35 @@ class LocalRuntimeSessionHelpersImpl(context: Context) : LocalRuntimeSessionHelp
         }.getOrNull()
     }
 
+    override fun persistManualSelection(group: String, name: String) {
+        if (!serviceRunning) return
+        val profileUuid = store.activeProfile ?: return
+        com.suanran.dreambox.runtime.service.records.SelectionDao
+            .upsertManualSelection(profileUuid, group, name)
+    }
+
+    override fun persistForcePinnedSelection(group: String, name: String) {
+        if (!serviceRunning) return
+        val profileUuid = store.activeProfile ?: return
+        val supportsPinned =
+            runCatching {
+                    val refreshed = com.suanran.dreambox.core.Clash.queryGroup(
+                        group,
+                        com.suanran.dreambox.core.model.proxy.ProxySort.Default,
+                    )
+                    refreshed.type == com.suanran.dreambox.core.model.proxy.Proxy.Type.URLTest ||
+                        refreshed.type == com.suanran.dreambox.core.model.proxy.Proxy.Type.Fallback
+                }
+                .getOrDefault(false)
+        com.suanran.dreambox.runtime.service.records.SelectionDao.persistForcePinnedSelection(
+            profileUUID = profileUuid,
+            proxyGroup = group,
+            requestedNode = name,
+            patched = true,
+            supportsPinnedSelection = supportsPinned,
+        )
+    }
+
     override fun stopLocalServices(packageName: String) {
         val intent = ProxyServiceContracts
             .intentSelf(

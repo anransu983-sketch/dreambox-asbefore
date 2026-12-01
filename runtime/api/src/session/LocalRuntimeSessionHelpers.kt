@@ -74,4 +74,12 @@ interface LocalRuntimeSessionHelpers {
     suspend fun resolvedGroupNames(spec: RuntimeSpec, excludeNotSelectable: Boolean): List<String>
     fun createSpec(mode: SpecMode): RuntimeSpec?
     fun stopLocalServices(packageName: String)
+
+    /**
+     * 本地直调内核点选成功后落手动记忆（1.220）：本地路径此前只调
+     * Bridge.nativePatchSelector、从不写 SelectionDao，切配置回来选择就被缓存盖掉。
+     * 与 SessionRuntime.patchSelector 同口径：点上才记，点不上不删记忆。
+     */
+    fun persistManualSelection(group: String, name: String)
+    fun persistForcePinnedSelection(group: String, name: String)
 }

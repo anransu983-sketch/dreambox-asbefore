@@ -260,6 +260,36 @@ fun WifiAutomationSettingsSection() {
         }
     }
 
+    Title("双卡自动切配置")
+    Card {
+        BocchiSwitchItem(
+            title = "按数据卡切换",
+            summary = "蜂窝数据下切卡时自动换配置并按卡恢复节点，连 Wi-Fi 时不动作",
+            checked = state.simEnabled,
+            onCheckedChange = { enabled ->
+                if (enabled) viewModel.enableSimAutomation() else viewModel.disableSimAutomation()
+            },
+        )
+        BocchiArrowItem(
+            title = "为当前数据卡添加规则",
+            summary = "把当前数据卡绑定到一个配置，切卡时自动切换",
+            onClick = viewModel::addCurrentSimRule,
+        )
+        state.simRules.forEach { rule ->
+            WifiProfileSwitchSelector(
+                profiles = state.profiles,
+                profileUuid = rule.profileUuid,
+                onProfileUuidChange = { profileUuid ->
+                    viewModel.changeSimRuleProfile(rule.subscriptionId, profileUuid)
+                },
+            )
+            BocchiArrowItem(
+                title = "删除数据卡 ${rule.subscriptionId} 的规则",
+                onClick = { viewModel.removeSimRule(rule.subscriptionId) },
+            )
+        }
+    }
+
     WifiScanSheet(
         show = scanSheetVisible,
         scannedNetworks = state.scannedNetworks,

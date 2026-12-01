@@ -102,25 +102,25 @@ class IsolationGuardService : VpnService() {
     private fun applyPrivilegedIsolation(bindings: List<AppBinding>) {
         guardScope.launch {
             val residentUids = mutableSetOf<Int>()
-            for (binding in bindings) {
-                val uids = com.suanran.dreambox.runtime.service.session.AppBindingUids
+            val bindingUids = bindings.map { binding ->
+                com.suanran.dreambox.runtime.service.session.AppBindingUids
                     .resolveUids(applicationContext, binding)
-                residentUids += uids
-                var rootResidentOk = uids.isNotEmpty()
+                    .also { residentUids += it }
+            }
+            // 1.220：全部绑定 UID 一次整批下发常驻规则，整批失败才逐个回落全断。
+            val batchOk = residentUids.isNotEmpty() &&
+                com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.syncUidTunOnly(
+                    residentUids.associateWith { true }
+                )
+            for ((index, binding) in bindings.withIndex()) {
+                val uids = bindingUids[index]
                 for (uid in uids) {
-                    if (!com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.setUidTunOnly(
-                            uid,
-                            enabled = true,
-                        )
-                    ) {
-                        rootResidentOk = false
-                    }
                     com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.clearUidNetworkingBlocks(
                         applicationContext,
                         uid,
                     )
                 }
-                if (!rootResidentOk) {
+                if (!batchOk || uids.isEmpty()) {
                     for (uid in uids) {
                         if (com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.setUidNetworkingBlocked(
                                 applicationContext,
@@ -134,16 +134,17 @@ class IsolationGuardService : VpnService() {
                 }
             }
             val previousResidentUids = AppBindingStore.loadResidentUids(filesDir)
-            for (uid in previousResidentUids) {
-                if (uid in residentUids) continue
-                com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.setUidTunOnly(
-                    uid,
-                    enabled = false,
+            val staleUids = previousResidentUids.filter { it !in residentUids }
+            if (staleUids.isNotEmpty()) {
+                com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.syncUidTunOnly(
+                    staleUids.associateWith { false }
                 )
-                com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.clearUidNetworkingBlocks(
-                    applicationContext,
-                    uid,
-                )
+                for (uid in staleUids) {
+                    com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.clearUidNetworkingBlocks(
+                        applicationContext,
+                        uid,
+                    )
+                }
             }
             AppBindingStore.saveResidentUids(filesDir, residentUids.toList())
             if (AppBindingStore.loadForceStopOnTrip(filesDir)) {

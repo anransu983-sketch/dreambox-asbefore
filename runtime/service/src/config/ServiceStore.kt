@@ -160,6 +160,10 @@ class ServiceStore : ServiceStateReader {
     val ebpfBypassCn: Boolean
         get() = readBoolean(newKey = "ebpfBypassCn", legacyKey = "ebpf_bypass_cn", defaultValue = false)
 
+    /** CN IP 直连（1.220）：国内 IP 在核心规则层直接 DIRECT。 */
+    val cnDirectEnabled: Boolean
+        get() = readBoolean(newKey = "cnDirectEnabled", legacyKey = "cn_direct_enabled", defaultValue = true)
+
     /** mihomo unified-delay：所有代理使用统一的延迟测速。 */
     val unifiedDelay: Boolean
         get() = readBoolean(newKey = "unifiedDelay", legacyKey = "unifiedDelay", defaultValue = false)

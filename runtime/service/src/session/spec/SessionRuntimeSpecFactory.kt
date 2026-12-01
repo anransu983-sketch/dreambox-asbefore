@@ -38,6 +38,7 @@ import com.suanran.dreambox.runtime.service.records.ImportedDao
 import com.suanran.dreambox.runtime.service.root.EbpfOverride
 import com.suanran.dreambox.runtime.service.root.RootTunConfigFactory
 import com.suanran.dreambox.runtime.service.session.AppBindingOverride
+import com.suanran.dreambox.runtime.service.session.CnDirectOverride
 import com.suanran.dreambox.runtime.service.session.DelayTuningOverride
 import com.suanran.dreambox.runtime.service.session.GlobalUaOverride
 import com.suanran.dreambox.runtime.service.session.NodeFilterOverride
@@ -69,6 +70,7 @@ class SessionRuntimeSpecFactory(
         val overrideSpecs =
             listOf(delayTuningOverrideSpec(profileDir)) + userOverrides + GlobalUaOverride.materialize(profileDir) +
                 listOfNotNull(
+                    if (store.cnDirectEnabled) CnDirectOverride.materialize(profileDir) else null,
                     NodeFilterOverride.materialize(profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                 )
@@ -112,6 +114,7 @@ class SessionRuntimeSpecFactory(
         val overrideSpecs =
             listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides + GlobalUaOverride.materialize(profileDir) +
                 listOfNotNull(
+                    if (store.cnDirectEnabled) CnDirectOverride.materialize(profileDir) else null,
                     NodeFilterOverride.materialize(profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                 )
@@ -171,6 +174,12 @@ class SessionRuntimeSpecFactory(
         val overrideSpecs =
             listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides +
                 listOfNotNull(
+                    // eBPF 已开内核 CN 绕过时不再叠规则层 CN 直连，避免同文件双 provider。
+                    if (store.cnDirectEnabled && !store.ebpfBypassCn) {
+                        CnDirectOverride.materialize(profileDir)
+                    } else {
+                        null
+                    },
                     NodeFilterOverride.materialize(profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                 )
