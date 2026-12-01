@@ -54,11 +54,14 @@ class RootTunRootService : ContextWrapper(null) {
         const val PROTOCOL_VERSION = 2
         private const val CLIENT_DEATH_GRACE_MS = 15_000L
         private const val BINDER_CALL_TIMEOUT_MS = 5_000L
+        private const val LIFECYCLE_TIMEOUT_MS = 60_000L
         private const val MAX_CONCURRENT_BINDER_CALLS = 4
 
         @Volatile var expectedClientUid: Int = -1
     }
     private lateinit var runtime: SessionRuntime
+
+    @Volatile private var lastRunMode: RunMode = RunMode.Tun
     private lateinit var stateStore: RootTunStateStore
     private lateinit var startupLogStore: RuntimeStartupLogStore
     private lateinit var runtimeSpecFactory: SessionRuntimeSpecFactory
@@ -99,6 +102,7 @@ class RootTunRootService : ContextWrapper(null) {
                     "ROOT_TUN root-service: binder branch=start source=${request.source} mode=${request.mode}"
                 )
                 val spec = createSpec("start", request.mode)
+                lastRunMode = request.mode
                 startupLogStore.append(
                     "ROOT_TUN root-service: binder branch=start transport=${spec.transportFingerprint}"
                 )
@@ -120,7 +124,7 @@ class RootTunRootService : ContextWrapper(null) {
                             lastError = null,
                         )
                 )
-                val startResult = binderTimed { runtime.start(spec) }
+                val startResult = binderTimed(LIFECYCLE_TIMEOUT_MS) { runtime.start(spec) }
                 if (startResult?.success == true && spec.runMode == RunMode.Ebpf) {
                     startupLogStore.append("ROOT_TUN root-service: eBPF mode — native listener is part of mihomo process")
                 }
@@ -139,6 +143,7 @@ class RootTunRootService : ContextWrapper(null) {
                     "ROOT_TUN root-service: binder branch=restart source=${request.source} mode=${request.mode}"
                 )
                 val spec = createSpec("restart", request.mode)
+                lastRunMode = request.mode
                 stateStore.updateStatus(
                     stateStore.snapshot().copy(
                         state = RuntimePhase.Starting,
@@ -146,7 +151,7 @@ class RootTunRootService : ContextWrapper(null) {
                         lastError = null,
                     )
                 )
-                val restartResult = binderTimed { runtime.restart(spec) }
+                val restartResult = binderTimed(LIFECYCLE_TIMEOUT_MS) { runtime.restart(spec) }
                 if (restartResult?.success == true && spec.runMode == RunMode.Ebpf) {
                     startupLogStore.append("ROOT_TUN root-service: eBPF mode — native listener active")
                 }
@@ -158,7 +163,7 @@ class RootTunRootService : ContextWrapper(null) {
                 startupLogStore.append(
                     "ROOT_TUN root-service: binder branch=reload source=${request.source} mode=${request.mode}"
                 )
-                val spec = createSpec("reload", request.mode)
+                val spec = createSpec("reload", lastRunMode)
                 val currentTransport = stateStore.snapshot().transportFingerprint
                 return if (
                     currentTransport != null && currentTransport != spec.transportFingerprint
@@ -166,18 +171,18 @@ class RootTunRootService : ContextWrapper(null) {
                     startupLogStore.append(
                         "ROOT_TUN root-service: binder branch=reload action=restart currentTransport=$currentTransport nextTransport=${spec.transportFingerprint}"
                     )
-                    val restartResult = binderTimed { runtime.restart(spec) }
+                    val restartResult = binderTimed(LIFECYCLE_TIMEOUT_MS) { runtime.restart(spec) }
                     encodeResult(restartResult ?: return encodeTimeoutResult())
                 } else {
                     startupLogStore.append(
                         "ROOT_TUN root-service: binder branch=reload action=reload currentTransport=$currentTransport nextTransport=${spec.transportFingerprint}"
                     )
-                    encodeResult(binderTimed { runtime.reload(spec) } ?: return encodeTimeoutResult())
+                    encodeResult(binderTimed(LIFECYCLE_TIMEOUT_MS) { runtime.reload(spec) } ?: return encodeTimeoutResult())
                 }
             }
 
             override fun stopRootTun(): String {
-                val result = binderTimed { runtime.stop() } ?: return encodeTimeoutResult()
+                val result = binderTimed(LIFECYCLE_TIMEOUT_MS) { runtime.stop() } ?: return encodeTimeoutResult()
                 if (result.success) {
                     scheduleShutdown()
                 }
@@ -260,7 +265,7 @@ class RootTunRootService : ContextWrapper(null) {
 
             override fun requestStop() {
                 runtime.requestStop()
-                binderTimed { runtime.stop() }
+                binderTimed(LIFECYCLE_TIMEOUT_MS) { runtime.stop() }
                 scheduleShutdown()
             }
 
@@ -315,9 +320,9 @@ class RootTunRootService : ContextWrapper(null) {
 
     fun onDestroy() {
         EbpfBridgeMigration.clearLegacyBridgeState()
-        if (this::runtime.isInitialized && runtime.snapshot().phase.running) {
+        if (this::runtime.isInitialized) {
             runtime.requestStop("runtime destroyed")
-            binderTimed { runtime.destroy() }
+            binderTimed(LIFECYCLE_TIMEOUT_MS) { runtime.destroy() }
         }
     }
 
@@ -344,13 +349,16 @@ class RootTunRootService : ContextWrapper(null) {
         )
     }
 
-    private fun encodeTimeoutResult(): String = encodeResult(RuntimeOperationResult(success = false, error = "Binder call timed out after ${BINDER_CALL_TIMEOUT_MS}ms"))
+    private fun encodeTimeoutResult(): String = encodeResult(RuntimeOperationResult(success = false, error = "Binder call timed out"))
 
     /**
      * Wraps a suspend call with [BINDER_CALL_TIMEOUT_MS] timeout and limits concurrent binder calls to [MAX_CONCURRENT_BINDER_CALLS] to prevent binder thread pool exhaustion.
      */
-    private fun <T> binderTimed(block: suspend () -> T): T? = runBlocking {
-        withTimeoutOrNull(BINDER_CALL_TIMEOUT_MS) {
+    private fun <T> binderTimed(
+        timeoutMs: Long = BINDER_CALL_TIMEOUT_MS,
+        block: suspend () -> T,
+    ): T? = runBlocking {
+        withTimeoutOrNull(timeoutMs) {
             binderSemaphore.withPermit { block() }
         }
     }

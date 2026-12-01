@@ -128,13 +128,18 @@ class SessionRuntime(
                     startInternal(spec)
                     RuntimeOperationResult(success = true)
                 }
+                catch (error: RuntimeInterruptedException) {
+                    startupLog(spec, "session: start interrupted reason=${error.message}")
+                    rollback(spec, error.message ?: "start interrupted")
+                        RuntimeOperationResult(success = true)
+                }
                 catch (e: CancellationException) {
                     startupLog(spec, "session: start cancelled")
+                    rollback(spec, e.message ?: "start cancelled")
                     throw e
                 }
                 catch (error: Exception) {
-                    if (error is RuntimeInterruptedException) {
-                        startupLog(spec, "session: start interrupted reason=${error.message}")
+                    if (false) {
                         RuntimeOperationResult(success = true)
                     } else {
                         rollback(spec, error.message ?: "start runtime failed")
@@ -154,13 +159,18 @@ class SessionRuntime(
                     reloadInternal(spec)
                     RuntimeOperationResult(success = true)
                 }
+                catch (error: RuntimeInterruptedException) {
+                    startupLog(spec, "session: reload interrupted reason=${error.message}")
+                    rollback(spec, error.message ?: "reload interrupted")
+                    RuntimeOperationResult(success = true)
+                }
                 catch (e: CancellationException) {
                     startupLog(spec, "session: reload cancelled")
+                    rollback(spec, e.message ?: "reload cancelled")
                     throw e
                 }
                 catch (error: Exception) {
-                    if (error is RuntimeInterruptedException) {
-                        startupLog(spec, "session: reload interrupted reason=${error.message}")
+                    if (false) {
                         RuntimeOperationResult(success = true)
                     } else {
                         startupLog(spec, "failed=${error.message ?: "reload runtime failed"}")
@@ -181,13 +191,18 @@ class SessionRuntime(
                     startInternal(spec)
                     RuntimeOperationResult(success = true)
                 }
+                catch (error: RuntimeInterruptedException) {
+                    startupLog(spec, "session: restart interrupted reason=${error.message}")
+                    rollback(spec, error.message ?: "restart interrupted")
+                        RuntimeOperationResult(success = true)
+                }
                 catch (e: CancellationException) {
                     startupLog(spec, "session: restart cancelled")
+                    rollback(spec, e.message ?: "restart cancelled")
                     throw e
                 }
                 catch (error: Exception) {
-                    if (error is RuntimeInterruptedException) {
-                        startupLog(spec, "session: restart interrupted reason=${error.message}")
+                    if (false) {
                         RuntimeOperationResult(success = true)
                     } else {
                         rollback(spec, error.message ?: "restart runtime failed")
@@ -979,8 +994,15 @@ class SessionRuntime(
     private fun closeBoundConnections(packages: Set<String>) {
         val connections =
             runCatching { Clash.queryConnections().connections }.getOrDefault(emptyList())
+        val trippedGroups =
+            AppBindingStore.load(host.context.appContextOrSelf.filesDir)
+                .filter { it.enabled }
+                .mapIndexedNotNull { index, binding ->
+                    if (binding.packageName in packages) "__appbind_$index" else null
+                }
+                .toSet()
         for (connection in connections) {
-            val viaBindingGroup = connection.chains.any { it.startsWith("__appbind_") }
+            val viaBindingGroup = connection.chains.any { it in trippedGroups }
             val process =
                 connection.metadata["process"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val packageName =

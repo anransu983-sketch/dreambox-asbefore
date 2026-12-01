@@ -143,15 +143,22 @@ object AppBindingOverride {
             |      if (k.toLowerCase() === dialer) { target = proxyByName[k]; break; }
             |    }
             |    if (target) return str(target.type) === "direct";
+            |    return groupLeadsDirect(dialer, 0);
+            |  }
+            |  function groupLeadsDirect(groupName, depth) {
+            |    if (depth > 4) return false;
             |    var allGroups = Array.isArray(profile["proxy-groups"]) ? profile["proxy-groups"] : [];
             |    for (var gi = 0; gi < allGroups.length; gi++) {
             |      var g = allGroups[gi];
-            |      if (!g || str(g.name) !== dialer || !Array.isArray(g.proxies) || !g.proxies.length) continue;
+            |      if (!g || str(g.name) !== groupName || !Array.isArray(g.proxies) || !g.proxies.length) continue;
             |      var allDirect = true;
             |      for (var pi = 0; pi < g.proxies.length; pi++) {
             |        var member = proxyByName[g.proxies[pi]];
-            |        var memberType = member ? str(member.type) : str(g.proxies[pi]);
-            |        if (memberType !== "direct") { allDirect = false; break; }
+            |        if (member) {
+            |          if (str(member.type) !== "direct") { allDirect = false; break; }
+            |        } else if (!groupLeadsDirect(str(g.proxies[pi]), depth + 1)) {
+            |          allDirect = false; break;
+            |        }
             |      }
             |      return allDirect;
             |    }

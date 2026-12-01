@@ -59,6 +59,7 @@ class RootTunBinding {
         private const val BIND_TIMEOUT_MS = 15_000L
         private const val POLL_INTERVAL_MS = 100L
         private const val LAUNCH_COOLDOWN_MS = 3_000L
+        private const val STALE_PROCESS_GRACE_MS = 4_000L
 
         @Volatile private var deliveredBinder: IRootTunService? = null
 
@@ -183,7 +184,9 @@ class RootTunBinding {
 
     private suspend fun awaitBinding(appContext: Context): IRootTunService {
         var relaunchedForVersion = false
+        var relaunchedForStale = false
         var lastLaunchAt = 0L
+        val startedAt = System.currentTimeMillis()
         while (true) {
             val candidate = deliveredBinder ?: lookupBinder(appContext)
             if (candidate != null) {
@@ -202,6 +205,18 @@ class RootTunBinding {
                 !isRootProcessRunning(appContext) &&
                     System.currentTimeMillis() - lastLaunchAt >= LAUNCH_COOLDOWN_MS
             ) {
+                launchRootProcess(appContext)
+                lastLaunchAt = System.currentTimeMillis()
+            } else if (
+                !relaunchedForStale &&
+                    System.currentTimeMillis() - startedAt >= STALE_PROCESS_GRACE_MS
+            ) {
+                // Root process is alive but never pushed its binder (e.g. app restarted
+                // inside the client-death grace window): replace it instead of burning
+                // the whole bind timeout.
+                relaunchedForStale = true
+                logBind(appContext, "root process alive without binder, killing and relaunching")
+                killRootProcess()
                 launchRootProcess(appContext)
                 lastLaunchAt = System.currentTimeMillis()
             }

@@ -114,11 +114,13 @@ class IsolationGuardService : VpnService() {
                 )
             for ((index, binding) in bindings.withIndex()) {
                 val uids = bindingUids[index]
-                for (uid in uids) {
-                    com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.clearUidNetworkingBlocks(
-                        applicationContext,
-                        uid,
-                    )
+                if (batchOk) {
+                    for (uid in uids) {
+                        com.suanran.dreambox.runtime.service.session.IsolationPrivilegedActions.clearUidNetworkingBlocks(
+                            applicationContext,
+                            uid,
+                        )
+                    }
                 }
                 if (!batchOk || uids.isEmpty()) {
                     for (uid in uids) {

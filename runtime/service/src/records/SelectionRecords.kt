@@ -11,6 +11,31 @@ import kotlinx.coroutines.delay
 object SelectionDao {
     private const val PIN_KEY_PREFIX = "pin_"
 
+    private val selectionLock = Any()
+
+    /**
+     * Serializes selection read-modify-write across the app and root processes so a
+     * concurrent write cannot silently drop a manual selection.
+     */
+    private fun withSelectionLock(block: () -> Unit) {
+        synchronized(selectionLock) {
+            val channel =
+                runCatching {
+                    java.io.RandomAccessFile(
+                        java.io.File(com.tencent.mmkv.MMKV.getRootDir(), "selections.lock"),
+                        "rw",
+                    ).channel
+                }.getOrNull()
+            val lock = channel?.let { runCatching { it.lock() }.getOrNull() }
+            try {
+                block()
+            } finally {
+                runCatching { lock?.release() }
+                runCatching { channel?.close() }
+            }
+        }
+    }
+
     fun persistForcePinnedSelection(
         profileUUID: UUID?,
         proxyGroup: String,
@@ -74,14 +99,16 @@ object SelectionDao {
         if (normalized.proxy.isEmpty() || normalized.selected.isEmpty()) {
             return
         }
-        val list = ProfileStore.loadSelections().toMutableList()
-        val index = list.indexOfFirst { it.uuid == normalized.uuid && it.proxy == normalized.proxy }
-        if (index >= 0) {
-            list[index] = normalized
-        } else {
-            list.add(normalized)
+        withSelectionLock {
+            val list = ProfileStore.loadSelections().toMutableList()
+            val index = list.indexOfFirst { it.uuid == normalized.uuid && it.proxy == normalized.proxy }
+            if (index >= 0) {
+                list[index] = normalized
+            } else {
+                list.add(normalized)
+            }
+            ProfileStore.saveSelections(list)
         }
-        ProfileStore.saveSelections(list)
         recordSimSelectionIfEnabled(normalized)
     }
 
@@ -255,10 +282,8 @@ internal object SelectionRestoreExecutor {
                         "node=$targetNode (node missing, fallback without recording)"
                 )
                 survivingGroups.add(groupName)
-                val fallback = defaultDirectNode(group)
-                if (fallback.isNotEmpty() && fallback != targetNode) {
-                    patchSelectorWithRetry(selection.proxy, fallback)
-                }
+                // Keep the memory only; never let the program replace the user's
+                // manual selection with a fallback node.
                 return@forEach
             }
 

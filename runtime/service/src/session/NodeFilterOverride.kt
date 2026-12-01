@@ -70,10 +70,10 @@ object NodeFilterOverride {
             |        return typeof n !== "string" || !excluded[n];
             |      });
             |      // A group left with no members and no provider source cannot load; keep it
-            |      // valid with DIRECT. The UI blocks hiding/deleting a group's last member,
+            |      // valid with REJECT (fail closed). The UI blocks hiding/deleting a group's last member,
             |      // so this only covers subscriptions that later drop the remaining nodes.
             |      var hasUse = Array.isArray(group.use) && group.use.length > 0;
-            |      if (group.proxies.length === 0 && !hasUse) group.proxies = ["DIRECT"];
+            |      if (group.proxies.length === 0 && !hasUse) group.proxies = ["REJECT"];
             |    }
             |  }
             |  if (Array.isArray(profile.rules)) {

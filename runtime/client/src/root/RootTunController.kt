@@ -110,6 +110,15 @@ object RootTunController {
 
     suspend fun start(context: Context, mode: RunMode = RunMode.Tun): RootTunOperationResult {
         val appContext = context.appContextOrSelf
+        val mode =
+            if (
+                mode == RunMode.Ebpf &&
+                    !com.suanran.dreambox.core.kernel.KernelManager.isEbpfKernelActive(appContext)
+            ) {
+                RunMode.Tun
+            } else {
+                mode
+            }
         val trace = mutableListOf<String>()
         val startAt = System.currentTimeMillis()
 
