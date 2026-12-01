@@ -261,11 +261,13 @@ class RootTunRootService : RootService() {
 
     override fun onCreate() {
         super.onCreate()
+        // 1.222：先落一行日志再做其它初始化，文件存在即证明根进程走到了服务创建。
+        startupLogStore = RuntimeStartupLogStore(this, RuntimeStartupLogStore.Scope.ROOT_TUN)
+        startupLogStore.append("ROOT_TUN root-service: onCreate begin")
         Global.init(this)
         MMKV.disableProcessModeChecker()
         MMKV.initialize(this)
         stateStore = RootTunStateStore(this)
-        startupLogStore = RuntimeStartupLogStore(this, RuntimeStartupLogStore.Scope.ROOT_TUN)
         runtimeSpecFactory = SessionRuntimeSpecFactory(this)
         runtimeHost = RootTunRuntimeHost(this, RootTunStatePublisher(stateStore))
         startupLogStore.append("ROOT_TUN root-service: onCreate")

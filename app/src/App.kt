@@ -124,6 +124,12 @@ class App : Application() {
             return
         }
         // 阶段2：应用用户设置
+        // 1.222：根进程（uid 0）只跑核心基础设施，后续预热/自动启动/更新检查
+        // 全部跳过。根进程里跑 ProxyFacade 预热与自动启动会反过来触发 RootTun
+        // 绑定，与正在进行的绑定互相干扰；根服务自身会初始化所需组件。
+        if (android.os.Process.myUid() == 0) {
+            return
+        }
         startupScope.launch {
             safeRun("App", "Apply user settings") { applyUserSettings(koin) }
         }
