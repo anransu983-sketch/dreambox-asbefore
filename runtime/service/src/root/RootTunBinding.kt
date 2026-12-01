@@ -21,13 +21,10 @@
 
 package com.suanran.dreambox.runtime.service.root
 
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.ServiceConnection
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
+import android.os.Process
 import com.suanran.dreambox.core.appContextOrSelf
 import com.suanran.dreambox.runtime.api.root.RootTunBindingContract
 import com.suanran.dreambox.runtime.api.root.RootTunStatus
@@ -37,27 +34,30 @@ import com.suanran.dreambox.runtime.service.session.telemetry.RuntimeStartupLogS
 import com.suanran.dreambox.service.root.IRootTunService
 import com.suanran.dreambox.service.root.IRootTunStateObserver
 import com.topjohnwu.superuser.Shell
-import com.topjohnwu.superuser.ipc.RootService
-import kotlinx.coroutines.CancellableContinuation
+import java.io.File
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /**
- * libsu [RootService] binding machinery for [RootTunRootService].
+ * Binding machinery for the RootTun root process.
  *
- * Everything except the root process runs in the single main process, so [shared] is the one
- * connection every caller (controller, bridge, foreground service) must use — two parallel
- * bindings would race lifecycle and observer registration.
+ * The root process is launched directly via app_process with the payload dex on
+ * CLASSPATH (see [RootTunMain]) and publishes its binder through ServiceManager.
+ * libsu's RootService cannot load the payload service class under the loader
+ * packaging, so this class owns the launch/poll/death handling itself.
+ *
+ * Everything except the root process runs in the single main process, so [shared] is
+ * the one connection every caller (controller, bridge, foreground service) must use.
  */
 class RootTunBinding {
     companion object {
         private const val BIND_TIMEOUT_MS = 15_000L
+        private const val POLL_INTERVAL_MS = 100L
 
         // Declared before `shared`: companion properties initialize top to bottom.
         private val statusObserver =
@@ -89,11 +89,11 @@ class RootTunBinding {
 
     @Volatile private var binder: IRootTunService? = null
 
-    @Volatile private var connection: ServiceConnection? = null
+    @Volatile private var deathRecipient: IBinder.DeathRecipient? = null
 
     /**
-     * Invoked once per freshly-established binder (in [onServiceConnected]). Lets the owner
-     * (re)register cross-process callbacks such as `IRootTunStateObserver` on every (re)bind.
+     * Invoked once per freshly-established binder. Lets the owner (re)register
+     * cross-process callbacks such as `IRootTunStateObserver` on every (re)bind.
      */
     @Volatile var afterBind: ((IRootTunService) -> Unit)? = null
 
@@ -142,11 +142,6 @@ class RootTunBinding {
                 return it
             }
 
-            // 1.221：首次绑定超时后重试一次。首次尝试可能已经把根进程拉起来，
-            // 只是没在 15 秒内完成连接；第二次绑定能直接连上已启动的根进程，
-            // 而不是把一次慢启动直接报成连接失败。
-            // 1.222：重试前先关闭主 shell 强制重建。主 shell 若已卡死（旧任务
-            // 不返回），绑定任务会一直排在它后面，单纯重试只会再等一个 15 秒。
             try {
                 bindOnce(appContext)
             } catch (timeout: TimeoutCancellationException) {
@@ -176,89 +171,112 @@ class RootTunBinding {
             awaitBinding(appContext)
         }
 
-    // tryResume/completeResume (internal API) are the only two-phase resume that can hand the
-    // race between onServiceConnected and cancellation without leaking a live binding.
-    @OptIn(InternalCoroutinesApi::class)
-    private suspend fun awaitBinding(appContext: Context): IRootTunService =
-        suspendCancellableCoroutine { continuation ->
-            val intent = createIntent(appContext)
-            val mainHandler = Handler(Looper.getMainLooper())
-
-            val newConnection =
-                object : ServiceConnection {
-                    override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                        logBind(appContext, "onServiceConnected")
-                        val remote = IRootTunService.Stub.asInterface(service)
-                        if (remote == null) {
-                            invalidateConnection(
-                                appContext,
-                                "root tun binder is null",
-                                this,
-                            )
-                            resumeWithException(
-                                continuation,
-                                IllegalStateException("root tun binder is null"),
-                            )
-                            return
-                        }
-
-                        val resumeToken = adoptConnection(this, remote, continuation)
-                        if (resumeToken == null) {
-                            mainHandler.post { runCatching { RootService.unbind(this) } }
-                            return
-                        }
-                        runCatching { afterBind?.invoke(remote) }
-                        continuation.completeResume(resumeToken)
-                    }
-
-                    override fun onServiceDisconnected(name: ComponentName?) {
-                        logBind(appContext, "onServiceDisconnected")
-                        invalidateConnection(appContext, null, this)
-                    }
-
-                    override fun onNullBinding(name: ComponentName?) {
-                        invalidateConnection(
-                            appContext,
-                            "root tun service returned null binding",
-                            this,
-                        )
-                        resumeWithException(
-                            continuation,
-                            IllegalStateException("root tun service returned null binding"),
-                        )
-                    }
-
-                    override fun onBindingDied(name: ComponentName?) {
-                        logBind(appContext, "onBindingDied")
-                        invalidateConnection(appContext, "RootTun binding died", this)
-                    }
-                }
-
-            expectConnection(newConnection)
-            continuation.invokeOnCancellation {
-                mainHandler.post {
-                    clearConnection(newConnection)
-                    runCatching { RootService.unbind(newConnection) }
-                }
-            }
-
-            mainHandler.post {
-                logBind(appContext, "RootService.bind posted")
-                runCatching { RootService.bind(intent, newConnection) }
-                    .onFailure { error ->
-                        clearConnection(newConnection)
-                        resumeWithException(continuation, error)
-                    }
-            }
+    private suspend fun awaitBinding(appContext: Context): IRootTunService {
+        lookupBinder()?.let { remote ->
+            return adoptBinder(appContext, remote)
         }
+        launchRootProcess(appContext)
+        while (true) {
+            lookupBinder()?.let { remote ->
+                return adoptBinder(appContext, remote)
+            }
+            delay(POLL_INTERVAL_MS)
+        }
+    }
+
+    private fun lookupBinder(): IRootTunService? {
+        val raw =
+            runCatching {
+                val serviceManager = Class.forName("android.os.ServiceManager")
+                serviceManager
+                    .getMethod("getService", String::class.java)
+                    .invoke(null, RootTunMain.serviceName(Process.myUid())) as? IBinder
+            }.getOrNull() ?: return null
+        if (!raw.pingBinder()) return null
+        return IRootTunService.Stub.asInterface(raw)
+    }
+
+    private fun adoptBinder(appContext: Context, remote: IRootTunService): IRootTunService {
+        val recipient =
+            IBinder.DeathRecipient {
+                logBind(appContext, "binder died")
+                invalidateConnection(appContext, "RootTun binder died")
+            }
+        runCatching { remote.asBinder().linkToDeath(recipient, 0) }
+        synchronized(connectionStateLock) {
+            binder = remote
+            deathRecipient = recipient
+        }
+        logBind(appContext, "onServiceConnected")
+        runCatching { afterBind?.invoke(remote) }
+        return remote
+    }
+
+    private fun launchRootProcess(appContext: Context) {
+        val dexFiles = payloadDexFiles(appContext)
+        check(dexFiles.isNotEmpty()) { "payload dex not found for root process" }
+        val classpath = dexFiles.joinToString(":") { it.absolutePath }
+        val libraryPath =
+            listOfNotNull(
+                    appContext.applicationInfo.nativeLibraryDir,
+                    payloadNativeDir(appContext)?.absolutePath,
+                )
+                .joinToString(":")
+        val command =
+            "(CLASSPATH=$classpath /system/bin/app_process64 -Djava.library.path=$libraryPath " +
+                "/system/bin com.suanran.dreambox.runtime.service.root.RootTunMain " +
+                "${Process.myUid()} >/dev/null 2>&1)&"
+        logBind(appContext, "launch root process dex=${dexFiles.size}")
+        val result = Shell.cmd(command).exec()
+        check(result.isSuccess) { "root process launch failed: ${result.err}" }
+        logBind(appContext, "root process launch posted")
+    }
+
+    private fun payloadDexFiles(appContext: Context): List<File> {
+        val loaderRoot = File(appContext.filesDir, "code_cache/loader")
+        val payloadDirs =
+            loaderRoot
+                .listFiles { file -> file.isDirectory }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+        for (dir in payloadDirs) {
+            val dexDir = File(dir, "dex")
+            val files =
+                dexDir
+                    .listFiles { file -> file.isFile && file.name.endsWith(".dex") }
+                    ?.sortedBy { it.name }
+                    .orEmpty()
+            if (files.isNotEmpty()) return files
+        }
+        return emptyList()
+    }
+
+    private fun payloadNativeDir(appContext: Context): File? {
+        val loaderRoot = File(appContext.filesDir, "code_cache/loader")
+        val payloadDirs =
+            loaderRoot
+                .listFiles { file -> file.isDirectory }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+        for (dir in payloadDirs) {
+            val libDir = File(dir, "lib")
+            val abiDirs = libDir.listFiles { file -> file.isDirectory }.orEmpty()
+            if (abiDirs.isNotEmpty()) return abiDirs.first()
+        }
+        return null
+    }
 
     suspend fun disconnect() {
         mutex.withLock {
-            val current = connection ?: return
+            val current = binder ?: return
 
-            binder?.let { service -> runCatching { beforeUnbind?.invoke(service) } }
-            withContext(Dispatchers.Main) { runCatching { RootService.unbind(current) } }
-            clearConnection(current)
+            runCatching { beforeUnbind?.invoke(current) }
+            clearBinder(current)
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    Shell.cmd("pkill -f 'RootTunMai[n]'; true").exec()
+                }
+            }
         }
     }
 
@@ -272,75 +290,26 @@ class RootTunBinding {
     }
 
     fun invalidateConnection(context: Context, reason: String?) {
-        val staleConnection = clearCurrentConnection()
-        // Unbind the stale ServiceConnection, otherwise libsu keeps it registered for
-        // reconnection and repeated failures accumulate dead connections.
-        if (staleConnection != null) {
-            Handler(Looper.getMainLooper()).post {
-                runCatching { RootService.unbind(staleConnection) }
-            }
-        }
-        RootTunRuntimeRecovery.handleBinderGone(context, reason)
-    }
-
-    private fun expectConnection(expected: ServiceConnection) {
-        synchronized(connectionStateLock) {
-            connection = expected
-            binder = null
-        }
-    }
-
-    @OptIn(InternalCoroutinesApi::class)
-    private fun adoptConnection(
-        expected: ServiceConnection,
-        remote: IRootTunService,
-        continuation: CancellableContinuation<IRootTunService>,
-    ): Any? =
-        synchronized(connectionStateLock) {
-            if (connection !== expected) return@synchronized null
-            val resumeToken = continuation.tryResume(remote)
-            if (resumeToken == null) {
-                connection = null
+        val (stale, recipient) =
+            synchronized(connectionStateLock) {
+                val current = binder
+                val currentRecipient = deathRecipient
                 binder = null
-                return@synchronized null
+                deathRecipient = null
+                current to currentRecipient
             }
-            binder = remote
-            resumeToken
+        if (stale != null && recipient != null) {
+            runCatching { stale.asBinder().unlinkToDeath(recipient, 0) }
         }
-
-    private fun clearConnection(expected: ServiceConnection): Boolean =
-        synchronized(connectionStateLock) {
-            if (connection !== expected) return@synchronized false
-            connection = null
-            binder = null
-            true
-        }
-
-    private fun clearCurrentConnection(): ServiceConnection? =
-        synchronized(connectionStateLock) {
-            val current = connection
-            connection = null
-            binder = null
-            current
-        }
-
-    private fun invalidateConnection(
-        context: Context,
-        reason: String?,
-        expected: ServiceConnection,
-    ) {
-        if (!clearConnection(expected)) return
-        Handler(Looper.getMainLooper()).post { runCatching { RootService.unbind(expected) } }
         RootTunRuntimeRecovery.handleBinderGone(context, reason)
     }
 
-    @OptIn(InternalCoroutinesApi::class)
-    private fun resumeWithException(
-        continuation: CancellableContinuation<IRootTunService>,
-        error: Throwable,
-    ) {
-        val resumeToken = continuation.tryResumeWithException(error) ?: return
-        continuation.completeResume(resumeToken)
+    private fun clearBinder(expected: IRootTunService) {
+        synchronized(connectionStateLock) {
+            if (binder !== expected) return
+            binder = null
+            deathRecipient = null
+        }
     }
 
     fun createIntent(context: Context): Intent = Intent(context, RootTunRootService::class.java)

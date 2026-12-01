@@ -147,3 +147,6 @@
 # 功能包按原名实现的 init(Context, Function3) 与宿主接口对不上 → AbstractMethodError）。
 -keep class kotlin.jvm.functions.** { *; }
 -keep class kotlin.Unit { *; }
+
+# RootTunMain 由 app_process 按类名启动，类名与 main 必须保留。
+-keep class com.suanran.dreambox.runtime.service.root.RootTunMain { *; }
