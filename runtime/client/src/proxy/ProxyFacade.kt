@@ -25,6 +25,7 @@ import com.suanran.dreambox.core.model.proxy.ProxyGroup
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
 import com.suanran.dreambox.core.model.proxy.ProxySort
 import com.suanran.dreambox.core.model.traffic.Traffic
+import com.suanran.dreambox.core.kernel.KernelManager
 import com.suanran.dreambox.core.model.tunnel.RunMode
 import com.suanran.dreambox.core.model.tunnel.TunnelState
 import com.suanran.dreambox.core.util.AppForegroundState
@@ -367,6 +368,17 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
     }
 
     override suspend fun startProxy(mode: RunMode) {
+        // eBPF needs a kernel build with eBPF support; the bundled core rejects the
+        // ebpf listener outright. A persisted Ebpf mode (e.g. after switching back to
+        // the bundled kernel) must fall back to Tun instead of failing every start.
+        val mode =
+            if (mode == RunMode.Ebpf && !KernelManager.isEbpfKernelActive(appContext)) {
+                Timber.w("eBPF kernel not active; falling back to Tun")
+                networkSettingsStorage.runMode.set(RunMode.Tun)
+                RunMode.Tun
+            } else {
+                mode
+            }
         Timber.i("Start proxy: mode=$mode")
 
         if (isRemoteControllerActive()) {
