@@ -91,12 +91,18 @@ object RootTunMain {
         Looper.loop()
     }
 
+    @Volatile private var lockChannel: java.nio.channels.FileChannel? = null
+
+    @Volatile private var instanceLock: java.nio.channels.FileLock? = null
+
     private fun acquireSingleInstanceLock(context: Context): Boolean {
         val lockFile = File(context.filesDir, "root_tun.lock")
         val channel = RandomAccessFile(lockFile, "rw").channel
         val lock = runCatching { channel.tryLock() }.getOrNull() ?: return false
-        // Keep the channel referenced for the process lifetime via the lock object graph.
-        lock.hashCode()
+        // Retain channel and lock for the process lifetime; an unreferenced channel
+        // can be GC-closed, which would silently release the lock.
+        lockChannel = channel
+        instanceLock = lock
         return true
     }
 
@@ -135,23 +141,84 @@ object RootTunMain {
                     ?: error("provider holder empty")
             val extras = Bundle()
             extras.putBinder(RootTunBinderProvider.KEY_BINDER, binder)
-            provider.javaClass
-                .getMethod(
-                    "call",
-                    String::class.java,
-                    String::class.java,
-                    String::class.java,
-                    String::class.java,
-                    Bundle::class.java,
-                )
-                .invoke(
+            val attributionSourceClass = Class.forName("android.content.AttributionSource")
+            val attributionSource =
+                runCatching {
+                    val builderClass = Class.forName("android.content.AttributionSource\$Builder")
+                    val builder =
+                        builderClass
+                            .getConstructor(Int::class.javaPrimitiveType)
+                            .newInstance(Process.myUid())
+                    builderClass
+                        .getMethod("setPackageName", String::class.java)
+                        .invoke(builder, "com.suanran.dreambox2")
+                    builderClass.getMethod("build").invoke(builder)
+                }.getOrNull()
+            val modernCall =
+                attributionSource?.let {
+                    runCatching {
+                        provider.javaClass.getMethod(
+                            "call",
+                            attributionSourceClass,
+                            String::class.java,
+                            String::class.java,
+                            String::class.java,
+                            Bundle::class.java,
+                        )
+                    }.getOrNull()
+                }
+            if (modernCall != null && attributionSource != null) {
+                modernCall.invoke(
                     provider,
-                    "com.suanran.dreambox2",
-                    null,
+                    attributionSource,
+                    RootTunBinderProvider.AUTHORITY,
                     RootTunBinderProvider.METHOD_DELIVER,
                     serviceName(uid),
                     extras,
                 )
+            } else {
+                val legacyCall =
+                    runCatching {
+                        provider.javaClass.getMethod(
+                            "call",
+                            String::class.java,
+                            String::class.java,
+                            String::class.java,
+                            String::class.java,
+                            String::class.java,
+                            Bundle::class.java,
+                        )
+                    }.getOrNull()
+                if (legacyCall != null) {
+                    legacyCall.invoke(
+                        provider,
+                        "com.suanran.dreambox2",
+                        null,
+                        RootTunBinderProvider.AUTHORITY,
+                        RootTunBinderProvider.METHOD_DELIVER,
+                        serviceName(uid),
+                        extras,
+                    )
+                } else {
+                    provider.javaClass
+                        .getMethod(
+                            "call",
+                            String::class.java,
+                            String::class.java,
+                            String::class.java,
+                            String::class.java,
+                            Bundle::class.java,
+                        )
+                        .invoke(
+                            provider,
+                            "com.suanran.dreambox2",
+                            null,
+                            RootTunBinderProvider.METHOD_DELIVER,
+                            serviceName(uid),
+                            extras,
+                        )
+                }
+            }
             log.append("ROOT_TUN root-main: binder pushed via provider")
         }.onFailure {
             log.append("ROOT_TUN root-main: provider push failed ${it.javaClass.simpleName}: ${it.message}")
