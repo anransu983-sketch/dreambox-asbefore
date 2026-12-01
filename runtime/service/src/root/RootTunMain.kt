@@ -154,62 +154,77 @@ object RootTunMain {
                         .invoke(builder, "com.suanran.dreambox2")
                     builderClass.getMethod("build").invoke(builder)
                 }.getOrNull()
-            val modernCall =
-                attributionSource?.let {
-                    runCatching {
-                        provider.javaClass.getMethod(
-                            "call",
-                            attributionSourceClass,
-                            String::class.java,
-                            String::class.java,
-                            String::class.java,
-                            Bundle::class.java,
-                        )
+            // Resolve call() through the public IContentProvider interface: the runtime
+            // object is the package-private ContentProviderProxy, and reflective access
+            // is checked against the method's declaring class.
+            val providerInterface = Class.forName("android.content.IContentProvider")
+            fun lookupCall(vararg types: Class<*>): java.lang.reflect.Method? =
+                runCatching {
+                    providerInterface.getMethod("call", *types).apply { isAccessible = true }
+                }.getOrNull()
+                    ?: runCatching {
+                        provider.javaClass.getMethod("call", *types).apply { isAccessible = true }
                     }.getOrNull()
-                }
-            if (modernCall != null && attributionSource != null) {
-                modernCall.invoke(
-                    provider,
-                    attributionSource,
-                    RootTunBinderProvider.AUTHORITY,
-                    RootTunBinderProvider.METHOD_DELIVER,
-                    serviceName(uid),
-                    extras,
-                )
-            } else {
-                val legacyCall =
-                    runCatching {
-                        provider.javaClass.getMethod(
-                            "call",
-                            String::class.java,
-                            String::class.java,
-                            String::class.java,
-                            String::class.java,
-                            String::class.java,
-                            Bundle::class.java,
-                        )
-                    }.getOrNull()
-                if (legacyCall != null) {
-                    legacyCall.invoke(
-                        provider,
-                        "com.suanran.dreambox2",
-                        null,
-                        RootTunBinderProvider.AUTHORITY,
-                        RootTunBinderProvider.METHOD_DELIVER,
-                        serviceName(uid),
-                        extras,
+            var lastError: Throwable? = null
+            var delivered = false
+            if (attributionSource != null) {
+                val modernCall =
+                    lookupCall(
+                        attributionSourceClass,
+                        String::class.java,
+                        String::class.java,
+                        String::class.java,
+                        Bundle::class.java,
                     )
-                } else {
-                    provider.javaClass
-                        .getMethod(
-                            "call",
-                            String::class.java,
-                            String::class.java,
-                            String::class.java,
-                            String::class.java,
-                            Bundle::class.java,
+                if (modernCall != null) {
+                    runCatching {
+                        modernCall.invoke(
+                            provider,
+                            attributionSource,
+                            RootTunBinderProvider.AUTHORITY,
+                            RootTunBinderProvider.METHOD_DELIVER,
+                            serviceName(uid),
+                            extras,
                         )
-                        .invoke(
+                    }.onSuccess { delivered = true }.onFailure { lastError = it }
+                }
+            }
+            if (!delivered) {
+                val legacyCall =
+                    lookupCall(
+                        String::class.java,
+                        String::class.java,
+                        String::class.java,
+                        String::class.java,
+                        String::class.java,
+                        Bundle::class.java,
+                    )
+                if (legacyCall != null) {
+                    runCatching {
+                        legacyCall.invoke(
+                            provider,
+                            "com.suanran.dreambox2",
+                            null,
+                            RootTunBinderProvider.AUTHORITY,
+                            RootTunBinderProvider.METHOD_DELIVER,
+                            serviceName(uid),
+                            extras,
+                        )
+                    }.onSuccess { delivered = true }.onFailure { lastError = it }
+                }
+            }
+            if (!delivered) {
+                val oldCall =
+                    lookupCall(
+                        String::class.java,
+                        String::class.java,
+                        String::class.java,
+                        String::class.java,
+                        Bundle::class.java,
+                    )
+                if (oldCall != null) {
+                    runCatching {
+                        oldCall.invoke(
                             provider,
                             "com.suanran.dreambox2",
                             null,
@@ -217,7 +232,11 @@ object RootTunMain {
                             serviceName(uid),
                             extras,
                         )
+                    }.onSuccess { delivered = true }.onFailure { lastError = it }
                 }
+            }
+            if (!delivered) {
+                throw lastError ?: NoSuchMethodException("IContentProvider.call")
             }
             log.append("ROOT_TUN root-main: binder pushed via provider")
         }.onFailure {
