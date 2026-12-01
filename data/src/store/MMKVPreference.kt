@@ -374,10 +374,10 @@ abstract class MMKVPreference(
                     Preference(
                             state = flow.asStateFlow(),
                             update = { value ->
-                                if (skipEqualityCheck || value != flow.value) {
+                                if (skipEqualityCheck || value != getter(key, default)) {
                                     setter(key, value)
-                                    flow.value = value
                                 }
+                                flow.value = value
                             },
                             get = { getter(key, default) },
                             refreshState = {

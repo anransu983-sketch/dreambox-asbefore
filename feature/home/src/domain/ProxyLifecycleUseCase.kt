@@ -49,10 +49,22 @@ class ProxyLifecycleUseCase(
     ) {
         try {
             if (networkSettingsStore.runMode.value == mode) return
-            if (mode == com.suanran.dreambox.core.model.tunnel.RunMode.Tun) {
+            if (
+                mode == com.suanran.dreambox.core.model.tunnel.RunMode.Tun ||
+                    mode == com.suanran.dreambox.core.model.tunnel.RunMode.Ebpf
+            ) {
                 val rootStatus = proxyFacade.evaluateRootAccess()
                 if (!rootStatus.canStartRootTun) {
                     onError(rootStatus.rootTunBlockedMessage())
+                    return
+                }
+                if (
+                    mode == com.suanran.dreambox.core.model.tunnel.RunMode.Ebpf &&
+                        !com.suanran.dreambox.core.kernel.KernelManager.isEbpfKernelActive(
+                            com.suanran.dreambox.core.Global.application
+                        )
+                ) {
+                    onError("eBPF kernel is not active")
                     return
                 }
             }

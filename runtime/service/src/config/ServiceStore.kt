@@ -233,69 +233,69 @@ class ServiceStore : ServiceStateReader {
         }
 
     var rootTunIfName: String
-        get() = readString("rootTunIfName", "root_tun_if_name", "FlyCat")
+        get() = readString("tunIfName", "root_tun_if_name", "FlyCat")
         set(value) {
-            networkSettings.encode("rootTunIfName", value)
+            networkSettings.encode("tunIfName", value)
             store.provider.setString("root_tun_if_name", value)
         }
 
     var rootTunMtu: Int
-        get() = readInt("rootTunMtu", "root_tun_mtu", 1500)
+        get() = readInt("tunMtu", "root_tun_mtu", 9000)
         set(value) {
-            networkSettings.encode("rootTunMtu", value)
+            networkSettings.encode("tunMtu", value)
             store.provider.setInt("root_tun_mtu", value)
         }
 
     var rootTunAutoRoute: Boolean
-        get() = readBoolean("rootTunAutoRoute", "root_tun_auto_route", true)
+        get() = readBoolean("tunAutoRoute", "root_tun_auto_route", true)
         set(value) {
-            networkSettings.encode("rootTunAutoRoute", value)
+            networkSettings.encode("tunAutoRoute", value)
             store.provider.setBoolean("root_tun_auto_route", value)
         }
 
     var rootTunStrictRoute: Boolean
-        get() = readBoolean("rootTunStrictRoute", "root_tun_strict_route", true)
+        get() = readBoolean("tunStrictRoute", "root_tun_strict_route", false)
         set(value) {
-            networkSettings.encode("rootTunStrictRoute", value)
+            networkSettings.encode("tunStrictRoute", value)
             store.provider.setBoolean("root_tun_strict_route", value)
         }
 
     var rootTunAutoRedirect: Boolean
-        get() = readBoolean("rootTunAutoRedirect", "root_tun_auto_redirect", true)
+        get() = readBoolean("tunAutoRedirect", "root_tun_auto_redirect", true)
         set(value) {
-            networkSettings.encode("rootTunAutoRedirect", value)
+            networkSettings.encode("tunAutoRedirect", value)
             store.provider.setBoolean("root_tun_auto_redirect", value)
         }
 
     var rootTunIncludeAndroidUser: List<Int>
-        get() = readIntList("rootTunIncludeAndroidUser", listOf(0, 10))
+        get() = readIntList("tunIncludeAndroidUser", emptyList())
         set(value) {
-            networkSettings.encode("rootTunIncludeAndroidUser", json.encodeToString(value))
+            networkSettings.encode("tunIncludeAndroidUser", json.encodeToString(value))
         }
 
     var rootTunRouteExcludeAddress: List<String>
-        get() = readStringList("rootTunRouteExcludeAddress", emptyList())
+        get() = readStringList("tunRouteExcludeAddress", emptyList())
         set(value) {
-            networkSettings.encode("rootTunRouteExcludeAddress", json.encodeToString(value))
+            networkSettings.encode("tunRouteExcludeAddress", json.encodeToString(value))
         }
 
     var tunDnsMode: TunDnsMode
-        get() = readEnum("rootTunDnsMode", TunDnsMode.RedirHost)
+        get() = readEnum("tunDnsMode", TunDnsMode.RedirHost)
         set(value) {
-            networkSettings.encode("rootTunDnsMode", value.name)
+            networkSettings.encode("tunDnsMode", value.name)
         }
 
     var rootTunFakeIpRange: String
-        get() = readString("rootTunFakeIpRange", "root_tun_fake_ip_range", "198.18.0.1/16")
+        get() = readString("tunFakeIpRange", "root_tun_fake_ip_range", "198.18.0.1/16")
         set(value) {
-            networkSettings.encode("rootTunFakeIpRange", value)
+            networkSettings.encode("tunFakeIpRange", value)
             store.provider.setString("root_tun_fake_ip_range", value)
         }
 
     var rootTunFakeIpRange6: String
-        get() = readString("rootTunFakeIpRange6", "root_tun_fake_ip_range6", "fc00::/18")
+        get() = readString("tunFakeIpRange6", "root_tun_fake_ip_range6", "fc00::/18")
         set(value) {
-            networkSettings.encode("rootTunFakeIpRange6", value)
+            networkSettings.encode("tunFakeIpRange6", value)
             store.provider.setString("root_tun_fake_ip_range6", value)
         }
 

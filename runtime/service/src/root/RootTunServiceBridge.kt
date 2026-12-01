@@ -50,9 +50,22 @@ internal object RootTunServiceBridge {
 
     private suspend fun disconnect() = binding.disconnect()
 
-    suspend fun start(context: Context): RootTunOperationResult {
+    suspend fun start(
+        context: Context,
+        mode: com.suanran.dreambox.core.model.tunnel.RunMode =
+            com.suanran.dreambox.core.model.tunnel.RunMode.Tun,
+    ): RootTunOperationResult {
         val appContext = context.appContextOrSelf
-        val request = RootTunStartRequest(source = "service.bridge.start")
+        val effectiveMode =
+            if (
+                mode == com.suanran.dreambox.core.model.tunnel.RunMode.Ebpf &&
+                    !com.suanran.dreambox.core.kernel.KernelManager.isEbpfKernelActive(appContext)
+            ) {
+                com.suanran.dreambox.core.model.tunnel.RunMode.Tun
+            } else {
+                mode
+            }
+        val request = RootTunStartRequest(source = "service.bridge.start", mode = effectiveMode)
         val result =
             withContext(Dispatchers.IO) {
                 val service = bind(context)

@@ -185,7 +185,7 @@ class ProxyTileService : TileService() {
                         RunMode.Tun, RunMode.Ebpf -> {
                             val result =
                                 withContext(Dispatchers.IO) {
-                                    RootTunServiceBridge.start(applicationContext)
+                                    RootTunServiceBridge.start(applicationContext, currentMode)
                                 }
                             if (!result.success) {
                                 error(result.error ?: "RootTun/eBPF start failed")

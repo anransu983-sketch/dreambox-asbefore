@@ -201,7 +201,7 @@ class AutoRestartService : Service() {
                 RuntimeServiceLauncher.start(this, RunMode.VpnService, startupSource)
             }
             RunMode.Tun, RunMode.Ebpf -> {
-                val result = RootTunServiceBridge.start(this)
+                val result = RootTunServiceBridge.start(this, bootstrap.runMode)
                 if (!result.success) {
                     error(result.error ?: "RootTun/eBPF auto start failed")
                 }

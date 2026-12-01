@@ -312,6 +312,16 @@ class NetworkSettingsViewModel(
     fun onRunModeChange(mode: RunMode) {
         if (mode == RunMode.Ebpf && !_ebpfAvailable.value) return
         controller.setRunMode(mode)
+        if (proxyFacade.isRunning.value) {
+            viewModelScope.launch { proxyFacade.startProxy(mode) }
+        }
+    }
+
+    fun refreshRootAvailability() {
+        viewModelScope.launch {
+            _rootAvailable.value = proxyFacade.evaluateRootAccess().canStartRootTun
+            refreshEbpfAvailability()
+        }
     }
 
     fun onEbpfBypassCnChange(enabled: Boolean) {
@@ -551,6 +561,7 @@ class NetworkSettingsViewModel(
                     _activeKernelId.value = id
                 }
                 refreshInstalledKernelCommits()
+                _activeKernelId.value = KernelManager.activeKernelId(getApplication())
                 refreshEbpfAvailability()
                 if (_activeKernelId.value != KernelManager.BUNDLED_ALPHA_ID) {
                     _restartRequired.value = true

@@ -67,7 +67,7 @@ private object FlexCapabilitiesSerializer : KSerializer<Set<String>> {
         val json = (decoder as? JsonDecoder)?.decodeJsonElement() ?: return emptySet()
         return when (json) {
             is JsonArray -> json.map { it.jsonPrimitive.content }.filter { it.isNotEmpty() }.toSet()
-            is JsonPrimitive -> if (json.content.isEmpty()) emptySet() else setOf(json.content)
+            is JsonPrimitive -> json.content.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             else -> emptySet()
         }
     }
