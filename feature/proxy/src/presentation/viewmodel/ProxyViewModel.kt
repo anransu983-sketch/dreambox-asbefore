@@ -492,7 +492,7 @@ class ProxyViewModel(
                 ?: return IsolationSelfCheckItem("系统代发归属", "未核", "连接列表读取失败")
         fun field(conn: com.suanran.dreambox.core.model.ConnectionInfo, key: String): String =
             Regex(""""$key"\s*:\s*"([^"]*)"""")
-                .find(conn.metadata.toString())
+                .find(conn.toString())
                 ?.groupValues
                 ?.get(1)
                 ?.trim()
