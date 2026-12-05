@@ -33,7 +33,7 @@ val featureProxyDomainModule = module {
 }
 
 val featureProxyViewModelModule = module {
-    viewModel { ProxyViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get(), androidContext()) }
+    viewModel { ProxyViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), androidContext()) }
     viewModel { ProvidersViewModel(get(), get()) }
 }
 

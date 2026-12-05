@@ -75,6 +75,7 @@ class ProxyViewModel(
     private val profileRepository: ProfileRepositoryContract,
     private val networkSettingsController: NetworkSettingsControllerContract,
     private val privilegedAccess: com.suanran.dreambox.core.contract.PrivilegedAccessReader,
+    private val runtimeRuleRepository: com.suanran.dreambox.core.contract.RuntimeRuleRepository,
     private val appContext: Context,
 ) :
     ContractStateViewModel<ProxyViewModel.ProxyUiState, ProxyViewModel.ProxyUiEffect>(
@@ -263,7 +264,21 @@ class ProxyViewModel(
         }
     }
 
-    private fun buildIsolationSelfCheckItems(): List<IsolationSelfCheckItem> {
+    /** 生效规则里 STUN 拦截规则（REJECT 且命中 STUN 关键词或 STUN 端口）的命中总数；查不到返回 null。 */
+    private suspend fun stunRejectHitCount(): Long? {
+        val rules = runCatching { runtimeRuleRepository.queryRules() }.getOrNull() ?: return null
+        val stunPorts = setOf("3478", "3479", "5349", "19302", "19305")
+        val matched =
+            rules.filter { rule ->
+                !rule.disabled &&
+                    rule.proxy.equals("REJECT", ignoreCase = true) &&
+                    (rule.payload.contains("stun", ignoreCase = true) ||
+                        rule.payload.split(',', '/', '-').any { it.trim() in stunPorts })
+            }
+        return if (matched.isEmpty()) null else matched.sumOf { it.hitCount }
+    }
+
+    private suspend fun buildIsolationSelfCheckItems(): List<IsolationSelfCheckItem> {
         val filesDir = appContext.filesDir
         val enabled = AppBindingStore.load(filesDir).filter { it.enabled }
         if (enabled.isEmpty()) {
@@ -373,7 +388,8 @@ class ProxyViewModel(
                 }
         }
 
-        // 4) STUN 回显
+        // 4) STUN 回显（探针前后对 STUN REJECT 规则命中计数，增量即拦截的直接证据）
+        val stunRejectHitsBefore = stunRejectHitCount()
         for ((index, binding) in enabled.withIndex()) {
             val probe =
                 EnvironmentProbe.probeStunSrflxViaSocks(
@@ -383,8 +399,20 @@ class ProxyViewModel(
                 )
             val srflx = probe.srflx
             val expected = binding.baselineExitIp.ifBlank { probeExitByIndex[index].orEmpty() }
+            val stunRejectHitsAfter = stunRejectHitCount()
+            val intercepted =
+                stunRejectHitsBefore != null &&
+                    stunRejectHitsAfter != null &&
+                    stunRejectHitsAfter > stunRejectHitsBefore
             items +=
                 when {
+                    srflx == null && intercepted ->
+                        IsolationSelfCheckItem(
+                            "STUN·${binding.appLabel}",
+                            "过",
+                            "STUN 被拦截（探针期间 STUN REJECT 规则命中 " +
+                                "${stunRejectHitsAfter!! - stunRejectHitsBefore!!} 次）",
+                        )
                     srflx == null ->
                         IsolationSelfCheckItem(
                             "STUN·${binding.appLabel}",
