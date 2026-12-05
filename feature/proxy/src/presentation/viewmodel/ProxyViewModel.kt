@@ -24,6 +24,8 @@ package com.suanran.dreambox.feature.proxy.presentation.viewmodel
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.lifecycle.viewModelScope
 import com.suanran.dreambox.core.contract.AppSettingsReader
 import com.suanran.dreambox.core.contract.ConnectionRepository
@@ -235,7 +237,7 @@ class ProxyViewModel(
         _isolationSelfCheckItems.asStateFlow()
 
     /**
-     * 一键自检：常驻链、出口一致、DNS、STUN 回显、进程归属一次查完。
+     * 一键自检：常驻链、出口一致、DNS、STUN 回显、进程归属、VPN 可见性一次查完。
      * 每一项都以实查证据判定；探针不通、链读不到、基线缺失分别报不过/未核，不假过。
      */
     fun runIsolationSelfCheck() {
@@ -479,6 +481,8 @@ class ProxyViewModel(
             }
         // 6) 系统代发归属：扫当前连接里绑定应用相关域名是否由绑定进程发出。
         items += systemDelegatedItem(enabled.map { it.packageName })
+        // 7) VPN 可见性：只读核应用能看到的面——系统 VPN 网络与隧道网卡枚举。
+        items += vpnVisibilityItem()
         return items
     }
 
@@ -528,6 +532,53 @@ class ProxyViewModel(
                 "不过",
                 "${field(first, "host")} 由 ${field(first, "process").ifBlank { "未知进程" }} 发出",
             )
+        }
+    }
+
+    /**
+     * VPN 可见性：以普通应用的视角只读核两件事——系统里有没有 VPN 网络
+     * （ConnectivityManager 可直接查到），以及隧道网卡能否被枚举。
+     * 有 VPN 网络即报不过；无 VPN 网络但隧道网卡可枚举时报未核（可见面存在，
+     * 应用是否据此识别取决于它自己的查法）；两项都查不到才报过。
+     */
+    private fun vpnVisibilityItem(): IsolationSelfCheckItem {
+        val connectivity =
+            appContext.getSystemService(ConnectivityManager::class.java)
+                ?: return IsolationSelfCheckItem("VPN可见性", "未核", "连接服务读取失败")
+        val vpnNetworks =
+            runCatching {
+                connectivity.allNetworks.count { network ->
+                    connectivity.getNetworkCapabilities(network)
+                        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                }
+            }.getOrNull()
+                ?: return IsolationSelfCheckItem("VPN可见性", "未核", "网络列表读取失败")
+        val tunnelInterfaces =
+            runCatching {
+                java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
+                    .filter { iface ->
+                        runCatching { iface.isUp && !iface.isLoopback && iface.isPointToPoint }
+                            .getOrDefault(false)
+                    }
+                    .map { it.name }
+            }.getOrNull()
+        return when {
+            vpnNetworks > 0 ->
+                IsolationSelfCheckItem(
+                    "VPN可见性",
+                    "不过",
+                    "系统存在 $vpnNetworks 个 VPN 网络，应用可直接查到",
+                )
+            tunnelInterfaces == null ->
+                IsolationSelfCheckItem("VPN可见性", "未核", "无 VPN 网络，网卡枚举读取失败")
+            tunnelInterfaces.isNotEmpty() ->
+                IsolationSelfCheckItem(
+                    "VPN可见性",
+                    "未核",
+                    "无 VPN 网络，但隧道网卡可枚举：${tunnelInterfaces.joinToString("、")}",
+                )
+            else ->
+                IsolationSelfCheckItem("VPN可见性", "过", "无 VPN 网络，网卡枚举无隧道网卡")
         }
     }
 
