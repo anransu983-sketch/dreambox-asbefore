@@ -406,6 +406,13 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
             if (currentOwner != RuntimeOwner.None) {
                 stopProxyInternal(targetMode = mode, completeImmediately = true)
             }
+            // detectOwner 优先报 RootTun，主 VPN 残留会被遮住：目标是 RootTun 时把残留主 TUN 一并停掉。
+            if (targetOwner == RuntimeOwner.RootTun && isLocalSessionActive(RunMode.VpnService)) {
+                safeRunSilent("ProxyFacade", "Stop stale TUN fd") { Clash.stopTun() }
+                safeRun("ProxyFacade", "Stop stale LocalTun") {
+                    runtimeControl.stop(RuntimeOwner.LocalTun)
+                }
+            }
 
             val generation = nextGeneration()
 

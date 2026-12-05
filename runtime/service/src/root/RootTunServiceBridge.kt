@@ -74,7 +74,14 @@ internal object RootTunServiceBridge {
                 rootTunDecode<RootTunOperationResult>(resultJson)
             }
         if (result.success) {
-            // RootTun 已起：停隔离守护，避免守护 VPN 接口残留（常驻链不撤销）。
+            // RootTun 已起：停残留主 VPN 与隔离守护，避免 VPN 接口残留（常驻链不撤销）。
+            runCatching { com.suanran.dreambox.core.Clash.stopTun() }
+            runCatching {
+                com.suanran.dreambox.runtime.service.session.RuntimeServiceLauncher.stop(
+                    appContext,
+                    com.suanran.dreambox.core.model.tunnel.RunMode.VpnService,
+                )
+            }
             IsolationGuardService.stop(appContext)
             RootTunService.start(appContext)
         }
