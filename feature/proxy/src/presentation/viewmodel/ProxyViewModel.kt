@@ -38,7 +38,6 @@ import com.suanran.dreambox.core.model.proxy.DelayTestMode
 import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyDisplayMode
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
-import kotlinx.serialization.json.jsonPrimitive
 import com.suanran.dreambox.core.model.proxy.ProxySortMode
 import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.core.util.AppBindingStore
@@ -492,9 +491,12 @@ class ProxyViewModel(
             runCatching { connectionRepository.queryConnections() }.getOrNull()
                 ?: return IsolationSelfCheckItem("系统代发归属", "未核", "连接列表读取失败")
         fun field(conn: com.suanran.dreambox.core.model.ConnectionInfo, key: String): String =
-            conn.metadata[key]?.let {
-                runCatching { it.jsonPrimitive.content }.getOrNull()
-            }?.trim().orEmpty()
+            Regex(""""$key"\s*:\s*"([^"]*)"""")
+                .find(conn.metadata.toString())
+                ?.groupValues
+                ?.get(1)
+                ?.trim()
+                .orEmpty()
         val relevant =
             snapshot.connections.filter { conn ->
                 val host = (field(conn, "sniffHost") + " " + field(conn, "host")).lowercase()
