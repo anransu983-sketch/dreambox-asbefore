@@ -24,6 +24,7 @@ package com.suanran.dreambox.feature.proxy.presentation.screen
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -143,6 +144,32 @@ internal fun AppBindingsSheet(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                     ) {
                         Column(modifier = Modifier.padding(spacing.space16)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "状态",
+                            style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.Bold),
+                            color = MiuixTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (privilegeChecked && privilegeAvailable) {
+                            Box(
+                                modifier =
+                                    Modifier.background(
+                                        Color(0xFFE3F4E8),
+                                        androidx.compose.foundation.shape.RoundedCornerShape(50),
+                                    ).padding(horizontal = spacing.space8, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = "已生效",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = Color(0xFF2E9E5B),
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = "绑定的应用只走指定节点，节点不在或不通就断网，不会切到别的 IP。出口 IP 或运营商一变也会立刻断网，确认新环境后才恢复。",
                         style = MiuixTheme.textStyles.footnote1,
@@ -183,6 +210,12 @@ internal fun AppBindingsSheet(
                         Text(text = if (selfCheckRunning) "自检中…" else "一键自检")
                     }
                     if (selfCheckItems.isNotEmpty()) {
+                        Text(
+                            text = "自检结果",
+                            style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.Bold),
+                            color = MiuixTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(bottom = spacing.space8),
+                        )
                         Column(modifier = Modifier.padding(bottom = spacing.space8)) {
                             selfCheckItems.forEach { item ->
                                 Row(
@@ -234,6 +267,12 @@ internal fun AppBindingsSheet(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                     ) {
                         Column(modifier = Modifier.padding(spacing.space16)) {
+                    Text(
+                        text = "触发行为",
+                        style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.Bold),
+                        color = MiuixTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(bottom = spacing.space8),
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                         verticalAlignment = Alignment.CenterVertically,
@@ -289,7 +328,10 @@ internal fun AppBindingsSheet(
                         )
                     } else {
                         val leafNodeNames = remember(leafNodes) { leafNodes.map { it.name }.toSet() }
-                        LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                        top.yukonga.miuix.kmp.basic.Card(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+                        ) {
+                        LazyColumn(modifier = Modifier.heightIn(max = 420.dp).padding(spacing.space16)) {
                             items(bindings, key = { it.packageName }) { binding ->
                                 BindingOverviewRow(
                                     binding = binding,
@@ -304,6 +346,7 @@ internal fun AppBindingsSheet(
                                     },
                                 )
                             }
+                        }
                         }
                     }
                     Text(
