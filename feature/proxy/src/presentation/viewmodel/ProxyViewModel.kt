@@ -570,6 +570,21 @@ class ProxyViewModel(
                     }
                     .map { it.name }
             }.getOrNull()
+        val runningServices =
+            runCatching {
+                appContext.getSystemService(android.app.ActivityManager::class.java)
+                    ?.getRunningServices(Int.MAX_VALUE)
+                    ?.map { it.service.className }
+                    .orEmpty()
+            }.getOrDefault(emptyList())
+        val serviceDetail =
+            when {
+                "com.suanran.dreambox.runtime.service.android.IsolationGuardService" in runningServices ->
+                    "，守护运行中"
+                "com.suanran.dreambox.runtime.service.android.TunService" in runningServices ->
+                    "，主VPN运行中"
+                else -> ""
+            }
         return when {
             vpnNetworks > 0 ->
                 IsolationSelfCheckItem(
@@ -579,6 +594,7 @@ class ProxyViewModel(
                         vpnOwners.filter { it.isNotBlank() }.distinct().takeIf { it.isNotEmpty() }
                             ?.let { "（归属 ${it.joinToString("、")}）" }
                             .orEmpty() +
+                        serviceDetail +
                         "，应用可直接查到",
                 )
             tunnelInterfaces == null ->
@@ -1308,6 +1324,13 @@ class ProxyViewModel(
     private fun refreshIsolationGuardIfStopped() {
         val running = runCatching { connectionRepository.isRunning.value }.getOrDefault(false)
         if (running) return
+        // RootTun 启动/运行中 isRunning 可能还没同步，不能误判已停止去拉守护。
+        val rootTunActive =
+            runCatching {
+                com.suanran.dreambox.runtime.api.root.RootTunStatusFlow.current(appContext)
+                    .state.isActiveOrStopping
+            }.getOrDefault(false)
+        if (rootTunActive) return
         val intent =
             android.content.Intent()
                 .setComponent(

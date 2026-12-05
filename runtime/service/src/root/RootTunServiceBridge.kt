@@ -32,6 +32,7 @@ import com.suanran.dreambox.runtime.api.root.RootTunStartRequest
 import com.suanran.dreambox.runtime.api.root.RootTunStatus
 import com.suanran.dreambox.runtime.api.root.rootTunDecode
 import com.suanran.dreambox.runtime.api.root.rootTunEncode
+import com.suanran.dreambox.runtime.service.android.IsolationGuardService
 import com.suanran.dreambox.runtime.service.android.RootTunService
 import com.suanran.dreambox.service.root.IRootTunService
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +74,8 @@ internal object RootTunServiceBridge {
                 rootTunDecode<RootTunOperationResult>(resultJson)
             }
         if (result.success) {
+            // RootTun 已起：停隔离守护，避免守护 VPN 接口残留（常驻链不撤销）。
+            IsolationGuardService.stop(appContext)
             RootTunService.start(appContext)
         }
         return result
