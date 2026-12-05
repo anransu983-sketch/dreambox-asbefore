@@ -1162,8 +1162,9 @@ class SessionRuntime(
     }
 
     private companion object {
-        private const val PROXY_GROUP_READY_RETRY_COUNT = 10
-        private const val PROXY_GROUP_READY_RETRY_DELAY_MS = 200L
+        // 冷启动（装包后根进程/内核冷加载）2 秒窗口不够，组还没暴露就误判失败；放宽到约 12 秒。
+        private const val PROXY_GROUP_READY_RETRY_COUNT = 40
+        private const val PROXY_GROUP_READY_RETRY_DELAY_MS = 300L
         // 1.207：0 节点不算就绪后，慢订阅要等更久——30 轮 × 300ms ≈ 9 秒上限。
         private const val PROXY_NODES_READY_MAX_POLLS = 30
         private const val PROXY_NODES_READY_DELAY_MS = 300L

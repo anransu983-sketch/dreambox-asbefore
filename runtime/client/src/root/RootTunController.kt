@@ -44,6 +44,7 @@ import com.suanran.dreambox.runtime.api.root.rootTunEncode
 import com.suanran.dreambox.service.root.IRootTunService
 import com.suanran.dreambox.service.root.IRootTunStateObserver
 import com.topjohnwu.superuser.ipc.RootService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -184,6 +185,8 @@ object RootTunController {
                         )
                         trace +=
                             "ROOT_TUN controller: total=${System.currentTimeMillis() - startedAt}ms failed=${error.message}"
+                        // 取消不是失败：回滚后原样抛出，避免界面弹「Job was cancelled」。
+                        if (error is CancellationException) throw error
                         return RootTunOperationResult(
                             success = false,
                             error = error.message ?: "RootTun start failed",

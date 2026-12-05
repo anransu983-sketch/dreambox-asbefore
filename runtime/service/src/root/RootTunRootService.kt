@@ -106,6 +106,18 @@ class RootTunRootService : ContextWrapper(null) {
                 startupLogStore.append(
                     "ROOT_TUN root-service: binder branch=start transport=${spec.transportFingerprint}"
                 )
+                // 已在以同一传输指纹运行：重复 start（自动重启与界面启动撞车）直接成功，不整轮重启。
+                val snapshot = runtimeHost.statePublisher.snapshot()
+                if (
+                    snapshot.state == RuntimePhase.Running &&
+                        snapshot.runtimeReady &&
+                        snapshot.transportFingerprint == spec.transportFingerprint
+                ) {
+                    startupLogStore.append(
+                        "ROOT_TUN root-service: start already running same transport, skip"
+                    )
+                    return encodeResult(RuntimeOperationResult(success = true))
+                }
                 runtimeHost.statePublisher.update(
                     runtimeHost.statePublisher.snapshot()
                         .copy(
