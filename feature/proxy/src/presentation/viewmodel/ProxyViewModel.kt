@@ -264,15 +264,16 @@ class ProxyViewModel(
         }
     }
 
-    /** STUN 拦截规则命中快照：匹配条数与命中总数；规则查不到时 matched=-1。 */
-    private data class StunRejectSnapshot(val matched: Int, val hits: Long)
-
-    private suspend fun stunRejectSnapshot(): StunRejectSnapshot {
+    /**
+     * 绑定应用路径上 STUN 是否先被拦截：比较生效规则里绑定 PROCESS-NAME 规则与首条
+     * STUN 拦截规则的顺序。返回说明文本；拦截在前时 intercepted=true。
+     */
+    private suspend fun stunRuleOrder(packageName: String): Pair<Boolean, String> {
         val rules = runCatching { runtimeRuleRepository.queryRules() }.getOrNull()
-            ?: return StunRejectSnapshot(-1, 0)
+            ?: return false to "规则读取失败"
         val stunPorts = setOf(3478, 3479, 5349, 19302, 19305)
         fun payloadHitsStunPort(payload: String): Boolean {
-            for (token in payload.split(',', '/')) {
+            for (token in payload.split(',', '/', '(', ')')) {
                 val parts = token.trim().split('-')
                 val nums = parts.mapNotNull { it.trim().toIntOrNull() }
                 if (nums.size == 1 && nums[0] in stunPorts) return true
@@ -280,14 +281,27 @@ class ProxyViewModel(
             }
             return false
         }
-        val matched =
-            rules.filter { rule ->
+        val bindingIndex =
+            rules.indexOfFirst { rule ->
                 !rule.disabled &&
-                    rule.proxy.equals("REJECT", ignoreCase = true) &&
+                    rule.type.equals("PROCESS-NAME", ignoreCase = true) &&
+                    rule.payload == packageName
+            }
+        val stunRejectIndex =
+            rules.indexOfFirst { rule ->
+                !rule.disabled &&
+                    (rule.proxy.equals("REJECT", ignoreCase = true) ||
+                        rule.proxy.equals("REJECT-DROP", ignoreCase = true)) &&
                     (rule.payload.contains("stun", ignoreCase = true) ||
                         payloadHitsStunPort(rule.payload))
             }
-        return StunRejectSnapshot(matched.size, matched.sumOf { it.hitCount })
+        return when {
+            stunRejectIndex < 0 -> false to "生效规则无 STUN 拦截规则"
+            bindingIndex < 0 -> false to "绑定规则未找到"
+            stunRejectIndex < bindingIndex ->
+                true to "STUN 拦截规则在绑定规则之前（第 ${stunRejectIndex + 1} 条）"
+            else -> false to "绑定规则在 STUN 拦截之前，STUN 经绑定节点出"
+        }
     }
 
     private suspend fun buildIsolationSelfCheckItems(): List<IsolationSelfCheckItem> {
@@ -400,8 +414,7 @@ class ProxyViewModel(
                 }
         }
 
-        // 4) STUN 回显（探针前后对 STUN REJECT 规则命中计数，增量即拦截的直接证据）
-        val stunRejectBefore = stunRejectSnapshot()
+        // 4) STUN 回显（探针 listener 直绑节点不走规则，拦截与否按绑定应用路径的规则顺序判定）
         for ((index, binding) in enabled.withIndex()) {
             val probe =
                 EnvironmentProbe.probeStunSrflxViaSocks(
@@ -411,24 +424,14 @@ class ProxyViewModel(
                 )
             val srflx = probe.srflx
             val expected = binding.baselineExitIp.ifBlank { probeExitByIndex[index].orEmpty() }
-            val stunRejectAfter = stunRejectSnapshot()
-            val intercepted = stunRejectAfter.hits > stunRejectBefore.hits
-            val ruleDiag =
-                when {
-                    stunRejectBefore.matched < 0 -> "规则读取失败"
-                    stunRejectBefore.matched == 0 -> "生效规则无 STUN 拦截规则"
-                    else ->
-                        "STUN 拦截规则 ${stunRejectBefore.matched} 条，命中 " +
-                            "${stunRejectBefore.hits}→${stunRejectAfter.hits}"
-                }
+            val (intercepted, ruleDiag) = stunRuleOrder(binding.packageName)
             items +=
                 when {
                     srflx == null && intercepted ->
                         IsolationSelfCheckItem(
                             "STUN·${binding.appLabel}",
                             "过",
-                            "STUN 被拦截（探针期间命中增量 " +
-                                "${stunRejectAfter.hits - stunRejectBefore.hits}，$ruleDiag）",
+                            "STUN 被拦截（$ruleDiag）",
                         )
                     srflx == null ->
                         IsolationSelfCheckItem(
