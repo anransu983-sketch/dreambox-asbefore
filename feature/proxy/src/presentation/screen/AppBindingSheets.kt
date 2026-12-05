@@ -32,6 +32,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -129,7 +131,9 @@ internal fun AppBindingsSheet(
     ) {
         Column(
             modifier =
-                Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space8),
+                Modifier.fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = spacing.space16, vertical = spacing.space8),
         ) {
             when (step) {
                 BindingStep.Overview -> {
