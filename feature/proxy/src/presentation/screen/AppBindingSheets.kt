@@ -22,6 +22,8 @@
 package com.suanran.dreambox.feature.proxy.presentation.screen
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -137,6 +139,10 @@ internal fun AppBindingsSheet(
         ) {
             when (step) {
                 BindingStep.Overview -> {
+                    top.yukonga.miuix.kmp.basic.Card(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+                    ) {
+                        Column(modifier = Modifier.padding(spacing.space16)) {
                     Text(
                         text = "绑定的应用只走指定节点，节点不在或不通就断网，不会切到别的 IP。出口 IP 或运营商一变也会立刻断网，确认新环境后才恢复。",
                         style = MiuixTheme.textStyles.footnote1,
@@ -164,6 +170,12 @@ internal fun AppBindingsSheet(
                             },
                         modifier = Modifier.padding(bottom = spacing.space8),
                     )
+                        }
+                    }
+                    top.yukonga.miuix.kmp.basic.Card(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+                    ) {
+                        Column(modifier = Modifier.padding(spacing.space16)) {
                     top.yukonga.miuix.kmp.basic.Button(
                         onClick = { if (!selfCheckRunning) onRunSelfCheck() },
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
@@ -173,19 +185,55 @@ internal fun AppBindingsSheet(
                     if (selfCheckItems.isNotEmpty()) {
                         Column(modifier = Modifier.padding(bottom = spacing.space8)) {
                             selfCheckItems.forEach { item ->
-                                Text(
-                                    text = "${item.name}：${item.status}（${item.detail}）",
-                                    style = MiuixTheme.textStyles.footnote1,
-                                    color =
-                                        when (item.status) {
-                                            "过" -> MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                            "不过" -> MiuixTheme.colorScheme.error
-                                            else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                        },
-                                )
+                                Row(
+                                    modifier = Modifier.padding(bottom = spacing.space8),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        modifier =
+                                            Modifier.size(20.dp)
+                                                .background(
+                                                    when (item.status) {
+                                                        "过" -> Color(0xFF2E9E5B)
+                                                        "不过" -> MiuixTheme.colorScheme.error
+                                                        else -> Color(0xFF9AA0A6)
+                                                    },
+                                                    androidx.compose.foundation.shape.CircleShape,
+                                                ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text =
+                                                when (item.status) {
+                                                    "过" -> "✓"
+                                                    "不过" -> "✗"
+                                                    else -> "?"
+                                                },
+                                            style = MiuixTheme.textStyles.footnote1,
+                                            color = Color.White,
+                                        )
+                                    }
+                                    Text(
+                                        text = "${item.name}：${item.status}（${item.detail}）",
+                                        style = MiuixTheme.textStyles.footnote1,
+                                        color =
+                                            when (item.status) {
+                                                "过" -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                                "不过" -> MiuixTheme.colorScheme.error
+                                                else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                            },
+                                        modifier = Modifier.padding(start = spacing.space8),
+                                    )
+                                }
                             }
                         }
                     }
+                        }
+                    }
+                    top.yukonga.miuix.kmp.basic.Card(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+                    ) {
+                        Column(modifier = Modifier.padding(spacing.space16)) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                         verticalAlignment = Alignment.CenterVertically,
@@ -229,6 +277,8 @@ internal fun AppBindingsSheet(
                             onCheckedChange = onSetFreezeOnTrip,
                             enabled = privilegeAvailable || freezeOnTrip,
                         )
+                    }
+                        }
                     }
                     if (bindings.isEmpty()) {
                         Text(
