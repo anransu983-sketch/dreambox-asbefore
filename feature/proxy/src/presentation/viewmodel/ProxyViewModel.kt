@@ -264,18 +264,30 @@ class ProxyViewModel(
         }
     }
 
-    /** 生效规则里 STUN 拦截规则（REJECT 且命中 STUN 关键词或 STUN 端口）的命中总数；查不到返回 null。 */
-    private suspend fun stunRejectHitCount(): Long? {
-        val rules = runCatching { runtimeRuleRepository.queryRules() }.getOrNull() ?: return null
-        val stunPorts = setOf("3478", "3479", "5349", "19302", "19305")
+    /** STUN 拦截规则命中快照：匹配条数与命中总数；规则查不到时 matched=-1。 */
+    private data class StunRejectSnapshot(val matched: Int, val hits: Long)
+
+    private suspend fun stunRejectSnapshot(): StunRejectSnapshot {
+        val rules = runCatching { runtimeRuleRepository.queryRules() }.getOrNull()
+            ?: return StunRejectSnapshot(-1, 0)
+        val stunPorts = setOf(3478, 3479, 5349, 19302, 19305)
+        fun payloadHitsStunPort(payload: String): Boolean {
+            for (token in payload.split(',', '/')) {
+                val parts = token.trim().split('-')
+                val nums = parts.mapNotNull { it.trim().toIntOrNull() }
+                if (nums.size == 1 && nums[0] in stunPorts) return true
+                if (nums.size == 2 && stunPorts.any { it in nums[0]..nums[1] }) return true
+            }
+            return false
+        }
         val matched =
             rules.filter { rule ->
                 !rule.disabled &&
                     rule.proxy.equals("REJECT", ignoreCase = true) &&
                     (rule.payload.contains("stun", ignoreCase = true) ||
-                        rule.payload.split(',', '/', '-').any { it.trim() in stunPorts })
+                        payloadHitsStunPort(rule.payload))
             }
-        return if (matched.isEmpty()) null else matched.sumOf { it.hitCount }
+        return StunRejectSnapshot(matched.size, matched.sumOf { it.hitCount })
     }
 
     private suspend fun buildIsolationSelfCheckItems(): List<IsolationSelfCheckItem> {
@@ -389,7 +401,7 @@ class ProxyViewModel(
         }
 
         // 4) STUN 回显（探针前后对 STUN REJECT 规则命中计数，增量即拦截的直接证据）
-        val stunRejectHitsBefore = stunRejectHitCount()
+        val stunRejectBefore = stunRejectSnapshot()
         for ((index, binding) in enabled.withIndex()) {
             val probe =
                 EnvironmentProbe.probeStunSrflxViaSocks(
@@ -399,25 +411,30 @@ class ProxyViewModel(
                 )
             val srflx = probe.srflx
             val expected = binding.baselineExitIp.ifBlank { probeExitByIndex[index].orEmpty() }
-            val stunRejectHitsAfter = stunRejectHitCount()
-            val intercepted =
-                stunRejectHitsBefore != null &&
-                    stunRejectHitsAfter != null &&
-                    stunRejectHitsAfter > stunRejectHitsBefore
+            val stunRejectAfter = stunRejectSnapshot()
+            val intercepted = stunRejectAfter.hits > stunRejectBefore.hits
+            val ruleDiag =
+                when {
+                    stunRejectBefore.matched < 0 -> "规则读取失败"
+                    stunRejectBefore.matched == 0 -> "生效规则无 STUN 拦截规则"
+                    else ->
+                        "STUN 拦截规则 ${stunRejectBefore.matched} 条，命中 " +
+                            "${stunRejectBefore.hits}→${stunRejectAfter.hits}"
+                }
             items +=
                 when {
                     srflx == null && intercepted ->
                         IsolationSelfCheckItem(
                             "STUN·${binding.appLabel}",
                             "过",
-                            "STUN 被拦截（探针期间 STUN REJECT 规则命中 " +
-                                "${stunRejectHitsAfter!! - stunRejectHitsBefore!!} 次）",
+                            "STUN 被拦截（探针期间命中增量 " +
+                                "${stunRejectAfter.hits - stunRejectBefore.hits}，$ruleDiag）",
                         )
                     srflx == null ->
                         IsolationSelfCheckItem(
                             "STUN·${binding.appLabel}",
                             "未核",
-                            "STUN 未查到回显（${probe.failures.joinToString("；")}）",
+                            "STUN 未查到回显（${probe.failures.joinToString("；")}；$ruleDiag）",
                         )
                     expected.isBlank() ->
                         IsolationSelfCheckItem(
