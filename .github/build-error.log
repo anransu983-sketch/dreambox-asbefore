@@ -1,11 +1,11 @@
 === What went wrong ===
 * What went wrong:
-Execution failed for task ':feature:settings:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
+Execution failed for task ':feature:proxy:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
 > A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
    > Kotlin compiler: UNRESOLVED_IMPORT
        Kotlin compiler error
-         Unresolved reference 'DampingRatioMediumBouncy'.
-         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/FeaturePacksScreen.kt:58
+         Unresolved reference 'json'.
+         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:41
 
 * Try:
 > Run with --stacktrace option to get the stack trace.
@@ -19,15 +19,18 @@ You can use '--warning-mode all' to show the individual deprecation warnings and
 
 For more on this, please refer to https://docs.gradle.org/9.8.0/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
 
-BUILD FAILED in 44s
-598 actionable tasks: 337 executed, 261 from cache
+BUILD FAILED in 39s
+598 actionable tasks: 330 executed, 268 from cache
 Configuration cache entry stored.
 
 === e: / FAILED lines ===
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/FeaturePacksScreen.kt:58:40 Unresolved reference 'DampingRatioMediumBouncy'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/FeaturePacksScreen.kt:59:40 Unresolved reference 'StiffnessMedium'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/FeaturePacksScreen.kt:651:32 Unresolved reference 'DampingRatioMediumBouncy'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/FeaturePacksScreen.kt:651:58 Unresolved reference 'StiffnessMedium'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/FeaturePacksScreen.kt:696:14 None of the following candidates is applicable:
-> Task :feature:settings:compileReleaseKotlin FAILED
-BUILD FAILED in 44s
+> Task :feature:proxy:compileReleaseKotlin FAILED
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:41:30 Unresolved reference 'json'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:18 Cannot access class 'kotlinx.serialization.json.JsonObject'. Check your module classpath for missing or conflicting dependencies.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:26 No 'get' operator method providing array access.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:33 Cannot infer type for type parameter 'T'. Specify it explicitly.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:33 Cannot infer type for type parameter 'R'. Specify it explicitly.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:37 Cannot infer type for type parameter 'T'. Specify it explicitly.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:496:17 Cannot infer type for type parameter 'R'. Specify it explicitly.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:496:34 Unresolved reference 'jsonPrimitive'.
+BUILD FAILED in 39s
