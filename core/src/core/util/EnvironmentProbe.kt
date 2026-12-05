@@ -199,7 +199,9 @@ object EnvironmentProbe {
             val request =
                 byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) +
                     transactionId
-            val packet = socksUdpPacket(host, stunPort, request)
+            val ipv4 =
+                InetAddress.getAllByName(host).firstOrNull { it.address.size == 4 } ?: return null
+            val packet = socksUdpPacketIp(ipv4.hostAddress ?: return null, stunPort, request)
             udp.send(DatagramPacket(packet, packet.size, relay))
             val buffer = ByteArray(2048)
             val received = DatagramPacket(buffer, buffer.size)
