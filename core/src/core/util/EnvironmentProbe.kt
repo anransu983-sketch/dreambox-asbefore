@@ -22,9 +22,13 @@
 package com.suanran.dreambox.core.util
 
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
 import kotlinx.serialization.json.Json
@@ -140,6 +144,254 @@ object EnvironmentProbe {
             null
         }
     }
+
+    /** 探针 SOCKS 监听端口基数，须与 AppBindingOverride 的 PROBE_PORT_BASE 一致。 */
+    const val PROBE_PORT_BASE = 28190
+
+    fun probePort(index: Int): Int = PROBE_PORT_BASE + index
+
+    /** 读探针 SOCKS 凭据（AppBindingOverride 落盘的 appbind_probe_auth.txt）；读不到返回空凭据。 */
+    fun readProbeCredentials(filesDir: File): Pair<String, String> {
+        val text =
+            runCatching { File(filesDir, "appbind_probe_auth.txt").readText().trim() }
+                .getOrNull()
+                .orEmpty()
+        val parts = text.split(":")
+        return if (parts.size == 2 && parts.all { it.isNotEmpty() }) {
+            parts[0] to parts[1]
+        } else {
+            "" to ""
+        }
+    }
+
+    /**
+     * STUN 回显：经绑定探针 SOCKS 的 UDP 通道发 STUN binding 请求，返回服务端看到的
+     * 出口 IP（XOR-MAPPED-ADDRESS）。UDP 不通或解析失败返回 null，调用方报「不过」。
+     */
+    fun probeStunSrflxViaSocks(port: Int, username: String, password: String): String? {
+        return try {
+            val associate = socksUdpAssociate(port, username, password) ?: return null
+            val relay = associate.second
+            associate.first.use {
+                DatagramSocket().use { udp ->
+                    udp.soTimeout = TIMEOUT_MS
+                    val transactionId = ByteArray(12).also(java.security.SecureRandom()::nextBytes)
+                    val request =
+                        byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) +
+                            transactionId
+                    val packet = socksUdpPacket(STUN_HOST, STUN_PORT, request)
+                    udp.send(DatagramPacket(packet, packet.size, relay))
+                    val buffer = ByteArray(2048)
+                    val received = DatagramPacket(buffer, buffer.size)
+                    udp.receive(received)
+                    val payload = socksUdpPayload(received.data, received.length) ?: return null
+                    parseStunSrflx(payload, transactionId)
+                }
+            }
+        } catch (error: Exception) {
+            null
+        }
+    }
+
+    /**
+     * DNS 经绑定通道：经探针 SOCKS 的 UDP 通道向公共解析器发 A 查询，拿到无错误应答
+     * 才算真。只证明 DNS 能经绑定节点往返；直连旁路是否被拦由常驻链核对另行判定。
+     */
+    fun probeDnsViaSocks(port: Int, username: String, password: String): Boolean {
+        return try {
+            val associate = socksUdpAssociate(port, username, password) ?: return false
+            val relay = associate.second
+            associate.first.use {
+                DatagramSocket().use { udp ->
+                    udp.soTimeout = TIMEOUT_MS
+                    val query = buildDnsQuery("api.ipify.org")
+                    val packet = socksUdpPacketIp("8.8.8.8", 53, query)
+                    udp.send(DatagramPacket(packet, packet.size, relay))
+                    val buffer = ByteArray(2048)
+                    val received = DatagramPacket(buffer, buffer.size)
+                    udp.receive(received)
+                    val payload = socksUdpPayload(received.data, received.length) ?: return false
+                    if (payload.size < 12) return false
+                    val rcode = payload[3].toInt() and 0x0F
+                    val answers =
+                        ((payload[6].toInt() and 0xFF) shl 8) or (payload[7].toInt() and 0xFF)
+                    rcode == 0 && answers > 0
+                }
+            }
+        } catch (error: Exception) {
+            false
+        }
+    }
+
+    private fun socksUdpAssociate(
+        port: Int,
+        username: String,
+        password: String,
+    ): Pair<Socket, InetSocketAddress>? {
+        val socket = Socket()
+        try {
+            socket.connect(InetSocketAddress("127.0.0.1", port), TIMEOUT_MS)
+            socket.soTimeout = TIMEOUT_MS
+            val out = socket.getOutputStream()
+            val input = socket.getInputStream()
+            val useAuth = username.isNotEmpty()
+            out.write(if (useAuth) byteArrayOf(0x05, 0x01, 0x02) else byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            val greeting = ByteArray(2)
+            if (readFully(input, greeting) != 2 || greeting[0] != 0x05.toByte()) return null
+            if (useAuth) {
+                if (greeting[1] != 0x02.toByte()) return null
+                val user = username.toByteArray(Charsets.US_ASCII)
+                val pass = password.toByteArray(Charsets.US_ASCII)
+                out.write(
+                    byteArrayOf(0x01, user.size.toByte()) + user +
+                        byteArrayOf(pass.size.toByte()) + pass
+                )
+                out.flush()
+                val authReply = ByteArray(2)
+                if (
+                    readFully(input, authReply) != 2 ||
+                        authReply[0] != 0x01.toByte() ||
+                        authReply[1] != 0x00.toByte()
+                ) {
+                    return null
+                }
+            }
+            // UDP ASSOCIATE，绑定地址给 0.0.0.0:0。
+            out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+            out.flush()
+            val header = ByteArray(4)
+            if (readFully(input, header) != 4) return null
+            if (header[0] != 0x05.toByte() || header[1] != 0x00.toByte()) return null
+            val relayHost: String =
+                when (header[3].toInt()) {
+                    0x01 -> {
+                        val addr = ByteArray(4)
+                        if (readFully(input, addr) != 4) return null
+                        InetAddress.getByAddress(addr).hostAddress ?: return null
+                    }
+                    0x03 -> {
+                        val lenByte = ByteArray(1)
+                        if (readFully(input, lenByte) != 1) return null
+                        val addr = ByteArray(lenByte[0].toInt() and 0xFF)
+                        if (readFully(input, addr) != addr.size) return null
+                        String(addr, Charsets.US_ASCII)
+                    }
+                    0x04 -> {
+                        val addr = ByteArray(16)
+                        if (readFully(input, addr) != 16) return null
+                        InetAddress.getByAddress(addr).hostAddress ?: return null
+                    }
+                    else -> return null
+                }
+            val portBytes = ByteArray(2)
+            if (readFully(input, portBytes) != 2) return null
+            val relayPort =
+                ((portBytes[0].toInt() and 0xFF) shl 8) or (portBytes[1].toInt() and 0xFF)
+            val host = if (relayHost == "0.0.0.0" || relayHost == "::") "127.0.0.1" else relayHost
+            return socket to InetSocketAddress(host, relayPort)
+        } catch (error: Exception) {
+            runCatching { socket.close() }
+            return null
+        }
+    }
+
+    private fun socksUdpPacket(host: String, port: Int, payload: ByteArray): ByteArray {
+        val hostBytes = host.toByteArray(Charsets.US_ASCII)
+        return byteArrayOf(0x00, 0x00, 0x00, 0x03, hostBytes.size.toByte()) + hostBytes +
+            byteArrayOf((port shr 8).toByte(), port.toByte()) + payload
+    }
+
+    private fun socksUdpPacketIp(ip: String, port: Int, payload: ByteArray): ByteArray {
+        val addr = InetAddress.getByName(ip).address
+        return byteArrayOf(0x00, 0x00, 0x00, 0x01) + addr +
+            byteArrayOf((port shr 8).toByte(), port.toByte()) + payload
+    }
+
+    private fun socksUdpPayload(data: ByteArray, length: Int): ByteArray? {
+        if (length < 4) return null
+        val headerLength =
+            when (data[3].toInt()) {
+                0x01 -> 4 + 4 + 2
+                0x03 -> {
+                    if (length < 5) return null
+                    4 + 1 + (data[4].toInt() and 0xFF) + 2
+                }
+                0x04 -> 4 + 16 + 2
+                else -> return null
+            }
+        if (length <= headerLength) return null
+        return data.copyOfRange(headerLength, length)
+    }
+
+    private fun parseStunSrflx(payload: ByteArray, transactionId: ByteArray): String? {
+        if (payload.size < 20) return null
+        val type = ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+        if (type != 0x0101) return null
+        val magic =
+            ((payload[4].toInt() and 0xFF) shl 24) or ((payload[5].toInt() and 0xFF) shl 16) or
+                ((payload[6].toInt() and 0xFF) shl 8) or (payload[7].toInt() and 0xFF)
+        if (magic != 0x2112A442) return null
+        if (!payload.copyOfRange(8, 20).contentEquals(transactionId)) return null
+        var offset = 20
+        var mapped: String? = null
+        while (offset + 4 <= payload.size) {
+            val attrType =
+                ((payload[offset].toInt() and 0xFF) shl 8) or (payload[offset + 1].toInt() and 0xFF)
+            val attrLength =
+                ((payload[offset + 2].toInt() and 0xFF) shl 8) or
+                    (payload[offset + 3].toInt() and 0xFF)
+            val valueStart = offset + 4
+            if (valueStart + attrLength > payload.size) return mapped
+            if ((attrType == 0x0020 || attrType == 0x0001) && attrLength >= 8) {
+                val family = payload[valueStart + 1].toInt() and 0xFF
+                if (family == 0x01) {
+                    val raw = payload.copyOfRange(valueStart + 4, valueStart + 8)
+                    val address =
+                        if (attrType == 0x0020) {
+                            ByteArray(4) { i ->
+                                (raw[i].toInt() xor ((magic shr (24 - 8 * i)) and 0xFF)).toByte()
+                            }
+                        } else {
+                            raw
+                        }
+                    val ip = InetAddress.getByAddress(address).hostAddress
+                    if (attrType == 0x0020) return ip
+                    mapped = ip
+                }
+            }
+            offset = valueStart + attrLength + ((4 - attrLength % 4) % 4)
+        }
+        return mapped
+    }
+
+    private fun buildDnsQuery(host: String): ByteArray {
+        val id = java.security.SecureRandom().nextInt(0x10000)
+        val header =
+            byteArrayOf(
+                (id shr 8).toByte(),
+                id.toByte(),
+                0x01,
+                0x00,
+                0x00,
+                0x01,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            )
+        var qname = byteArrayOf()
+        for (label in host.split(".")) {
+            val bytes = label.toByteArray(Charsets.US_ASCII)
+            qname += byteArrayOf(bytes.size.toByte()) + bytes
+        }
+        return header + qname + byteArrayOf(0x00, 0x00, 0x01, 0x00, 0x01)
+    }
+
+    private const val STUN_HOST = "stun.l.google.com"
+    private const val STUN_PORT = 19302
 
     private fun readFully(input: java.io.InputStream, buffer: ByteArray): Int {
         var total = 0

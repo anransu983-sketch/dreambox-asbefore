@@ -35,4 +35,8 @@ object ShizukuAccess : PrivilegedAccessReader {
     override fun hasShizukuPermission(): Boolean = ShizukuManager.hasPermission()
     override fun requestShizukuPermission(callback: (Boolean) -> Unit) = ShizukuManager.requestPermission(callback)
     override fun openShizuku(context: Context): Boolean = ShizukuManager.openShizuku(context)
+    override fun readIsolationChain(
+        uids: List<Int>
+    ): com.suanran.dreambox.core.contract.IsolationChainSnapshot? =
+        com.suanran.dreambox.runtime.service.root.RootPrivilegedActions.readIsolationChain()
 }

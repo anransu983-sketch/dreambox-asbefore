@@ -105,6 +105,15 @@ fun interface AppShutdownHandler {
  * 为设置 UI 提供实时 Shizuku / HyperOS 超级岛访问权限。
  * 由拥有 Shizuku 和超级岛代码的 [runtime:service] 实现。
  */
+/** 应用隔离常驻链快照：链在位与形态、OUTPUT 跳转覆盖到的绑定 UID。 */
+data class IsolationChainSnapshot(
+    val v4ChainPresent: Boolean,
+    val v6ChainPresent: Boolean,
+    val v4ShapeOk: Boolean,
+    val v6ShapeOk: Boolean,
+    val coveredUids: Set<Int>,
+)
+
 interface PrivilegedAccessReader {
     val isSuperIslandSupported: Boolean
     fun hasRootAccess(): Boolean
@@ -112,4 +121,10 @@ interface PrivilegedAccessReader {
     fun hasShizukuPermission(): Boolean
     fun requestShizukuPermission(callback: (Boolean) -> Unit)
     fun openShizuku(context: android.content.Context): Boolean
+
+    /**
+     * 读取隔离常驻链（DREAMBOX_ISO）现状，供一键自检核对。无 root 或读取失败返回 null，
+     * 调用方必须把 null 报为「无法核」，不许当作通过。
+     */
+    fun readIsolationChain(uids: List<Int>): IsolationChainSnapshot? = null
 }

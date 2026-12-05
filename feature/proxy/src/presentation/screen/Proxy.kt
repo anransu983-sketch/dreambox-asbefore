@@ -210,6 +210,10 @@ fun ProxyPager(
     val appBindingFreezeOnTrip by
         proxyViewModel.appBindingFreezeOnTrip.collectAsStateWithLifecycle()
     val appBindingPrivilege by proxyViewModel.appBindingPrivilege.collectAsStateWithLifecycle()
+    val isolationSelfCheckRunning by
+        proxyViewModel.isolationSelfCheckRunning.collectAsStateWithLifecycle()
+    val isolationSelfCheckItems by
+        proxyViewModel.isolationSelfCheckItems.collectAsStateWithLifecycle()
     val bindableApps by proxyViewModel.bindableApps.collectAsStateWithLifecycle()
     val bindableAppsLoading by proxyViewModel.bindableAppsLoading.collectAsStateWithLifecycle()
     val testingGroupNames by proxyViewModel.testingGroupNames.collectAsStateWithLifecycle()
@@ -605,6 +609,9 @@ fun ProxyPager(
                             appBindingShizukuGranted = appBindingPrivilege.shizukuGranted,
                             onRefreshAppBindingPrivilege =
                                 proxyViewModel::refreshAppBindingPrivilege,
+                            isolationSelfCheckRunning = isolationSelfCheckRunning,
+                            isolationSelfCheckItems = isolationSelfCheckItems,
+                            onRunIsolationSelfCheck = proxyViewModel::runIsolationSelfCheck,
                         )
                     }
                 }
@@ -918,6 +925,9 @@ internal fun NodeListPage(
     appBindingRootGranted: Boolean = false,
     appBindingShizukuGranted: Boolean = false,
     onRefreshAppBindingPrivilege: () -> Unit = {},
+    isolationSelfCheckRunning: Boolean = false,
+    isolationSelfCheckItems: List<ProxyViewModel.IsolationSelfCheckItem> = emptyList(),
+    onRunIsolationSelfCheck: () -> Unit = {},
 ) {
     if (group == null) {
         CenteredText(
@@ -1168,6 +1178,9 @@ internal fun NodeListPage(
         rootGranted = appBindingRootGranted,
         shizukuGranted = appBindingShizukuGranted,
         onRefreshPrivilege = onRefreshAppBindingPrivilege,
+        selfCheckRunning = isolationSelfCheckRunning,
+        selfCheckItems = isolationSelfCheckItems,
+        onRunSelfCheck = onRunIsolationSelfCheck,
     )
     NodeBindingSheet(
         show = bindingNodeName != null,

@@ -218,6 +218,230 @@ class ProxyViewModel(
         }
     }
 
+    /** 一键自检单项结果：状态只认实查证据，查不到就是不过/未核并写清原因。 */
+    data class IsolationSelfCheckItem(
+        val name: String,
+        val status: String,
+        val detail: String,
+    )
+
+    private val _isolationSelfCheckRunning = MutableStateFlow(false)
+    val isolationSelfCheckRunning: StateFlow<Boolean> = _isolationSelfCheckRunning.asStateFlow()
+
+    private val _isolationSelfCheckItems =
+        MutableStateFlow<List<IsolationSelfCheckItem>>(emptyList())
+    val isolationSelfCheckItems: StateFlow<List<IsolationSelfCheckItem>> =
+        _isolationSelfCheckItems.asStateFlow()
+
+    /**
+     * 一键自检：常驻链、出口一致、DNS、STUN 回显、进程归属一次查完。
+     * 每一项都以实查证据判定；探针不通、链读不到、基线缺失分别报不过/未核，不假过。
+     */
+    fun runIsolationSelfCheck() {
+        if (_isolationSelfCheckRunning.value) return
+        _isolationSelfCheckRunning.value = true
+        viewModelScope.launch {
+            val items =
+                withContext(Dispatchers.IO) {
+                    runCatching { buildIsolationSelfCheckItems() }
+                        .getOrElse { error ->
+                            listOf(
+                                IsolationSelfCheckItem(
+                                    "自检",
+                                    "不过",
+                                    "自检异常：${error.message ?: error.javaClass.simpleName}",
+                                )
+                            )
+                        }
+                }
+            _isolationSelfCheckItems.value = items
+            _isolationSelfCheckRunning.value = false
+            timber.log.Timber.i(
+                "isolation self-check: " +
+                    items.joinToString(" | ") { "${it.name}=${it.status}(${it.detail})" }
+            )
+        }
+    }
+
+    private fun buildIsolationSelfCheckItems(): List<IsolationSelfCheckItem> {
+        val filesDir = appContext.filesDir
+        val enabled = AppBindingStore.load(filesDir).filter { it.enabled }
+        if (enabled.isEmpty()) {
+            return listOf(IsolationSelfCheckItem("绑定", "未核", "没有启用的隔离绑定"))
+        }
+        val items = mutableListOf<IsolationSelfCheckItem>()
+        val boundUids = enabled.flatMap { resolveBindingUids(it) }.distinct().sorted()
+        val chain = privilegedAccess.readIsolationChain(boundUids)
+
+        // 1) 常驻链
+        items +=
+            when {
+                chain == null ->
+                    IsolationSelfCheckItem("常驻链", "不过", "无 root 或链读取失败，无法核")
+                !chain.v4ChainPresent || !chain.v6ChainPresent ->
+                    IsolationSelfCheckItem(
+                        "常驻链",
+                        "不过",
+                        "链缺失（v4=${chain.v4ChainPresent}，v6=${chain.v6ChainPresent}）",
+                    )
+                !chain.v4ShapeOk || !chain.v6ShapeOk ->
+                    IsolationSelfCheckItem("常驻链", "不过", "链形态异常（DROP 不在链尾）")
+                boundUids.isEmpty() ->
+                    IsolationSelfCheckItem("常驻链", "未核", "绑定 UID 解析不到")
+                !chain.coveredUids.containsAll(boundUids) ->
+                    IsolationSelfCheckItem(
+                        "常驻链",
+                        "不过",
+                        "覆盖 ${chain.coveredUids.size}/${boundUids.size} 个绑定 UID",
+                    )
+                else ->
+                    IsolationSelfCheckItem(
+                        "常驻链",
+                        "过",
+                        "v4/v6 链在位，覆盖 ${boundUids.size} 个绑定 UID",
+                    )
+            }
+
+        val credentials = EnvironmentProbe.readProbeCredentials(filesDir)
+        val probeExitByIndex = mutableMapOf<Int, String?>()
+
+        // 2) 出口一致（逐绑定）
+        for ((index, binding) in enabled.withIndex()) {
+            val exitIp =
+                EnvironmentProbe.probeExitIpViaSocks(
+                    EnvironmentProbe.probePort(index),
+                    credentials.first,
+                    credentials.second,
+                )
+            probeExitByIndex[index] = exitIp
+            items +=
+                when {
+                    exitIp == null ->
+                        IsolationSelfCheckItem(
+                            "出口·${binding.appLabel}",
+                            "不过",
+                            "出口探针不通（代理未运行或节点不通）",
+                        )
+                    binding.baselineExitIp.isBlank() ->
+                        IsolationSelfCheckItem(
+                            "出口·${binding.appLabel}",
+                            "未核",
+                            "出口 $exitIp，基线未建立",
+                        )
+                    exitIp == binding.baselineExitIp ->
+                        IsolationSelfCheckItem("出口·${binding.appLabel}", "过", "出口 $exitIp 与基线一致")
+                    else ->
+                        IsolationSelfCheckItem(
+                            "出口·${binding.appLabel}",
+                            "不过",
+                            "出口 $exitIp 与基线 ${binding.baselineExitIp} 不一致",
+                        )
+                }
+        }
+
+        // 3) DNS：链覆盖保证 53/853 无直连出口，且 DNS 能经绑定通道往返，两项都真才算过。
+        val chainCoversDns =
+            chain != null &&
+                chain.v4ShapeOk &&
+                chain.v6ShapeOk &&
+                boundUids.isNotEmpty() &&
+                chain.coveredUids.containsAll(boundUids)
+        for ((index, binding) in enabled.withIndex()) {
+            val dnsOk =
+                EnvironmentProbe.probeDnsViaSocks(
+                    EnvironmentProbe.probePort(index),
+                    credentials.first,
+                    credentials.second,
+                )
+            items +=
+                when {
+                    !chainCoversDns ->
+                        IsolationSelfCheckItem(
+                            "DNS·${binding.appLabel}",
+                            "不过",
+                            "常驻链未覆盖，53/853 直连旁路未堵实",
+                        )
+                    !dnsOk ->
+                        IsolationSelfCheckItem("DNS·${binding.appLabel}", "不过", "DNS 经绑定通道不通")
+                    else ->
+                        IsolationSelfCheckItem(
+                            "DNS·${binding.appLabel}",
+                            "过",
+                            "链堵直连，DNS 经绑定通道往返正常",
+                        )
+                }
+        }
+
+        // 4) STUN 回显
+        for ((index, binding) in enabled.withIndex()) {
+            val srflx =
+                EnvironmentProbe.probeStunSrflxViaSocks(
+                    EnvironmentProbe.probePort(index),
+                    credentials.first,
+                    credentials.second,
+                )
+            val expected = binding.baselineExitIp.ifBlank { probeExitByIndex[index].orEmpty() }
+            items +=
+                when {
+                    srflx == null ->
+                        IsolationSelfCheckItem(
+                            "STUN·${binding.appLabel}",
+                            "不过",
+                            "STUN 回显探针不通（UDP 未通）",
+                        )
+                    expected.isBlank() ->
+                        IsolationSelfCheckItem(
+                            "STUN·${binding.appLabel}",
+                            "未核",
+                            "回显 $srflx，无基线可比",
+                        )
+                    srflx == expected ->
+                        IsolationSelfCheckItem("STUN·${binding.appLabel}", "过", "回显 $srflx 与出口一致")
+                    else ->
+                        IsolationSelfCheckItem(
+                            "STUN·${binding.appLabel}",
+                            "不过",
+                            "回显 $srflx 与出口 $expected 不一致",
+                        )
+                }
+        }
+
+        // 5) 进程归属：绑定 UID 全被链覆盖才算过；系统代发归属自检不了，单列未核。
+        items +=
+            when {
+                chain == null ->
+                    IsolationSelfCheckItem("进程归属", "不过", "无 root，无法核 UID 覆盖")
+                boundUids.isEmpty() ->
+                    IsolationSelfCheckItem("进程归属", "未核", "绑定 UID 解析不到")
+                chain.coveredUids.containsAll(boundUids) ->
+                    IsolationSelfCheckItem(
+                        "进程归属",
+                        "过",
+                        "绑定 UID ${boundUids.size} 个全被常驻链覆盖",
+                    )
+                else ->
+                    IsolationSelfCheckItem(
+                        "进程归属",
+                        "不过",
+                        "覆盖 ${chain.coveredUids.size}/${boundUids.size} 个绑定 UID",
+                    )
+            }
+        items += IsolationSelfCheckItem("系统代发归属", "未核", "系统代发请求算谁的流量，自检不了")
+        return items
+    }
+
+    private fun resolveBindingUids(binding: AppBinding): List<Int> {
+        val appId =
+            runCatching {
+                    appContext.packageManager.getPackageUid(binding.packageName, 0) % 100000
+                }
+                .getOrNull()
+                ?: return emptyList()
+        val userIds =
+            binding.userIds.ifEmpty { listOf(android.os.Process.myUid() / 100000) }
+        return userIds.map { userId -> userId * 100000 + appId }
+    }
+
     private val _bindableApps = MutableStateFlow<List<BindableApp>>(emptyList())
     val bindableApps: StateFlow<List<BindableApp>> = _bindableApps.asStateFlow()
 

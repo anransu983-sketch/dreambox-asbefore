@@ -172,6 +172,46 @@ internal object RootPrivilegedActions {
         return true
     }
 
+    /**
+     * 一键自检用：只读常驻链现状（链在位、形态、OUTPUT 跳转覆盖的 UID），不改任何规则。
+     * 无 root 或命令失败返回 null，调用方报「无法核」。
+     */
+    fun readIsolationChain(): com.suanran.dreambox.core.contract.IsolationChainSnapshot? {
+        if (!isRootAvailable()) return null
+        fun chainRules(binary: String): List<String>? {
+            val stdout = mutableListOf<String>()
+            val result =
+                runCatching { Shell.cmd("$binary -w 3 -S $ISO_CHAIN").to(stdout).exec() }
+                    .getOrNull() ?: return null
+            if (!result.isSuccess) return null
+            return stdout.map { it.trim() }.filter { it.startsWith("-A $ISO_CHAIN") }
+        }
+        fun shapeOk(rules: List<String>): Boolean {
+            val dropIndex = rules.indexOfFirst { it.endsWith("-j DROP") }
+            if (dropIndex < 0) return false
+            return rules.drop(dropIndex + 1).none { it.endsWith("-j ACCEPT") }
+        }
+        fun coveredUids(binary: String): Set<Int> {
+            val stdout = mutableListOf<String>()
+            val result =
+                runCatching { Shell.cmd("$binary -w 3 -S OUTPUT").to(stdout).exec() }
+                    .getOrNull() ?: return emptySet()
+            if (!result.isSuccess) return emptySet()
+            val pattern = Regex("""--uid-owner (\d+) -j $ISO_CHAIN""")
+            return stdout.mapNotNull { pattern.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+                .toSet()
+        }
+        val v4Rules = chainRules("iptables")
+        val v6Rules = chainRules("ip6tables")
+        return com.suanran.dreambox.core.contract.IsolationChainSnapshot(
+            v4ChainPresent = v4Rules != null,
+            v6ChainPresent = v6Rules != null,
+            v4ShapeOk = v4Rules?.let(::shapeOk) ?: false,
+            v6ShapeOk = v6Rules?.let(::shapeOk) ?: false,
+            coveredUids = coveredUids("iptables") + coveredUids("ip6tables"),
+        )
+    }
+
     private fun verifyChainShape(binary: String): Boolean {
         val stdout = mutableListOf<String>()
         val result =

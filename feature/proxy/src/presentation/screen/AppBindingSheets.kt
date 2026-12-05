@@ -102,6 +102,9 @@ internal fun AppBindingsSheet(
     rootGranted: Boolean = false,
     shizukuGranted: Boolean = false,
     onRefreshPrivilege: () -> Unit = {},
+    selfCheckRunning: Boolean = false,
+    selfCheckItems: List<ProxyViewModel.IsolationSelfCheckItem> = emptyList(),
+    onRunSelfCheck: () -> Unit = {},
 ) {
     val privilegeAvailable = rootGranted || shizukuGranted
     val spacing = LocalSpacing.current
@@ -157,6 +160,28 @@ internal fun AppBindingsSheet(
                             },
                         modifier = Modifier.padding(bottom = spacing.space8),
                     )
+                    top.yukonga.miuix.kmp.basic.Button(
+                        onClick = { if (!selfCheckRunning) onRunSelfCheck() },
+                        modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+                    ) {
+                        Text(text = if (selfCheckRunning) "自检中…" else "一键自检")
+                    }
+                    if (selfCheckItems.isNotEmpty()) {
+                        Column(modifier = Modifier.padding(bottom = spacing.space8)) {
+                            selfCheckItems.forEach { item ->
+                                Text(
+                                    text = "${item.name}：${item.status}（${item.detail}）",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color =
+                                        when (item.status) {
+                                            "过" -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                            "不过" -> MiuixTheme.colorScheme.error
+                                            else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        },
+                                )
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                         verticalAlignment = Alignment.CenterVertically,
