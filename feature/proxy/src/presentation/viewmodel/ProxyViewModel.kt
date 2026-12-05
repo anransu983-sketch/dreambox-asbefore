@@ -298,7 +298,8 @@ class ProxyViewModel(
                     IsolationSelfCheckItem(
                         "常驻链",
                         "过",
-                        "v4/v6 链在位，覆盖 ${boundUids.size} 个绑定 UID",
+                        "v4/v6 链在位，覆盖 ${boundUids.size} 个绑定 UID" +
+                            "，DROP 计数 v4 ${chain.dropPacketsV4}/v6 ${chain.dropPacketsV6}",
                     )
             }
 
@@ -374,12 +375,13 @@ class ProxyViewModel(
 
         // 4) STUN 回显
         for ((index, binding) in enabled.withIndex()) {
-            val srflx =
+            val probe =
                 EnvironmentProbe.probeStunSrflxViaSocks(
                     EnvironmentProbe.probePort(index),
                     credentials.first,
                     credentials.second,
                 )
+            val srflx = probe.srflx
             val expected = binding.baselineExitIp.ifBlank { probeExitByIndex[index].orEmpty() }
             items +=
                 when {
@@ -387,7 +389,7 @@ class ProxyViewModel(
                         IsolationSelfCheckItem(
                             "STUN·${binding.appLabel}",
                             "未核",
-                            "STUN 探针未通（各回显服务均无应答，未查到回显）",
+                            "STUN 未查到回显（${probe.failures.joinToString("；")}）",
                         )
                     expected.isBlank() ->
                         IsolationSelfCheckItem(

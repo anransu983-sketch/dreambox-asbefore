@@ -164,26 +164,33 @@ object EnvironmentProbe {
         }
     }
 
+    /** STUN 探针结果：回显 IP 与逐端点失败子原因（解析失败/超时/应答解析失败/发送失败）。 */
+    data class StunProbeResult(val srflx: String?, val failures: List<String>)
+
     /**
      * STUN 回显：经绑定探针 SOCKS 的 UDP 通道发 STUN binding 请求，返回服务端看到的
      * 出口 IP（XOR-MAPPED-ADDRESS）。逐个试多个回显服务，任一有应答即返回；
-     * 全部无应答返回 null，调用方报「未核」（未查到回显不等于查到不一致）。
+     * 全部失败时带子原因返回，调用方报「未核」（未查到回显不等于查到不一致）。
      */
-    fun probeStunSrflxViaSocks(port: Int, username: String, password: String): String? {
+    fun probeStunSrflxViaSocks(port: Int, username: String, password: String): StunProbeResult {
         return try {
-            val associate = socksUdpAssociate(port, username, password) ?: return null
+            val associate =
+                socksUdpAssociate(port, username, password)
+                    ?: return StunProbeResult(null, listOf("探针通道建立失败"))
             val relay = associate.second
+            val failures = mutableListOf<String>()
             associate.first.use {
                 DatagramSocket().use { udp ->
                     for ((host, stunPort) in STUN_ENDPOINTS) {
-                        val srflx = probeStunOnce(udp, relay, host, stunPort)
-                        if (srflx != null) return srflx
+                        val (srflx, failure) = probeStunOnce(udp, relay, host, stunPort)
+                        if (srflx != null) return StunProbeResult(srflx, failures)
+                        failures += "$host:$stunPort $failure"
                     }
-                    null
                 }
             }
+            StunProbeResult(null, failures)
         } catch (error: Exception) {
-            null
+            StunProbeResult(null, listOf("探针异常"))
         }
     }
 
@@ -192,24 +199,33 @@ object EnvironmentProbe {
         relay: InetSocketAddress,
         host: String,
         stunPort: Int,
-    ): String? {
+    ): Pair<String?, String> {
+        val ipv4 =
+            try {
+                InetAddress.getAllByName(host).firstOrNull { it.address.size == 4 }
+            } catch (error: Exception) {
+                null
+            } ?: return null to "解析失败"
+        val hostIp = ipv4.hostAddress ?: return null to "解析失败"
         return try {
             udp.soTimeout = TIMEOUT_MS
             val transactionId = ByteArray(12).also(java.security.SecureRandom()::nextBytes)
             val request =
                 byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) +
                     transactionId
-            val ipv4 =
-                InetAddress.getAllByName(host).firstOrNull { it.address.size == 4 } ?: return null
-            val packet = socksUdpPacketIp(ipv4.hostAddress ?: return null, stunPort, request)
+            val packet = socksUdpPacketIp(hostIp, stunPort, request)
             udp.send(DatagramPacket(packet, packet.size, relay))
             val buffer = ByteArray(2048)
             val received = DatagramPacket(buffer, buffer.size)
             udp.receive(received)
-            val payload = socksUdpPayload(received.data, received.length) ?: return null
-            parseStunSrflx(payload, transactionId)
+            val payload = socksUdpPayload(received.data, received.length)
+                ?: return null to "应答解析失败"
+            val srflx = parseStunSrflx(payload, transactionId)
+            if (srflx != null) srflx to "" else null to "应答解析失败"
+        } catch (error: java.net.SocketTimeoutException) {
+            null to "超时"
         } catch (error: Exception) {
-            null
+            null to "发送失败"
         }
     }
 

@@ -201,6 +201,22 @@ internal object RootPrivilegedActions {
             return stdout.mapNotNull { pattern.find(it)?.groupValues?.get(1)?.toIntOrNull() }
                 .toSet()
         }
+        fun dropPackets(binary: String): Long {
+            val stdout = mutableListOf<String>()
+            val result =
+                runCatching { Shell.cmd("$binary -w 3 -L $ISO_CHAIN -v -n -x").to(stdout).exec() }
+                    .getOrNull() ?: return -1
+            if (!result.isSuccess) return -1
+            var total = -1L
+            for (line in stdout) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 3 && parts[2] == "DROP") {
+                    val pkts = parts[0].toLongOrNull() ?: continue
+                    total = if (total < 0) pkts else total + pkts
+                }
+            }
+            return total
+        }
         val v4Rules = chainRules("iptables")
         val v6Rules = chainRules("ip6tables")
         return com.suanran.dreambox.core.contract.IsolationChainSnapshot(
@@ -209,6 +225,8 @@ internal object RootPrivilegedActions {
             v4ShapeOk = v4Rules?.let(::shapeOk) ?: false,
             v6ShapeOk = v6Rules?.let(::shapeOk) ?: false,
             coveredUids = coveredUids("iptables") + coveredUids("ip6tables"),
+            dropPacketsV4 = dropPackets("iptables"),
+            dropPacketsV6 = dropPackets("ip6tables"),
         )
     }
 

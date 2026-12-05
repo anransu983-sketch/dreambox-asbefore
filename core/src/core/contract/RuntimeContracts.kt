@@ -112,6 +112,8 @@ data class IsolationChainSnapshot(
     val v4ShapeOk: Boolean,
     val v6ShapeOk: Boolean,
     val coveredUids: Set<Int>,
+    val dropPacketsV4: Long = -1,
+    val dropPacketsV6: Long = -1,
 )
 
 interface PrivilegedAccessReader {
