@@ -38,6 +38,7 @@ import com.suanran.dreambox.core.model.proxy.DelayTestMode
 import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyDisplayMode
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
+import kotlinx.serialization.json.jsonPrimitive
 import com.suanran.dreambox.core.model.proxy.ProxySortMode
 import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.core.util.AppBindingStore
@@ -477,8 +478,55 @@ class ProxyViewModel(
                         "覆盖 ${chain.coveredUids.size}/${boundUids.size} 个绑定 UID",
                     )
             }
-        items += IsolationSelfCheckItem("系统代发归属", "未核", "系统代发请求算谁的流量，自检不了")
+        // 6) 系统代发归属：扫当前连接里绑定应用相关域名是否由绑定进程发出。
+        items += systemDelegatedItem(enabled.map { it.packageName })
         return items
+    }
+
+    /**
+     * 系统代发归属扫描：当前连接里出现绑定应用相关域名（anthropic/claude）时，
+     * 核对发出进程是否为绑定包。无样本只能报未核，样本全归绑定进程才报过。
+     */
+    private suspend fun systemDelegatedItem(boundPackages: List<String>): IsolationSelfCheckItem {
+        val snapshot =
+            runCatching { connectionRepository.queryConnections() }.getOrNull()
+                ?: return IsolationSelfCheckItem("系统代发归属", "未核", "连接列表读取失败")
+        fun field(conn: com.suanran.dreambox.core.model.ConnectionInfo, key: String): String =
+            conn.metadata[key]?.let {
+                runCatching { it.jsonPrimitive.content }.getOrNull()
+            }?.trim().orEmpty()
+        val relevant =
+            snapshot.connections.filter { conn ->
+                val host = (field(conn, "sniffHost") + " " + field(conn, "host")).lowercase()
+                "anthropic" in host || "claude" in host
+            }
+        if (relevant.isEmpty()) {
+            return IsolationSelfCheckItem(
+                "系统代发归属",
+                "未核",
+                "当前连接无 Claude 相关域名样本，代发流量无从核",
+            )
+        }
+        val foreign =
+            relevant.filter { conn ->
+                val pkg = field(conn, "packageName")
+                val process = field(conn, "process")
+                boundPackages.none { pkg == it || process.contains(it) }
+            }
+        return if (foreign.isEmpty()) {
+            IsolationSelfCheckItem(
+                "系统代发归属",
+                "过",
+                "当前 ${relevant.size} 条 Claude 相关连接均归绑定进程",
+            )
+        } else {
+            val first = foreign.first()
+            IsolationSelfCheckItem(
+                "系统代发归属",
+                "不过",
+                "${field(first, "host")} 由 ${field(first, "process").ifBlank { "未知进程" }} 发出",
+            )
+        }
     }
 
     private fun resolveBindingUids(binding: AppBinding): List<Int> {
