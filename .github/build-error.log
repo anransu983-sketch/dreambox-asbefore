@@ -2,10 +2,10 @@
 * What went wrong:
 Execution failed for task ':feature:proxy:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
 > A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
-   > Kotlin compiler: UNRESOLVED_IMPORT
+   > Kotlin compiler: MISSING_DEPENDENCY_CLASS
        Kotlin compiler error
-         Unresolved reference 'json'.
-         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:41
+         Cannot access class 'kotlinx.serialization.json.JsonObject'. Check your module classpath for missing or conflicting dependencies.
+         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495
 
 * Try:
 > Run with --stacktrace option to get the stack trace.
@@ -19,18 +19,11 @@ You can use '--warning-mode all' to show the individual deprecation warnings and
 
 For more on this, please refer to https://docs.gradle.org/9.8.0/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
 
-BUILD FAILED in 39s
+BUILD FAILED in 54s
 598 actionable tasks: 330 executed, 268 from cache
 Configuration cache entry stored.
 
 === e: / FAILED lines ===
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:28 Cannot access class 'kotlinx.serialization.json.JsonObject'. Check your module classpath for missing or conflicting dependencies.
 > Task :feature:proxy:compileReleaseKotlin FAILED
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:41:30 Unresolved reference 'json'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:18 Cannot access class 'kotlinx.serialization.json.JsonObject'. Check your module classpath for missing or conflicting dependencies.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:26 No 'get' operator method providing array access.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:33 Cannot infer type for type parameter 'T'. Specify it explicitly.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:33 Cannot infer type for type parameter 'R'. Specify it explicitly.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:495:37 Cannot infer type for type parameter 'T'. Specify it explicitly.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:496:17 Cannot infer type for type parameter 'R'. Specify it explicitly.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt:496:34 Unresolved reference 'jsonPrimitive'.
-BUILD FAILED in 39s
+BUILD FAILED in 54s
