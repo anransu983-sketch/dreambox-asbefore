@@ -545,14 +545,22 @@ class ProxyViewModel(
         val connectivity =
             appContext.getSystemService(ConnectivityManager::class.java)
                 ?: return IsolationSelfCheckItem("VPN可见性", "未核", "连接服务读取失败")
-        val vpnNetworks =
+        val vpnOwners =
             runCatching {
-                connectivity.allNetworks.count { network ->
-                    connectivity.getNetworkCapabilities(network)
-                        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                connectivity.allNetworks.mapNotNull { network ->
+                    val caps =
+                        connectivity.getNetworkCapabilities(network) ?: return@mapNotNull null
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        return@mapNotNull null
+                    }
+                    if (android.os.Build.VERSION.SDK_INT < 31) return@mapNotNull ""
+                    appContext.packageManager.getPackagesForUid(caps.ownerUid)
+                        ?.firstOrNull()
+                        .orEmpty()
                 }
             }.getOrNull()
                 ?: return IsolationSelfCheckItem("VPN可见性", "未核", "网络列表读取失败")
+        val vpnNetworks = vpnOwners.size
         val tunnelInterfaces =
             runCatching {
                 java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
@@ -567,7 +575,11 @@ class ProxyViewModel(
                 IsolationSelfCheckItem(
                     "VPN可见性",
                     "不过",
-                    "系统存在 $vpnNetworks 个 VPN 网络，应用可直接查到",
+                    "系统存在 $vpnNetworks 个 VPN 网络" +
+                        vpnOwners.filter { it.isNotBlank() }.distinct().takeIf { it.isNotEmpty() }
+                            ?.let { "（归属 ${it.joinToString("、")}）" }
+                            .orEmpty() +
+                        "，应用可直接查到",
                 )
             tunnelInterfaces == null ->
                 IsolationSelfCheckItem("VPN可见性", "未核", "无 VPN 网络，网卡枚举读取失败")

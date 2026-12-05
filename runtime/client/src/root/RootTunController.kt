@@ -99,6 +99,25 @@ object RootTunController {
 
     private fun createIntent(context: Context): Intent = binding.createIntent(context)
 
+    /**
+     * Root TUN 不经 VpnService 建立，不会像 VpnService 模式那样在主 TUN 建立时
+     * 自动替换隔离守护的 VPN 接口；启动成功后显式停守护，否则守护 VPN 网络会
+     * 一直挂着被应用查到。常驻链不随守护退出撤销（有启用绑定时），停守护不开直连空窗。
+     * 守护服务在 service 模块，用组件名停止避免模块依赖。
+     */
+    private fun stopIsolationGuard(context: Context) {
+        runCatching {
+            context.stopService(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        context.packageName,
+                        "com.suanran.dreambox.runtime.service.android.IsolationGuardService",
+                    ),
+                ),
+            )
+        }
+    }
+
     /** Forwards the main-process startup trace into the root process's single log file. */
     private suspend fun flushStartupTrace(context: Context, lines: List<String>) {
         if (lines.isEmpty()) return
@@ -182,6 +201,7 @@ object RootTunController {
 
             return try {
                 runCatching { RootTunStatusFlow.update(queryStatus(context)) }
+                stopIsolationGuard(appContext)
                 trace += "ROOT_TUN controller: total=${System.currentTimeMillis() - startedAt}ms"
                 result
             } catch (error: Throwable) {
