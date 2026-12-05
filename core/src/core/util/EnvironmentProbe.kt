@@ -428,6 +428,8 @@ object EnvironmentProbe {
 
     private val STUN_ENDPOINTS =
         listOf(
+            "216.167.106.4" to 40000,
+            "216.167.106.4" to 3478,
             "stun.l.google.com" to 19302,
             "stun.cloudflare.com" to 3478,
             "stun1.l.google.com" to 19302,
