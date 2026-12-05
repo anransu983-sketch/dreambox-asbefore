@@ -166,7 +166,8 @@ object EnvironmentProbe {
 
     /**
      * STUN 回显：经绑定探针 SOCKS 的 UDP 通道发 STUN binding 请求，返回服务端看到的
-     * 出口 IP（XOR-MAPPED-ADDRESS）。UDP 不通或解析失败返回 null，调用方报「不过」。
+     * 出口 IP（XOR-MAPPED-ADDRESS）。逐个试多个回显服务，任一有应答即返回；
+     * 全部无应答返回 null，调用方报「未核」（未查到回显不等于查到不一致）。
      */
     fun probeStunSrflxViaSocks(port: Int, username: String, password: String): String? {
         return try {
@@ -174,20 +175,37 @@ object EnvironmentProbe {
             val relay = associate.second
             associate.first.use {
                 DatagramSocket().use { udp ->
-                    udp.soTimeout = TIMEOUT_MS
-                    val transactionId = ByteArray(12).also(java.security.SecureRandom()::nextBytes)
-                    val request =
-                        byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) +
-                            transactionId
-                    val packet = socksUdpPacket(STUN_HOST, STUN_PORT, request)
-                    udp.send(DatagramPacket(packet, packet.size, relay))
-                    val buffer = ByteArray(2048)
-                    val received = DatagramPacket(buffer, buffer.size)
-                    udp.receive(received)
-                    val payload = socksUdpPayload(received.data, received.length) ?: return null
-                    parseStunSrflx(payload, transactionId)
+                    for ((host, stunPort) in STUN_ENDPOINTS) {
+                        val srflx = probeStunOnce(udp, relay, host, stunPort)
+                        if (srflx != null) return srflx
+                    }
+                    null
                 }
             }
+        } catch (error: Exception) {
+            null
+        }
+    }
+
+    private fun probeStunOnce(
+        udp: DatagramSocket,
+        relay: InetSocketAddress,
+        host: String,
+        stunPort: Int,
+    ): String? {
+        return try {
+            udp.soTimeout = TIMEOUT_MS
+            val transactionId = ByteArray(12).also(java.security.SecureRandom()::nextBytes)
+            val request =
+                byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4.toByte(), 0x42) +
+                    transactionId
+            val packet = socksUdpPacket(host, stunPort, request)
+            udp.send(DatagramPacket(packet, packet.size, relay))
+            val buffer = ByteArray(2048)
+            val received = DatagramPacket(buffer, buffer.size)
+            udp.receive(received)
+            val payload = socksUdpPayload(received.data, received.length) ?: return null
+            parseStunSrflx(payload, transactionId)
         } catch (error: Exception) {
             null
         }
@@ -390,8 +408,12 @@ object EnvironmentProbe {
         return header + qname + byteArrayOf(0x00, 0x00, 0x01, 0x00, 0x01)
     }
 
-    private const val STUN_HOST = "stun.l.google.com"
-    private const val STUN_PORT = 19302
+    private val STUN_ENDPOINTS =
+        listOf(
+            "stun.l.google.com" to 19302,
+            "stun.cloudflare.com" to 3478,
+            "stun1.l.google.com" to 19302,
+        )
 
     private fun readFully(input: java.io.InputStream, buffer: ByteArray): Int {
         var total = 0

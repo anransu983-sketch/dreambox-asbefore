@@ -386,8 +386,8 @@ class ProxyViewModel(
                     srflx == null ->
                         IsolationSelfCheckItem(
                             "STUN·${binding.appLabel}",
-                            "不过",
-                            "STUN 回显探针不通（UDP 未通）",
+                            "未核",
+                            "STUN 探针未通（各回显服务均无应答，未查到回显）",
                         )
                     expected.isBlank() ->
                         IsolationSelfCheckItem(
