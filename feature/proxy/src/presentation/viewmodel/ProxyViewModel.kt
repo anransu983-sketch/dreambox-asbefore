@@ -284,8 +284,9 @@ class ProxyViewModel(
         val bindingIndex =
             rules.indexOfFirst { rule ->
                 !rule.disabled &&
-                    rule.type.equals("PROCESS-NAME", ignoreCase = true) &&
-                    rule.payload == packageName
+                    (rule.proxy.startsWith("__appbind_") ||
+                        (rule.type.equals("PROCESS-NAME", ignoreCase = true) &&
+                            rule.payload.contains(packageName)))
             }
         val stunRejectIndex =
             rules.indexOfFirst { rule ->
