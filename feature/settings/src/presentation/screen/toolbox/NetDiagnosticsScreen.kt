@@ -231,10 +231,12 @@ private fun diagnose(domain: String): List<String> {
         var bytes = 0
         conn.inputStream.use { input ->
             val buf = ByteArray(1024)
-            var n: Int
             var total = 0
-            while (total < 4096 && input.read(buf).also { n = it } > 0) {
+            var n = input.read(buf)
+            while (n > 0 && total < 4096) {
                 total += n
+                if (total >= 4096) break
+                n = input.read(buf)
             }
             bytes = total
         }
@@ -319,7 +321,7 @@ private fun stunBinding(host: String, port: Int): String? {
     val req = ByteArrayOutputStream().apply {
         write(byteArrayOf(0x00, 0x01)) // Binding Request
         write(byteArrayOf(0x00, 0x00)) // 长度 0
-        write(byteArrayOf(0x21, 0x12, 0xA4, 0x42)) // Magic Cookie
+        write(byteArrayOf(0x21, 0x12, 0xA4.toByte(), 0x42)) // Magic Cookie
         write(txId)
     }.toByteArray()
     DatagramSocket().use { socket ->
