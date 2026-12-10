@@ -130,6 +130,11 @@ class App : Application() {
         if (android.os.Process.myUid() == 0) {
             return
         }
+        // 1.251 工具箱临时规则：应用重启自动清掉。只在主进程清——根进程（uid 0）
+        // 会在 RootTun 启动时另起 App.onCreate，在那里清会把正在用的规则清掉。
+        safeRun("App", "Clear temp rules on app restart") {
+            com.suanran.dreambox.core.util.TempRuleStore.clear(filesDir)
+        }
         startupScope.launch {
             safeRun("App", "Apply user settings") { applyUserSettings(koin) }
         }

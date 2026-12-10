@@ -36,6 +36,7 @@ import com.suanran.dreambox.core.model.tunnel.RunMode
 import com.suanran.dreambox.core.model.tunnel.TunnelState
 import com.suanran.dreambox.core.util.AppForegroundState
 import com.suanran.dreambox.core.util.PollingTimers
+import com.suanran.dreambox.core.util.ToolboxEvents
 import com.suanran.dreambox.core.util.PollingTimerSpecs
 import com.suanran.dreambox.core.util.throttleByScene
 import com.suanran.dreambox.runtime.api.contract.AppScreenState
@@ -222,7 +223,10 @@ class ClashGateway(
             },
             rootCall = { withContext(Dispatchers.IO) { RootTunController.patchSelector(appContext, group, name) } },
             remoteCall = { remote.patchSelector(group, name) },
-        )
+        ).also { patched ->
+            // 用户点选才到这里；启动恢复走 Clash.patchSelector 直调，不经过网关，不会误记。
+            if (patched) ToolboxEvents.record(appContext, "node", "切节点", "$group → $name")
+        }
 
     override suspend fun patchForceSelector(group: String, name: String): Boolean =
         dispatchSuspend(
@@ -232,7 +236,9 @@ class ClashGateway(
             },
             rootCall = { withContext(Dispatchers.IO) { RootTunController.patchForceSelector(appContext, group, name) } },
             remoteCall = { remote.patchForceSelector(group, name) },
-        )
+        ).also { patched ->
+            if (patched) ToolboxEvents.record(appContext, "node", "切节点（强制）", "$group → $name")
+        }
 
     override suspend fun closeConnection(id: String): Boolean =
         dispatchSuspend(

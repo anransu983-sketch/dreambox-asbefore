@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.ViewModule
@@ -101,6 +102,12 @@ fun LabScreen(navigator: Navigator) {
             route = Route.FeaturePacks,
         ),
         LabEntry(
+            title = "工具箱",
+            summary = "临时规则 · 事件线 · DNS · 诊断 · 路由 · 资源 · 密钥库 · iPerf · 云通知 · 配置版本",
+            icon = Icons.Filled.Build,
+            route = Route.Toolbox,
+        ),
+        LabEntry(
             title = "模块",
             summary = "各页面功能模块开关，关掉即隐藏",
             icon = Icons.Filled.ViewModule,
@@ -112,13 +119,14 @@ fun LabScreen(navigator: Navigator) {
     var ageKeyDialogVisible by remember { mutableStateOf(false) }
     var ageChooserVisible by remember { mutableStateOf(false) }
 
-    val defaultKeys = listOf("packs", "modules")
+    val defaultKeys = listOf("packs", "toolbox", "modules")
     var hiddenKeys by remember { mutableStateOf(loadHiddenSections(mmkv, "lab")) }
     val visibleOrder = defaultKeys.filter { it !in hiddenKeys }
     val listState = rememberLazyListState()
     val entryByKey = entries.associateBy {
         when (it.route) {
             Route.FeaturePacks -> "packs"
+            Route.Toolbox -> "toolbox"
             Route.Modules -> "modules"
             else -> "packs"
         }

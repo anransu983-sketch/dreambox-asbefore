@@ -79,6 +79,17 @@ import com.suanran.dreambox.feature.settings.presentation.screen.SparklineSettin
 import com.suanran.dreambox.feature.settings.presentation.screen.NetworkSettingsScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.ThemeScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.LabScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.ToolboxScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.TempRulesScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.EventTimelineScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.DnsToolsScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.NetDiagnosticsScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.RouteTableScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.DynamicResourcesScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.KeyVaultScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.IperfScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.CloudNotifyScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.ConfigVersionsScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.FeaturePacksScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.ModulesScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.TunServiceOptionsScreen
@@ -128,6 +139,17 @@ fun RouteContent(route: Route, navigator: Navigator, mainPage: Int = 0) {
         Route.CustomRouting -> CustomRoutingRoute(navigator)
         Route.Theme -> ThemeScreen(navigator)
         Route.Lab -> LabScreen(navigator)
+        Route.Toolbox -> ToolboxScreen(navigator)
+        Route.ToolboxTempRules -> TempRulesScreen(navigator)
+        Route.ToolboxEventTimeline -> EventTimelineScreen(navigator)
+        Route.ToolboxDnsTools -> DnsToolsScreen(navigator)
+        Route.ToolboxNetDiagnostics -> NetDiagnosticsScreen(navigator)
+        Route.ToolboxRouteTable -> RouteTableScreen(navigator)
+        Route.ToolboxDynamicResources -> DynamicResourcesScreen(navigator)
+        Route.ToolboxKeyVault -> KeyVaultScreen(navigator)
+        Route.ToolboxIperf -> IperfScreen(navigator)
+        Route.ToolboxCloudNotify -> CloudNotifyScreen(navigator)
+        Route.ToolboxConfigVersions -> ConfigVersionsScreen(navigator)
         Route.FeaturePacks -> FeaturePacksScreen(navigator)
         Route.Modules -> ModulesScreen(navigator)
         Route.StringListEditor -> StringListEditorScreen(navigator)

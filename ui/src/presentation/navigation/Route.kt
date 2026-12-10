@@ -126,6 +126,39 @@ sealed interface Route {
     data object Lab : Route
 
     @Serializable
+    data object Toolbox : Route
+
+    @Serializable
+    data object ToolboxTempRules : Route
+
+    @Serializable
+    data object ToolboxEventTimeline : Route
+
+    @Serializable
+    data object ToolboxDnsTools : Route
+
+    @Serializable
+    data object ToolboxNetDiagnostics : Route
+
+    @Serializable
+    data object ToolboxRouteTable : Route
+
+    @Serializable
+    data object ToolboxDynamicResources : Route
+
+    @Serializable
+    data object ToolboxKeyVault : Route
+
+    @Serializable
+    data object ToolboxIperf : Route
+
+    @Serializable
+    data object ToolboxCloudNotify : Route
+
+    @Serializable
+    data object ToolboxConfigVersions : Route
+
+    @Serializable
     data object FeaturePacks : Route
 
     @Serializable

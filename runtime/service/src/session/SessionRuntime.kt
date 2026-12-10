@@ -40,6 +40,7 @@ import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.core.util.EnvironmentProbe
 import com.suanran.dreambox.core.util.TrafficPushHub
+import com.suanran.dreambox.core.util.ToolboxEvents
 import com.suanran.dreambox.runtime.api.contract.RuntimeOwner
 import com.suanran.dreambox.runtime.api.contract.RuntimePhase
 import com.suanran.dreambox.runtime.api.contract.RuntimeSnapshot
@@ -126,6 +127,7 @@ class SessionRuntime(
                     stopInternal(reason = null, notifyHost = false)
                     startupLog(spec, "session: start begin")
                     startInternal(spec)
+                    ToolboxEvents.record(host.context, "start_stop", "启动代理", spec.profileName)
                     RuntimeOperationResult(success = true)
                 }
                 catch (error: RuntimeInterruptedException) {
@@ -219,6 +221,7 @@ class SessionRuntime(
         return lock.withLock {
             runCatching {
                     stopInternal(reason = reason, notifyHost = true)
+                    ToolboxEvents.record(host.context, "start_stop", "停止代理", reason ?: "")
                     RuntimeOperationResult(success = true)
                 }
                 .getOrElse { error ->
@@ -892,6 +895,12 @@ class SessionRuntime(
         syncIsolationPrivileges(effectiveBindings)
         if (trippedPackages.isEmpty()) return
         AppBindingOverride.materialize(filesDir, File(spec.profileDir), ServiceStore().allowIpv6)
+        ToolboxEvents.record(
+            host.context,
+            "isolation",
+            "隔离熔断",
+            trippedPackages.joinToString("、"),
+        )
         closeBoundConnections(trippedPackages)
         reload(spec)
         closeBoundConnections(trippedPackages)

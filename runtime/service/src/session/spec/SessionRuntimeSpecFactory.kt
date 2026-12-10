@@ -41,6 +41,7 @@ import com.suanran.dreambox.runtime.service.session.AppBindingOverride
 import com.suanran.dreambox.runtime.service.session.DelayTuningOverride
 import com.suanran.dreambox.runtime.service.session.GlobalUaOverride
 import com.suanran.dreambox.runtime.service.session.NodeFilterOverride
+import com.suanran.dreambox.runtime.service.session.TempRuleOverride
 import com.suanran.dreambox.runtime.service.session.transport.TunOverride
 import com.suanran.dreambox.runtime.service.util.directoryLastModified
 import java.io.File
@@ -71,6 +72,7 @@ class SessionRuntimeSpecFactory(
                 listOfNotNull(
                     NodeFilterOverride.materialize(profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
+                    TempRuleOverride.materialize(context.filesDir, profileDir),
                 )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
@@ -114,6 +116,7 @@ class SessionRuntimeSpecFactory(
                 listOfNotNull(
                     NodeFilterOverride.materialize(profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
+                    TempRuleOverride.materialize(context.filesDir, profileDir),
                 )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
@@ -173,6 +176,7 @@ class SessionRuntimeSpecFactory(
                 listOfNotNull(
                     NodeFilterOverride.materialize(profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
+                    TempRuleOverride.materialize(context.filesDir, profileDir),
                 )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(

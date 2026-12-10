@@ -29,6 +29,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import com.suanran.dreambox.core.Clash
+import com.suanran.dreambox.core.util.ToolboxEvents
 import com.suanran.dreambox.runtime.service.util.asSocketAddressText
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -43,7 +44,7 @@ private data class NetworkInfo(
 }
 
 class ServiceNetworkObserver(
-    context: Context,
+    private val context: Context,
     private val onNetworkChanged: (Network?) -> Unit = {},
 ) {
     private val networkInfos = ConcurrentHashMap<Network, NetworkInfo>()
@@ -105,6 +106,8 @@ class ServiceNetworkObserver(
         if (dnsStrings != lastDnsList) {
             lastDnsList = dnsStrings
             Clash.notifyDnsChanged(dnsStrings)
+            // 网络切换（DNS 服务器变了）：记一笔，时间线里不用翻日志猜。
+            ToolboxEvents.record(context, "network", "网络切换", dnsStrings.joinToString("、"))
         }
         onNetworkChanged(network)
     }
