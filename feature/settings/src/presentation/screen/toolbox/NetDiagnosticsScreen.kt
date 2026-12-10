@@ -201,7 +201,9 @@ private fun diagnose(domain: String): List<String> {
         runCatching {
             val start = System.nanoTime()
             val factory = SSLSocketFactory.getDefault()
-            val socket = factory.createSocket(first, 443) as SSLSocket
+            // 必须按域名建连（带 SNI）：按 Fake-IP 裸连时服务端不给正确证书链，
+            // 验签报 Trust anchor not found——1.252 真机实测的教训。
+            val socket = factory.createSocket(domain, 443) as SSLSocket
             socket.soTimeout = 5_000
             socket.startHandshake()
             val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)

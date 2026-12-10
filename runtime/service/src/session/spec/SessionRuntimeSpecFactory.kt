@@ -73,6 +73,7 @@ class SessionRuntimeSpecFactory(
                     NodeFilterOverride.materialize(profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                     TempRuleOverride.materialize(context.filesDir, profileDir),
+                    ExternalControllerOverride.materialize(profileDir),
                 )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
@@ -117,6 +118,7 @@ class SessionRuntimeSpecFactory(
                     NodeFilterOverride.materialize(profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                     TempRuleOverride.materialize(context.filesDir, profileDir),
+                    ExternalControllerOverride.materialize(profileDir),
                 )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
@@ -177,6 +179,7 @@ class SessionRuntimeSpecFactory(
                     NodeFilterOverride.materialize(profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                     TempRuleOverride.materialize(context.filesDir, profileDir),
+                    ExternalControllerOverride.materialize(profileDir),
                 )
         val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
         return RuntimeSpec(
