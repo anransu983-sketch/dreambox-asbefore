@@ -177,10 +177,24 @@ object ConfigVersionStore {
     }
 }
 
+/** 配置版本保存方式（1.254，Surge「保存配置时询问/总是保存/总进入预览」的借鉴）。 */
+enum class ConfigSaveMode {
+    /** 每次手动留版/回滚前弹确认。 */
+    ASK,
+
+    /** 直接留版/回滚，不确认。 */
+    ALWAYS,
+
+    /** 手动留版前先看与上一版的 diff，确认后再点一次。 */
+    PREVIEW,
+}
+
 /** 工具箱小开关（SharedPreferences，不含敏感值）。 */
 object ToolboxPrefs {
     private const val PREFS = "toolbox_prefs"
     private const val KEY_FINGERPRINT_LOCK = "fingerprint_lock"
+    private const val KEY_CONFIG_SAVE_MODE = "config_save_mode"
+    private const val KEY_FLOAT_WINDOW = "float_window"
 
     fun isFingerprintLockEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -189,5 +203,29 @@ object ToolboxPrefs {
     fun setFingerprintLockEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_FINGERPRINT_LOCK, enabled).apply()
+    }
+
+    /** 保存方式默认 ASK：手动留版/回滚先确认一次，自动快照（保存配置时）不受影响。 */
+    fun getConfigSaveMode(context: Context): ConfigSaveMode =
+        runCatching {
+            ConfigSaveMode.valueOf(
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_CONFIG_SAVE_MODE, ConfigSaveMode.ASK.name)
+                    ?: ConfigSaveMode.ASK.name,
+            )
+        }.getOrDefault(ConfigSaveMode.ASK)
+
+    fun setConfigSaveMode(context: Context, mode: ConfigSaveMode) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_CONFIG_SAVE_MODE, mode.name).apply()
+    }
+
+    fun isFloatWindowEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FLOAT_WINDOW, false)
+
+    fun setFloatWindowEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_FLOAT_WINDOW, enabled).apply()
     }
 }

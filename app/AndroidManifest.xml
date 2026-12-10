@@ -219,6 +219,16 @@
                     android:value="桌面宠物悬浮窗陪伴"/>
         </service>
 
+        <!-- 实时浮窗（1.254）：下行/上行/请求数悬浮条，开关在工具箱 -->
+        <service
+                android:name=".toolbox.FloatTrafficService"
+                android:exported="false"
+                android:foregroundServiceType="specialUse">
+            <property
+                    android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                    android:value="实时流量浮窗"/>
+        </service>
+
         <provider
                 android:name="rikka.shizuku.ShizukuProvider"
                 android:authorities="${applicationId}.shizuku"

@@ -159,6 +159,12 @@ sealed interface Route {
     data object ToolboxConfigVersions : Route
 
     @Serializable
+    data object ToolboxTrafficRanking : Route
+
+    @Serializable
+    data object ToolboxFloatWindow : Route
+
+    @Serializable
     data object FeaturePacks : Route
 
     @Serializable

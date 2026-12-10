@@ -86,7 +86,8 @@ fun EventTimelineScreen(navigator: Navigator) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "最近 ${events.size} 条，最多留 500 条",
+                        text = "最近 ${events.size} 条，最多留 500 条" +
+                            events.count { it.kind == "network" }.let { n -> if (n > 0) " · 网络切换 $n 次" else "" },
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.weight(1f),
@@ -157,6 +158,23 @@ fun EventTimelineScreen(navigator: Navigator) {
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )
                         }
+                        // 1.254：网络事件多一行“该状态持续多久”（到下一条更新的网络事件为止，
+                        // 没有下一条就是持续至今）——Surge Wi-Fi 时间轴“关了多久”的对等写法。
+                        if (event.kind == "network") {
+                            val newerNetwork = events.subList(0, index)
+                                .firstOrNull { it.kind == "network" }
+                            val durationText = if (newerNetwork != null) {
+                                "该状态持续 ${formatDuration(newerNetwork.timeMillis - event.timeMillis)}"
+                            } else {
+                                "该状态持续至今"
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = durationText,
+                                fontSize = 12.sp,
+                                color = MiuixTheme.colorScheme.primary,
+                            )
+                        }
                     }
                 }
             }
@@ -178,3 +196,18 @@ private fun kindLabel(kind: String): String = when (kind) {
 
 private fun formatTime(timeMillis: Long): String =
     SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(timeMillis))
+
+/** 毫秒转“X天X小时 / X小时X分 / X分X秒 / X秒”，负数按 0 算。 */
+private fun formatDuration(millis: Long): String {
+    val totalSeconds = (millis.coerceAtLeast(0L) / 1000L)
+    val days = totalSeconds / 86400
+    val hours = (totalSeconds % 86400) / 3600
+    val minutes = (totalSeconds % 3600) / 60
+    val seconds = totalSeconds % 60
+    return when {
+        days > 0 -> "${days}天${hours}小时"
+        hours > 0 -> "${hours}小时${minutes}分"
+        minutes > 0 -> "${minutes}分${seconds}秒"
+        else -> "${seconds}秒"
+    }
+}

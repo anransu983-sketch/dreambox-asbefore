@@ -27,8 +27,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.suanran.dreambox.core.contract.NetworkSettingsControllerContract
 import com.suanran.dreambox.core.model.profile.Profile
+import com.suanran.dreambox.core.util.ConfigSaveMode
 import com.suanran.dreambox.core.util.ConfigVersionStore
 import com.suanran.dreambox.core.util.ToolboxEvents
+import com.suanran.dreambox.core.util.ToolboxPrefs
+import com.suanran.dreambox.presentation.component.dialog.AppDialog
 import com.suanran.dreambox.presentation.component.layout.ScreenLazyColumn
 import com.suanran.dreambox.presentation.component.layout.combinePaddingValues
 import com.suanran.dreambox.presentation.component.layout.rememberStandalonePageMainPadding
@@ -71,8 +74,15 @@ fun ConfigVersionsScreen(navigator: Navigator) {
     var diffLines by remember { mutableStateOf<List<ConfigVersionStore.DiffLine>>(emptyList()) }
     var diffLoaded by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
+    // 1.254：保存方式（询问 / 总是保存 / 先看预览）+ 确认弹窗状态。
+    // 只管手动留版与回滚：保存配置时的自动快照不受影响，仍是每次成功保存都留版。
+    var saveMode by remember { mutableStateOf(ConfigSaveMode.ASK) }
+    var showSnapshotConfirm by remember { mutableStateOf(false) }
+    var previewArmed by remember { mutableStateOf(false) }
+    var rollbackConfirmTs by remember { mutableStateOf<Long?>(null) }
 
     LaunchedEffect(Unit) {
+        saveMode = ToolboxPrefs.getConfigSaveMode(context)
         profiles = withContext(Dispatchers.IO) {
             runCatching { profilesRepo.queryAllProfiles() }.getOrDefault(emptyList())
         }
@@ -85,6 +95,7 @@ fun ConfigVersionsScreen(navigator: Navigator) {
         selectedTs = null
         diffLines = emptyList()
         diffLoaded = false
+        previewArmed = false
     }
 
     fun loadDiff(ts: Long) {
@@ -122,6 +133,51 @@ fun ConfigVersionsScreen(navigator: Navigator) {
         }
     }
 
+    fun doSnapshot() {
+        val uuid = selectedUuid ?: return
+        scope.launch {
+            val v = withContext(Dispatchers.IO) {
+                val name = profiles.firstOrNull { it.uuid.toString() == uuid }?.name ?: ""
+                ConfigVersionStore.snapshot(context.filesDir, uuid, name)
+            }
+            message = if (v != null) "已手动留一版：${ConfigVersionStore.formatTime(v.timestampMillis)}" else "快照失败：当前 config.yaml 不在或为空"
+            versions = withContext(Dispatchers.IO) {
+                ConfigVersionStore.list(context.filesDir, uuid)
+            }
+        }
+    }
+
+    /** 按保存方式决定手动留版的流程：询问先弹确认，预览先看与上一版的 diff 再点一次。 */
+    fun requestSnapshot() {
+        when (saveMode) {
+            ConfigSaveMode.ALWAYS -> doSnapshot()
+            ConfigSaveMode.ASK -> showSnapshotConfirm = true
+            ConfigSaveMode.PREVIEW -> {
+                if (previewArmed) {
+                    previewArmed = false
+                    doSnapshot()
+                } else {
+                    val latest = versions.firstOrNull()
+                    if (latest == null) {
+                        doSnapshot()
+                    } else {
+                        loadDiff(latest.timestampMillis)
+                        previewArmed = true
+                        message = "预览：页面最下方是与上一版的 diff，确认没问题再点一次“手动留一版”。"
+                    }
+                }
+            }
+        }
+    }
+
+    fun requestRollback(ts: Long) {
+        if (saveMode == ConfigSaveMode.ASK) {
+            rollbackConfirmTs = ts
+        } else {
+            rollback(ts)
+        }
+    }
+
     Scaffold(
         topBar = {
             TopBar(
@@ -144,6 +200,51 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 )
+            }
+            // 1.254：保存方式只管手动留版与回滚（询问 / 总是保存 / 先看预览）。
+            item {
+                BocchiCard {
+                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space14)) {
+                        Text(text = "保存方式（只管手动留版与回滚）")
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ToolboxChip(
+                                label = "询问",
+                                selected = saveMode == ConfigSaveMode.ASK,
+                                onClick = {
+                                    saveMode = ConfigSaveMode.ASK
+                                    ToolboxPrefs.setConfigSaveMode(context, ConfigSaveMode.ASK)
+                                },
+                            )
+                            ToolboxChip(
+                                label = "总是保存",
+                                selected = saveMode == ConfigSaveMode.ALWAYS,
+                                onClick = {
+                                    saveMode = ConfigSaveMode.ALWAYS
+                                    ToolboxPrefs.setConfigSaveMode(context, ConfigSaveMode.ALWAYS)
+                                },
+                            )
+                            ToolboxChip(
+                                label = "先看预览",
+                                selected = saveMode == ConfigSaveMode.PREVIEW,
+                                onClick = {
+                                    saveMode = ConfigSaveMode.PREVIEW
+                                    ToolboxPrefs.setConfigSaveMode(context, ConfigSaveMode.PREVIEW)
+                                },
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = when (saveMode) {
+                                ConfigSaveMode.ASK -> "手动留版、回滚前先弹确认。"
+                                ConfigSaveMode.ALWAYS -> "手动留版、回滚直接执行，不确认。"
+                                ConfigSaveMode.PREVIEW -> "手动留版前先看与上一版的 diff，确认后再点一次。"
+                            },
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                    }
+                }
             }
             if (message.isNotBlank()) {
                 item {
@@ -193,22 +294,13 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(colors = ButtonDefaults.buttonColorsPrimary(), 
-                                onClick = {
-                                    val uuid = selectedUuid ?: return@Button
-                                    scope.launch {
-                                        val v = withContext(Dispatchers.IO) {
-                                            val name = profiles.firstOrNull { it.uuid.toString() == uuid }?.name ?: ""
-                                            ConfigVersionStore.snapshot(context.filesDir, uuid, name)
-                                        }
-                                        message = if (v != null) "已手动留一版：${ConfigVersionStore.formatTime(v.timestampMillis)}" else "快照失败：当前 config.yaml 不在或为空"
-                                        versions = withContext(Dispatchers.IO) {
-                                            ConfigVersionStore.list(context.filesDir, uuid)
-                                        }
-                                    }
-                                },
+                            Button(colors = ButtonDefaults.buttonColorsPrimary(),
+                                onClick = { requestSnapshot() },
                             ) {
-                                Text(text = "手动留一版", color = MiuixTheme.colorScheme.onPrimary)
+                                Text(
+                                    text = if (saveMode == ConfigSaveMode.PREVIEW && previewArmed) "确认留版" else "手动留一版",
+                                    color = MiuixTheme.colorScheme.onPrimary,
+                                )
                             }
                         }
                     }
@@ -234,7 +326,7 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                                 Button(onClick = { loadDiff(v.timestampMillis) }) {
                                     Text(text = "看 diff", color = MiuixTheme.colorScheme.onSurface)
                                 }
-                                Button(colors = ButtonDefaults.buttonColorsPrimary(), onClick = { rollback(v.timestampMillis) }) {
+                                Button(colors = ButtonDefaults.buttonColorsPrimary(), onClick = { requestRollback(v.timestampMillis) }) {
                                     Text(text = "回滚到这版", color = MiuixTheme.colorScheme.onPrimary)
                                 }
                             }
@@ -246,7 +338,19 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                 item {
                     BocchiCard {
                         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space14)) {
+                            // 1.254：diff 头带改动行数（+N −M），一眼知道这版改了多少，
+                            // 不用逐行数。
+                            val added = diffLines.count { it.kind == '+' }
+                            val removed = diffLines.count { it.kind == '-' }
                             Text(text = "与当前配置的 diff（${ConfigVersionStore.formatTime(selectedTs!!)}）")
+                            if (diffLines.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "+$added 行 −$removed 行 · 共 ${added + removed} 行改动",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                            }
                             Spacer(modifier = Modifier.height(8.dp))
                             if (diffLines.isEmpty()) {
                                 Text(text = "内容没有变化（可能已经是这版）。")
@@ -257,6 +361,54 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 1.254：询问模式的确认弹窗（手动留版 / 回滚）。
+        AppDialog(
+            show = showSnapshotConfirm,
+            title = "留一版快照？",
+            onDismissRequest = { showSnapshotConfirm = false },
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "把当前配置留一版快照，之后可以看 diff、回滚。",
+                    style = MiuixTheme.textStyles.body1,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(colors = ButtonDefaults.buttonColorsPrimary(),
+                    onClick = {
+                        showSnapshotConfirm = false
+                        doSnapshot()
+                    },
+                ) {
+                    Text(text = "留一版", color = MiuixTheme.colorScheme.onPrimary)
+                }
+            }
+        }
+        val confirmRollbackTs = rollbackConfirmTs
+        AppDialog(
+            show = confirmRollbackTs != null,
+            title = "回滚到这版？",
+            onDismissRequest = { rollbackConfirmTs = null },
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "把 ${confirmRollbackTs?.let { ConfigVersionStore.formatTime(it) } ?: ""} 的快照写回当前配置，代理在运行时会请求重载。",
+                    style = MiuixTheme.textStyles.body1,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(colors = ButtonDefaults.buttonColorsPrimary(),
+                    onClick = {
+                        val ts = confirmRollbackTs
+                        rollbackConfirmTs = null
+                        if (ts != null) rollback(ts)
+                    },
+                ) {
+                    Text(text = "回滚", color = MiuixTheme.colorScheme.onPrimary)
                 }
             }
         }

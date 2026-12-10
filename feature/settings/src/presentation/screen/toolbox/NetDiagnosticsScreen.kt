@@ -56,10 +56,12 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
  * 网络诊断包（工具箱第 4 项）。
- * 一键跑 8 项：DNS 系统解析、TCP 建连、TLS 握手、HTTPS 首字节、出口 IP、
- * IPv6、STUN 映射、规则命中。结果可复制；跑完记一条诊断事件。
+ * 一键跑 DNS 系统解析、TCP 建连、TLS 握手、HTTPS 首字节、出口 IP、
+ * 出口信息（ASN/运营商）、直连 generate_204、IPv6、STUN 映射 + NAT 类型
+ * 比对、规则命中。结果可复制；跑完记一条诊断事件。
  * 规则命中读本地 mihomo external-controller（127.0.0.1:9090）：本配置没开时
- * 该项报未核，不硬编一个答案。
+ * 该项报未核，不硬编一个答案。NAT 类型只做单点映射比对，完整分类要双 STUN
+ * 探测，本版结论一律标推测。
  */
 @Composable
 fun NetDiagnosticsScreen(navigator: Navigator) {
@@ -114,7 +116,7 @@ fun NetDiagnosticsScreen(navigator: Navigator) {
         ) {
             item {
                 Text(
-                    text = "一次跑完 DNS、TCP、TLS、首字节、出口 IP、IPv6、STUN 与规则命中；代理开着时，结果走的就是当前出口。",
+                    text = "一次跑完 DNS、TCP、TLS、首字节、出口 IP 与 ASN、直连 generate_204、IPv6、STUN 与 NAT 类型、规则命中；代理开着时，结果走的就是当前出口。",
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -247,15 +249,51 @@ private fun diagnose(domain: String): List<String> {
         conn.disconnect()
         out.add("✅ HTTPS 首字节：HTTP $code，首字节 ${ttfb}ms，全程 ${totalMs}ms（读了 ${bytes}B）")
     }.onFailure { out.add("❌ HTTPS 首字节失败：${it.message}") }
-    // 5. 出口 IP
+    // 5. 出口 IP + ASN/运营商（1.254：Surge 首页“外部 IP + ASN + NAT 类型”卡的借鉴）
+    var publicIp: String? = null
     runCatching {
         val conn = URL("https://api.ipify.org").openConnection() as HttpsURLConnection
         conn.connectTimeout = 8_000
         conn.readTimeout = 8_000
         val ip = conn.inputStream.bufferedReader().readText().trim()
         conn.disconnect()
+        publicIp = ip
         out.add("✅ 出口 IP：$ip（经当前代理出口看到的地址）")
     }.onFailure { out.add("❌ 出口 IP 查询失败：${it.message}") }
+    runCatching {
+        val conn = URL("https://ip-api.com/json/?fields=status,query,country,isp,org,as").openConnection() as HttpsURLConnection
+        conn.connectTimeout = 8_000
+        conn.readTimeout = 8_000
+        val text = conn.inputStream.bufferedReader().readText()
+        conn.disconnect()
+        val json = JSONObject(text)
+        if (json.optString("status") == "success") {
+            val ip = json.optString("query", "")
+            val country = json.optString("country", "")
+            val isp = json.optString("isp", "")
+            val org = json.optString("org", "")
+            val asn = json.optString("as", "")
+            out.add("✅ 出口信息：$ip · $country · $isp" + if (org.isNotBlank() && org != isp) "（$org）" else "" + if (asn.isNotBlank()) " · $asn" else "")
+        } else {
+            out.add("➖ 出口信息未核：ip-api 未返回成功结果（出口 IP 本身已出）")
+        }
+    }.onFailure { out.add("➖ 出口信息未核：ip-api 查询失败（${it.message}），出口 IP 本身已出") }
+    // 5b. 直连 generate_204（Surge 网络诊断同款探测：204 才算直连通）
+    runCatching {
+        val start = System.nanoTime()
+        val conn = URL("https://www.gstatic.com/generate_204").openConnection() as HttpsURLConnection
+        conn.connectTimeout = 8_000
+        conn.readTimeout = 8_000
+        conn.connect()
+        val code = conn.responseCode
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+        conn.disconnect()
+        if (code == 204) {
+            out.add("✅ 直连 generate_204：HTTP 204，${ms}ms")
+        } else {
+            out.add("⚠️ 直连 generate_204：HTTP $code（${ms}ms），不是 204——直连探测失败，不代表节点炸了")
+        }
+    }.onFailure { out.add("❌ 直连 generate_204 失败：${it.message}（直连探测失败，不代表节点炸了）") }
     // 6. IPv6
     runCatching {
         val v6 = java.net.NetworkInterface.getNetworkInterfaces().asSequence()
@@ -272,10 +310,26 @@ private fun diagnose(domain: String): List<String> {
         }.getOrDefault(false)
         out.add(if (reachable) "✅ IPv6：$local；到 2606:4700:4700::1111:80 可达" else "⚠️ IPv6：$local；到 2606:4700:4700::1111:80 不可达")
     }.onFailure { out.add("❌ IPv6 检查失败：${it.message}") }
-    // 7. STUN
+    // 7. STUN + NAT 类型判断（1.254）
+    // 只做单点映射比对：映射 IP/端口 vs 出口 IP/本地端口。完整锥形/受限/对称
+    // 分类要双 STUN 探测，本版不编一个确定的类型，只给比对结论并标推测。
     runCatching {
-        val mapped = stunBinding("stun.l.google.com", 19302)
-        out.add(if (mapped != null) "✅ STUN 映射：$mapped" else "❌ STUN 无响应（stun.l.google.com:19302 超时）")
+        val result = stunBinding("stun.l.google.com", 19302)
+        if (result == null) {
+            out.add("❌ STUN 无响应（stun.l.google.com:19302 超时）")
+        } else {
+            val mapped = "${result.mappedIp}:${result.mappedPort}"
+            val nat = when {
+                publicIp == null -> "NAT 类型未核（出口 IP 没查到，比对不了）"
+                result.mappedIp == publicIp && result.mappedPort == result.localPort ->
+                    "NAT：映射与出口一致且端口保留——无 NAT 或全锥形（推测）"
+                result.mappedIp == publicIp ->
+                    "NAT：映射 IP 与出口一致、端口被改写——对称型可能（推测，需双 STUN 探测确认）"
+                else ->
+                    "NAT：映射地址与出口 IP 不一致——多层 NAT 或 STUN 与出口走的不同出口（推测）"
+            }
+            out.add("✅ STUN 映射：$mapped（本地端口 ${result.localPort}）；$nat")
+        }
     }.onFailure { out.add("❌ STUN 失败：${it.message}") }
     // 8. 规则命中（本地 external-controller）
     runCatching {
@@ -318,8 +372,11 @@ private fun diagnose(domain: String): List<String> {
     return out
 }
 
-/** 最小 STUN Binding 请求（RFC 5389），返回映射出的公网 IP:端口，超时返回 null。 */
-private fun stunBinding(host: String, port: Int): String? {
+/** STUN 单点映射结果：映射出的公网 IP:端口 + 本地 UDP 端口（供 NAT 比对）。 */
+private data class StunResult(val mappedIp: String, val mappedPort: Int, val localPort: Int)
+
+/** 最小 STUN Binding 请求（RFC 5389），返回映射结果，超时返回 null。 */
+private fun stunBinding(host: String, port: Int): StunResult? {
     val txId = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
     val req = ByteArrayOutputStream().apply {
         write(byteArrayOf(0x00, 0x01)) // Binding Request
@@ -357,7 +414,7 @@ private fun stunBinding(host: String, port: Int): String? {
                     value.copyOfRange(4, 8)
                 }
                 val ip = InetAddress.getByAddress(ipBytes).hostAddress ?: return null
-                return "$ip:$mappedPort"
+                return StunResult(ip, mappedPort, socket.localPort)
             }
             i += 4 + ((len + 3) / 4 * 4)
         }

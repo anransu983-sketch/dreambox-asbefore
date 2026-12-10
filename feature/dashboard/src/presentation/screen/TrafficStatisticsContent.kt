@@ -336,7 +336,8 @@ fun TrafficStatisticsContent(onBack: () -> Unit) {
                         }
                     } else {
                         items(
-                            items = uiState.hostUsages.take(15),
+                            // 1.254：按域名排行从前 15 放到前 30，Surge 流量页一眼能扫完当日大头。
+                            items = uiState.hostUsages.take(30),
                             key = HostTrafficUsage::hostKey,
                         ) { usage ->
                             Box(

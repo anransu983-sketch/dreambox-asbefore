@@ -51,13 +51,15 @@ fun ToolboxScreen(navigator: Navigator) {
         ToolboxEntry("临时规则", "域名/IP/应用临时直连、代理或拒绝，过期自动失效，重启清掉", Route.ToolboxTempRules),
         ToolboxEntry("事件时间线", "启停、切节点、切配置、隔离熔断、订阅失败、网络切换按时间记成线", Route.ToolboxEventTimeline),
         ToolboxEntry("DNS 工具", "查域名实际解析、上游与 Fake-IP 映射，一键清 DNS/Fake-IP 缓存", Route.ToolboxDnsTools),
-        ToolboxEntry("网络诊断包", "一键跑 DNS、TCP、TLS、首字节、出口 IP、IPv6、STUN、规则命中，结果可复制", Route.ToolboxNetDiagnostics),
+        ToolboxEntry("网络诊断包", "一键跑 DNS、TCP、TLS、首字节、出口 IP 与 ASN、直连 generate_204、IPv6、STUN 与 NAT 类型、规则命中，结果可复制", Route.ToolboxNetDiagnostics),
         ToolboxEntry("路由表查看", "看 TUN 实际下发的 IPv4/IPv6 路由与 DNS 劫持状态，验漏不漏", Route.ToolboxRouteTable),
         ToolboxEntry("动态资源管理", "规则集、GeoIP/GeoSite、模块的更新时间、大小、手动刷新与回滚", Route.ToolboxDynamicResources),
         ToolboxEntry("密钥库 + 指纹锁", "订阅令牌、SSH 密钥、节点凭据集中保管，进梦盒先验指纹", Route.ToolboxKeyVault),
         ToolboxEntry("iPerf 测速", "对自己的 VPS 测真实吞吐（需服务器端开 iperf3），功能包形式提供", Route.ToolboxIperf),
         ToolboxEntry("云通知", "节点挂了、隔离熔断、订阅到期推到 TG 机器人或 Webhook", Route.ToolboxCloudNotify),
         ToolboxEntry("配置版本记录", "每次保存配置自动留一版，能看 diff、能回滚", Route.ToolboxConfigVersions),
+        ToolboxEntry("流量排行", "今日按出口与按域名各取前 10 名，紧凑版排行", Route.ToolboxTrafficRanking),
+        ToolboxEntry("实时浮窗", "下行 / 上行 / 请求数悬在所有应用上面，每秒刷新，可拖动、长按收起", Route.ToolboxFloatWindow),
     )
     Scaffold(
         topBar = {

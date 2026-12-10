@@ -28,6 +28,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -129,6 +131,23 @@ fun ConnectionScreen(navigator: Navigator) {
     val quickRulesRepo = org.koin.compose.koinInject<com.suanran.dreambox.core.contract.QuickRulesRepository>()
     val quickRuleContext = androidx.compose.ui.platform.LocalContext.current
     var quickRuleTarget by remember { mutableStateOf<ConnectionCardItem?>(null) }
+
+    // 1.254：按出口过滤最近请求（Surge 请求列表按策略分组的借鉴）：null = 全部，
+    // 否则只看走该出口的连接。卡片本身已有代理名/规则/域名/速度，这里只加分组。
+    var selectedExit by remember { mutableStateOf<String?>(null) }
+    val exits = remember(filteredConnections) {
+        filteredConnections.map {
+            it.connectionInfo.chains.lastOrNull()?.takeIf { s -> s.isNotBlank() }
+                ?: FlyTxt.Connection.Direct
+        }.distinct()
+    }
+    val displayedConnections = remember(filteredConnections, selectedExit) {
+        if (selectedExit == null) filteredConnections
+        else filteredConnections.filter {
+            (it.connectionInfo.chains.lastOrNull()?.takeIf { s -> s.isNotBlank() }
+                ?: FlyTxt.Connection.Direct) == selectedExit
+        }
+    }
 
     val tabs = listOf(FlyTxt.Connection.Tab.Active, FlyTxt.Connection.Tab.Closed)
     var selectedTabIndex by
@@ -307,14 +326,39 @@ fun ConnectionScreen(navigator: Navigator) {
                 )
             }
 
-            if (filteredConnections.isEmpty()) {
+            if (exits.isNotEmpty()) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(top = spacing.space12),
+                        horizontalArrangement = Arrangement.spacedBy(spacing.space8),
+                    ) {
+                        ExitChip(
+                            label = "全部",
+                            selected = selectedExit == null,
+                            onClick = { selectedExit = null },
+                        )
+                        exits.forEach { exit ->
+                            ExitChip(
+                                label = exit,
+                                selected = selectedExit == exit,
+                                onClick = { selectedExit = exit },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (displayedConnections.isEmpty()) {
                 item {
                     Box(
                         modifier = Modifier.fillMaxWidth().padding(spacing.space32),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = emptyStateText,
+                            text = if (selectedExit != null) "该出口暂无连接" else emptyStateText,
                             style = MiuixTheme.textStyles.body2,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
@@ -322,7 +366,7 @@ fun ConnectionScreen(navigator: Navigator) {
                 }
             } else {
                 items(
-                    items = filteredConnections,
+                    items = displayedConnections,
                     key = { it.connectionInfo.id },
                     contentType = { "connection" },
                 ) { connection ->
@@ -641,3 +685,33 @@ private fun quickRuleLine(host: String, isIp: Boolean, policy: String): String =
     } else {
         "DOMAIN-SUFFIX,$host,$policy"
     }
+
+/** 按出口过滤用的小芯片（1.254）：选中实心主色、未选描边。 */
+@Composable
+private fun ExitChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val primary = MiuixTheme.colorScheme.primary
+    val shape = RoundedCornerShape(17.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (selected) primary else Color.Transparent)
+            .then(
+                if (selected) Modifier
+                else Modifier.border(1.dp, primary.copy(alpha = 0.55f), shape),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MiuixTheme.textStyles.footnote1,
+            color = if (selected) Color.White else primary,
+            maxLines = 1,
+        )
+    }
+}

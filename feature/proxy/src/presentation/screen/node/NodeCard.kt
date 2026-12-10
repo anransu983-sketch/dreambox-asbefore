@@ -83,15 +83,17 @@ internal object NodeCardDefaults {
 @Composable
 internal fun nodeLatencyLabel(delay: Int?, withUnit: Boolean = false): Pair<String, Color>? {
     if (delay == null || delay == 0) return null
+    // 1.254：测速超时不再只写灰字“超时”，直接标“失效”（Surge 里 DIRECT 失效的
+    // 做法：失败节点一眼能认出来，不用点进去才知道）。
     val text = if (delay < 0) {
-        FlyTxt.Proxy.Node.Timeout
+        "失效"
     } else if (withUnit) {
         FlyTxt.Home.NodeInfo.DelayValue.format(delay)
     } else {
         delay.toString()
     }
     val color = when {
-        delay < 0 -> Color(0xFF9E9E9E)
+        delay < 0 -> AppTheme.colors.status.destructive
         delay in 1..500 -> AppTheme.colors.latency.fast
         delay in 501..1000 -> AppTheme.colors.latency.moderate
         delay in 1001..3000 -> AppTheme.colors.latency.slow
@@ -304,6 +306,7 @@ internal fun NodeCard(
                     delayLabel = delayLabel,
                     isDelayTesting = isDelayTesting || isThisProxyTesting,
                     onDelayTestClick = onNodeTestClick,
+                    proxyType = proxy.type,
                 )
             }
         }
@@ -326,6 +329,9 @@ internal fun ProxyDelayIndicator(
     delayLabel: Pair<String, Color>?,
     isDelayTesting: Boolean,
     onDelayTestClick: (() -> Unit)?,
+    // 1.254：伪节点（DIRECT/REJECT）测不出延迟，以前只剩一个灰云图标，看着像
+    // “没测过”。有类型时直接写“直连/拒绝”，不再拿云图标充数。
+    proxyType: String? = null,
 ) {
     val slotModifier = Modifier.widthIn(min = 20.dp)
     when {
@@ -356,20 +362,35 @@ internal fun ProxyDelayIndicator(
             )
         }
         else -> {
-            Icon(
-                imageVector = FlyCat.Cloud,
-                contentDescription = null,
-                modifier = Modifier
-                    .size(16.dp)
-                    .let { m ->
-                        if (onDelayTestClick != null) m.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onDelayTestClick,
-                        ) else m
-                    },
-                tint = Color(0xFFC7C7CC),
-            )
+            val pseudoLabel = when (proxyType) {
+                Proxy.Type.Direct -> "直连"
+                Proxy.Type.Reject, Proxy.Type.RejectDrop -> "拒绝"
+                else -> null
+            }
+            if (pseudoLabel != null) {
+                Text(
+                    text = pseudoLabel,
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            } else {
+                Icon(
+                    imageVector = FlyCat.Cloud,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .let { m ->
+                            if (onDelayTestClick != null) m.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onDelayTestClick,
+                            ) else m
+                        },
+                    tint = Color(0xFFC7C7CC),
+                )
+            }
         }
     }
 }

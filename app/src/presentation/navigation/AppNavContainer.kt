@@ -90,6 +90,8 @@ import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.KeyVaul
 import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.IperfScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.CloudNotifyScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.ConfigVersionsScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.TrafficRankingScreen
+import com.suanran.dreambox.feature.settings.presentation.screen.toolbox.FloatWindowScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.FeaturePacksScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.ModulesScreen
 import com.suanran.dreambox.feature.settings.presentation.screen.TunServiceOptionsScreen
@@ -150,6 +152,8 @@ fun RouteContent(route: Route, navigator: Navigator, mainPage: Int = 0) {
         Route.ToolboxIperf -> IperfScreen(navigator)
         Route.ToolboxCloudNotify -> CloudNotifyScreen(navigator)
         Route.ToolboxConfigVersions -> ConfigVersionsScreen(navigator)
+        Route.ToolboxTrafficRanking -> TrafficRankingScreen(navigator)
+        Route.ToolboxFloatWindow -> FloatWindowScreen(navigator)
         Route.FeaturePacks -> FeaturePacksScreen(navigator)
         Route.Modules -> ModulesScreen(navigator)
         Route.StringListEditor -> StringListEditorScreen(navigator)

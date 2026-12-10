@@ -50,6 +50,10 @@ class ServiceNetworkObserver(
     private val networkInfos = ConcurrentHashMap<Network, NetworkInfo>()
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private var lastDnsList = emptyList<String>()
+    // 1.254：记上一次的最佳网络类型，时间线里网络切换能写成“Wi-Fi → 蜂窝”，
+    // 而不是只有一串 DNS；断网时单独记一条“网络断开”。
+    private var lastTransport = ""
+    private var lastHadNetwork = false
 
     private val request =
         NetworkRequest.Builder()
@@ -103,13 +107,52 @@ class ServiceNetworkObserver(
     private fun updateDnsAndNotify() {
         val (network, dnsList) = selectBestNetworkAndDns()
         val dnsStrings = dnsList.map { it.asSocketAddressText(53) }
-        if (dnsStrings != lastDnsList) {
+        val transport = transportLabel(network)
+        if (network == null) {
+            if (lastHadNetwork) {
+                ToolboxEvents.record(context, "network", "网络断开", "无可用网络")
+                lastHadNetwork = false
+            }
+            lastTransport = ""
+        } else {
+            lastHadNetwork = true
+        }
+        val dnsChanged = dnsStrings != lastDnsList
+        val transportChanged = network != null && transport != lastTransport
+        if (dnsChanged) {
             lastDnsList = dnsStrings
             Clash.notifyDnsChanged(dnsStrings)
-            // 网络切换（DNS 服务器变了）：记一笔，时间线里不用翻日志猜。
-            ToolboxEvents.record(context, "network", "网络切换", dnsStrings.joinToString("、"))
+        }
+        if (dnsChanged || transportChanged) {
+            // 网络切换：类型变了就写“Wi-Fi → 蜂窝”，只 DNS 变就写类型 + DNS。
+            val detail = if (transportChanged && lastTransport.isNotBlank()) {
+                "$lastTransport → $transport · ${dnsStrings.joinToString("、")}"
+            } else {
+                listOf(transport, dnsStrings.joinToString("、"))
+                    .filter { it.isNotBlank() }.joinToString(" · ")
+            }
+            ToolboxEvents.record(context, "network", "网络切换", detail)
+            if (network != null) lastTransport = transport
         }
         onNetworkChanged(network)
+    }
+
+    /** 最佳网络的传输类型：Wi-Fi / 蜂窝 / 以太网 / USB / 蓝牙 / 卫星 / VPN。 */
+    private fun transportLabel(network: Network?): String {
+        if (network == null) return ""
+        val capabilities = connectivity?.getNetworkCapabilities(network) ?: return "未知网络"
+        return when {
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "以太网"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "蜂窝"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> "蓝牙"
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_USB) -> "USB"
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_SATELLITE) -> "卫星"
+            else -> "未知网络"
+        }
     }
 
     private fun selectDns(): List<InetAddress> {

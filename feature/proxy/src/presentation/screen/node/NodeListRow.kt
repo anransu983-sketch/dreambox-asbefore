@@ -127,6 +127,7 @@ internal fun NodeListRow(
                     onDelayTestClick = remember(proxy.name, onTestClick) {
                         onTestClick?.let { click -> { click(proxy.name) } }
                     },
+                    proxyType = proxy.type,
                 )
                 val delayHistory = rememberDelayHistory(proxy.name)
                 if (delayHistory.size >= 2) {
