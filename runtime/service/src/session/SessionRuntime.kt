@@ -41,6 +41,7 @@ import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.core.util.EnvironmentProbe
 import com.suanran.dreambox.core.util.TrafficPushHub
 import com.suanran.dreambox.core.util.ToolboxEvents
+import com.suanran.dreambox.core.util.CloudNotifyStore
 import com.suanran.dreambox.runtime.api.contract.RuntimeOwner
 import com.suanran.dreambox.runtime.api.contract.RuntimePhase
 import com.suanran.dreambox.runtime.api.contract.RuntimeSnapshot
@@ -901,6 +902,15 @@ class SessionRuntime(
             "隔离熔断",
             trippedPackages.joinToString("、"),
         )
+        // 工具箱云通知：隔离熔断。
+        scope.launch {
+            CloudNotifyStore.push(
+                host.context,
+                CloudNotifyStore.Kind.ISOLATION,
+                "隔离熔断",
+                trippedPackages.joinToString("、"),
+            )
+        }
         closeBoundConnections(trippedPackages)
         reload(spec)
         closeBoundConnections(trippedPackages)

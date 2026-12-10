@@ -37,6 +37,11 @@ import com.suanran.dreambox.core.model.tunnel.TunnelState
 import com.suanran.dreambox.core.util.AppForegroundState
 import com.suanran.dreambox.core.util.PollingTimers
 import com.suanran.dreambox.core.util.ToolboxEvents
+import com.suanran.dreambox.core.util.CloudNotifyStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import com.suanran.dreambox.core.util.PollingTimerSpecs
 import com.suanran.dreambox.core.util.throttleByScene
 import com.suanran.dreambox.runtime.api.contract.AppScreenState
@@ -52,16 +57,12 @@ import com.suanran.dreambox.runtime.api.session.SpecMode
 import com.suanran.dreambox.runtime.client.root.RootTunController
 import com.tencent.mmkv.MMKV
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import timber.log.Timber
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
@@ -225,7 +226,20 @@ class ClashGateway(
             remoteCall = { remote.patchSelector(group, name) },
         ).also { patched ->
             // 用户点选才到这里；启动恢复走 Clash.patchSelector 直调，不经过网关，不会误记。
-            if (patched) ToolboxEvents.record(appContext, "node", "切节点", "$group → $name")
+            if (patched) {
+                ToolboxEvents.record(appContext, "node", "切节点", "$group → $name")
+            } else {
+                // 工具箱云通知：切节点失败。
+                ToolboxEvents.record(appContext, "node", "切节点失败", "$group → $name")
+                scope.launch {
+                    CloudNotifyStore.push(
+                        appContext,
+                        CloudNotifyStore.Kind.NODE,
+                        "切节点失败",
+                        "$group → $name",
+                    )
+                }
+            }
         }
 
     override suspend fun patchForceSelector(group: String, name: String): Boolean =
@@ -237,7 +251,19 @@ class ClashGateway(
             rootCall = { withContext(Dispatchers.IO) { RootTunController.patchForceSelector(appContext, group, name) } },
             remoteCall = { remote.patchForceSelector(group, name) },
         ).also { patched ->
-            if (patched) ToolboxEvents.record(appContext, "node", "切节点（强制）", "$group → $name")
+            if (patched) {
+                ToolboxEvents.record(appContext, "node", "切节点（强制）", "$group → $name")
+            } else {
+                ToolboxEvents.record(appContext, "node", "切节点失败（强制）", "$group → $name")
+                scope.launch {
+                    CloudNotifyStore.push(
+                        appContext,
+                        CloudNotifyStore.Kind.NODE,
+                        "切节点失败",
+                        "$group → $name（强制）",
+                    )
+                }
+            }
         }
 
     override suspend fun closeConnection(id: String): Boolean =

@@ -27,8 +27,21 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -52,6 +65,7 @@ import androidx.lifecycle.lifecycleScope
 import com.arkivanov.decompose.retainedComponent
 import com.suanran.dreambox.common.util.AppLanguageManager
 import com.suanran.dreambox.core.util.PendingImportUrlHolder
+import com.suanran.dreambox.core.util.ToolboxPrefs
 import com.suanran.dreambox.core.util.path.APPLICATION_SCOPE_NAME
 import com.suanran.dreambox.feature.settings.presentation.viewmodel.AppSettingsViewModel
 import com.suanran.dreambox.presentation.component.dialog.ToastDialogHost
@@ -77,7 +91,9 @@ import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.qualifier.named
+import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Surface
+import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /** 高武门派七道氛围色（与插件页 SECTS 的 accent/accent2 一致）：种子色管全局配色，氛围管主界面的道统味。 */
@@ -205,6 +221,9 @@ class MainActivity : FragmentActivity() {
             // 门派主题实时订阅：选道/叛门后主界面立刻换装，不用重启
             val sectId by appSettingsStore.sectPathId.state.collectAsStateWithLifecycle()
             val sectSpec = sectThemeSpecs[sectId]
+            // 工具箱指纹锁：开启后每次进 App 都要先过生物识别才显示主界面。
+            val fingerprintLockOn = remember { ToolboxPrefs.isFingerprintLockEnabled(this@MainActivity) }
+            var fingerprintUnlocked by remember { mutableStateOf(!fingerprintLockOn) }
             LaunchedEffect(activitySettings.excludeFromRecents) {
                 this@MainActivity.applyExcludeFromRecents(activitySettings.excludeFromRecents)
             }
@@ -256,6 +275,9 @@ class MainActivity : FragmentActivity() {
                                     SectAuraOverlay(aura.first, aura.second, auraDark)
                                 }
                                 ToastDialogHost()
+                                if (!fingerprintUnlocked) {
+                                    FingerprintLockGate(onUnlocked = { fingerprintUnlocked = true })
+                                }
 
                               }
                             }
@@ -370,6 +392,91 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             task?.setExcludeFromRecents(exclude)
+        }
+    }
+}
+
+/**
+ * 工具箱指纹锁入口闸（第 7 项）。
+ * 锁屏覆盖整个主界面；生物识别成功才放行。设备无可用生物识别（未录入/硬件不支持）
+ * 时直接放行，防止用户把自己锁在外面；取消/按返回则退出 App，不绕过。
+ */
+@Composable
+private fun FingerprintLockGate(onUnlocked: () -> Unit) {
+    val context = LocalContext.current
+    val activity = context as? FragmentActivity
+    var message by remember { mutableStateOf("") }
+    var autoTried by remember { mutableStateOf(false) }
+
+    fun authenticate() {
+        val act = activity ?: run { onUnlocked(); return }
+        val canAuth = BiometricManager.from(act).canAuthenticate(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG,
+        )
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            // 无可用生物识别：放行（防锁死），原因写在密钥库页的提示里。
+            onUnlocked()
+            return
+        }
+        val prompt = BiometricPrompt(
+            act,
+            ContextCompat.getMainExecutor(act),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    onUnlocked()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                    ) {
+                        message = "已取消，可点下方按钮重试"
+                    } else {
+                        message = errString.toString()
+                    }
+                }
+
+                override fun onAuthenticationFailed() {
+                    message = "未识别，再试一次"
+                }
+            },
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("梦盒已锁定")
+            .setSubtitle("验证指纹后进入")
+            .setNegativeButtonText("取消")
+            .build()
+        prompt.authenticate(info)
+    }
+
+    LaunchedEffect(Unit) {
+        if (!autoTried) {
+            autoTried = true
+            authenticate()
+        }
+    }
+    BackHandler { activity?.finish() }
+
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MiuixTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text("梦盒已锁定", fontSize = 22.sp)
+            Spacer(Modifier.height(12.dp))
+            Text("验证指纹后进入")
+            if (message.isNotBlank()) {
+                Spacer(Modifier.height(12.dp))
+                Text(message)
+            }
+            Spacer(Modifier.height(24.dp))
+            Button(onClick = { authenticate() }) {
+                Text("指纹解锁")
+            }
         }
     }
 }
