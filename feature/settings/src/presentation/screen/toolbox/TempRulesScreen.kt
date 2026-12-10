@@ -66,7 +66,7 @@ fun TempRulesScreen(navigator: Navigator) {
     val spacing = AppTheme.spacing
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val controller = runCatching { koinInject<NetworkSettingsControllerContract>() }.getOrNull()
+    val controller: NetworkSettingsControllerContract = koinInject()
 
     var target by remember { mutableStateOf("") }
     var kind by remember { mutableStateOf(TempRuleKind.DOMAIN) }

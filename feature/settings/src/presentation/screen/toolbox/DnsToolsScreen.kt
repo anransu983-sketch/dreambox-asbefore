@@ -64,7 +64,7 @@ fun DnsToolsScreen(navigator: Navigator) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
-    val controller = runCatching { koinInject<NetworkSettingsControllerContract>() }.getOrNull()
+    val controller: NetworkSettingsControllerContract = koinInject()
 
     var domain by remember { mutableStateOf("") }
     var querying by remember { mutableStateOf(false) }
