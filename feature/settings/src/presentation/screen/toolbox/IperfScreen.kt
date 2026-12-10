@@ -194,14 +194,15 @@ private fun measureDownload(url: String, onProgress: (Long, Long) -> Unit): Stri
         var lastReport = 0L
         conn.inputStream.use { input ->
             val buf = ByteArray(64 * 1024)
-            var n: Int
-            while (input.read(buf).also { n = it } > 0) {
+            var n = input.read(buf)
+            while (n > 0) {
                 done += n
                 val now = System.currentTimeMillis()
                 if (now - lastReport > 200) {
                     lastReport = now
                     onProgress(done, total)
                 }
+                n = input.read(buf)
             }
         }
         val millis = System.currentTimeMillis() - start
