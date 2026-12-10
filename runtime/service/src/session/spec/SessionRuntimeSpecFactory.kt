@@ -39,6 +39,7 @@ import com.suanran.dreambox.runtime.service.root.EbpfOverride
 import com.suanran.dreambox.runtime.service.root.RootTunConfigFactory
 import com.suanran.dreambox.runtime.service.session.AppBindingOverride
 import com.suanran.dreambox.runtime.service.session.DelayTuningOverride
+import com.suanran.dreambox.runtime.service.session.ExternalControllerOverride
 import com.suanran.dreambox.runtime.service.session.GlobalUaOverride
 import com.suanran.dreambox.runtime.service.session.NodeFilterOverride
 import com.suanran.dreambox.runtime.service.session.TempRuleOverride
