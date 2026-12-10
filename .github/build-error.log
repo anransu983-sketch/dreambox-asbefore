@@ -12,24 +12,6 @@ Execution failed for task ':runtime:service:compileReleaseKotlin' (registered by
 > Run with --info or --debug option to get more log output.
 > Run with --scan to get full insights from a Build Scan (powered by Develocity).
 > Get more help at https://help.gradle.org.
-==============================================================================
-
-2: Task failed with an exception.
------------
-* What went wrong:
-Execution failed for task ':feature:settings:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
-> A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
-   > Kotlin compiler: SYNTAX
-       Kotlin compiler error
-         Syntax error: Expecting an argument.
-         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/CloudNotifyScreen.kt:251
-
-* Try:
-> Run with --stacktrace option to get the stack trace.
-> Run with --info or --debug option to get more log output.
-> Run with --scan to get full insights from a Build Scan (powered by Develocity).
-> Get more help at https://help.gradle.org.
-==============================================================================
 
 Deprecated Gradle features were used in this build, making it incompatible with Gradle 10.
 
@@ -37,7 +19,7 @@ You can use '--warning-mode all' to show the individual deprecation warnings and
 
 For more on this, please refer to https://docs.gradle.org/9.8.0/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
 
-BUILD FAILED in 39s
+BUILD FAILED in 1m 15s
 585 actionable tasks: 319 executed, 266 from cache
 Configuration cache entry stored.
 
@@ -46,11 +28,4 @@ e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/runtime/service/
 e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/runtime/service/src/session/spec/SessionRuntimeSpecFactory.kt:121:21 Unresolved reference 'ExternalControllerOverride'.
 e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/runtime/service/src/session/spec/SessionRuntimeSpecFactory.kt:182:21 Unresolved reference 'ExternalControllerOverride'.
 > Task :runtime:service:compileReleaseKotlin FAILED
-> Task :feature:settings:compileReleaseKotlin FAILED
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/CloudNotifyScreen.kt:251:25 Syntax error: Expecting an argument.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/ConfigVersionsScreen.kt:210:29 Syntax error: Expecting an argument.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/DynamicResourcesScreen.kt:187:25 Syntax error: Expecting an argument.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/DynamicResourcesScreen.kt:224:33 Syntax error: Expecting an argument.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/KeyVaultScreen.kt:180:25 Syntax error: Expecting an argument.
-         Syntax error: Expecting an argument.
-BUILD FAILED in 39s
+BUILD FAILED in 1m 15s
