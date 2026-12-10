@@ -188,6 +188,10 @@ private fun measureDownload(url: String, onProgress: (Long, Long) -> Unit): Stri
         conn.connectTimeout = 10_000
         conn.readTimeout = 30_000
         conn.setRequestProperty("User-Agent", "DreamBox-SpeedTest")
+        // 先看状态码再读体：非 2xx 时 getInputStream() 抛 FileNotFoundException，
+        // 它的 message 就是 URL 本身——1.252 真机下行失败只剩一行 URL 就是这么来的。
+        val code = conn.responseCode
+        if (code !in 200..299) return "失败：HTTP $code"
         val total = conn.contentLengthLong.takeIf { it > 0 } ?: -1L
         val start = System.currentTimeMillis()
         var done = 0L
