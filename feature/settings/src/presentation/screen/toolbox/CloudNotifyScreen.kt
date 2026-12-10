@@ -167,7 +167,7 @@ fun CloudNotifyScreen(navigator: Navigator) {
                         ToggleRow("订阅到期/更新失败", notifySubscription) { notifySubscription = it }
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { save() }, colors = ButtonDefaults.buttonColorsPrimary()) {
+                            Button(colors = ButtonDefaults.buttonColorsPrimary(), onClick = { save() }) {
                                 Text(text = "保存", color = MiuixTheme.colorScheme.onPrimary)
                             }
                             Button(
@@ -221,7 +221,7 @@ fun CloudNotifyScreen(navigator: Navigator) {
                             }
                         }
                         Spacer(modifier = Modifier.height(10.dp))
-                        Button(
+                        Button(colors = ButtonDefaults.buttonColorsPrimary(), 
                             onClick = {
                                 scope.launch {
                                     val soon = profiles.filter { p ->
@@ -248,7 +248,7 @@ fun CloudNotifyScreen(navigator: Navigator) {
                                     }
                                 }
                             },
-                        , colors = ButtonDefaults.buttonColorsPrimary()) {
+                        ) {
                             Text(text = "检查并推送将到期订阅", color = MiuixTheme.colorScheme.onPrimary)
                         }
                     }

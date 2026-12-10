@@ -135,7 +135,7 @@ fun NetDiagnosticsScreen(navigator: Navigator) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Button(onClick = { if (!running) runAll() }, colors = ButtonDefaults.buttonColorsPrimary()) {
+                            Button(colors = ButtonDefaults.buttonColorsPrimary(), onClick = { if (!running) runAll() }) {
                                 Text(text = if (running) "诊断中…" else "开始诊断", color = MiuixTheme.colorScheme.onPrimary)
                             }
                             Button(

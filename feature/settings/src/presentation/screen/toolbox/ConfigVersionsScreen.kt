@@ -193,7 +193,7 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
+                            Button(colors = ButtonDefaults.buttonColorsPrimary(), 
                                 onClick = {
                                     val uuid = selectedUuid ?: return@Button
                                     scope.launch {
@@ -207,7 +207,7 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                                         }
                                     }
                                 },
-                            , colors = ButtonDefaults.buttonColorsPrimary()) {
+                            ) {
                                 Text(text = "手动留一版", color = MiuixTheme.colorScheme.onPrimary)
                             }
                         }
@@ -234,7 +234,7 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                                 Button(onClick = { loadDiff(v.timestampMillis) }) {
                                     Text(text = "看 diff", color = MiuixTheme.colorScheme.onSurface)
                                 }
-                                Button(onClick = { rollback(v.timestampMillis) }, colors = ButtonDefaults.buttonColorsPrimary()) {
+                                Button(colors = ButtonDefaults.buttonColorsPrimary(), onClick = { rollback(v.timestampMillis) }) {
                                     Text(text = "回滚到这版", color = MiuixTheme.colorScheme.onPrimary)
                                 }
                             }

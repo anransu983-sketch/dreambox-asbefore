@@ -161,7 +161,7 @@ fun KeyVaultScreen(navigator: Navigator) {
                             }
                         }
                         Spacer(modifier = Modifier.height(10.dp))
-                        Button(
+                        Button(colors = ButtonDefaults.buttonColorsPrimary(), 
                             onClick = {
                                 if (name.isBlank() || secret.isBlank()) {
                                     message = "名字和密钥内容都要填"
@@ -177,7 +177,7 @@ fun KeyVaultScreen(navigator: Navigator) {
                                     refresh()
                                 }
                             },
-                        , colors = ButtonDefaults.buttonColorsPrimary()) {
+                        ) {
                             Text(text = "加密保存", color = MiuixTheme.colorScheme.onPrimary)
                         }
                         if (message.isNotBlank()) {

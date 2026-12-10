@@ -101,7 +101,7 @@ fun RouteTableScreen(navigator: Navigator) {
             item {
                 BocchiCard {
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space14)) {
-                        Button(onClick = { load() }, colors = ButtonDefaults.buttonColorsPrimary()) {
+                        Button(colors = ButtonDefaults.buttonColorsPrimary(), onClick = { load() }) {
                             Text(text = if (loaded) "刷新路由表" else "读取路由表", color = MiuixTheme.colorScheme.onPrimary)
                         }
                         Spacer(modifier = Modifier.height(10.dp))

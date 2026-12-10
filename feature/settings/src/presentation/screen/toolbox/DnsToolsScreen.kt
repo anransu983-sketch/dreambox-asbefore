@@ -132,7 +132,7 @@ fun DnsToolsScreen(navigator: Navigator) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Button(onClick = { if (!querying) query() }, colors = ButtonDefaults.buttonColorsPrimary()) {
+                            Button(colors = ButtonDefaults.buttonColorsPrimary(), onClick = { if (!querying) query() }) {
                                 Text(text = if (querying) "查询中…" else "查询", color = MiuixTheme.colorScheme.onPrimary)
                             }
                             Button(onClick = {

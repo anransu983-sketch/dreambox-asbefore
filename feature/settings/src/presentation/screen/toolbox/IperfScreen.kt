@@ -134,7 +134,7 @@ fun IperfScreen(navigator: Navigator) {
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { if (!running) runTest() }, colors = ButtonDefaults.buttonColorsPrimary()) {
+                            Button(colors = ButtonDefaults.buttonColorsPrimary(), onClick = { if (!running) runTest() }) {
                                 Text(text = if (running) "测速中…" else "开始测速", color = MiuixTheme.colorScheme.onPrimary)
                             }
                             Button(

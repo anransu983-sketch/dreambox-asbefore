@@ -149,7 +149,7 @@ fun DynamicResourcesScreen(navigator: Navigator) {
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = { if (busy.isEmpty()) refreshGeo(row.name, row.url) }, colors = ButtonDefaults.buttonColorsPrimary()) {
+                                    Button(colors = ButtonDefaults.buttonColorsPrimary(), onClick = { if (busy.isEmpty()) refreshGeo(row.name, row.url) }) {
                                         Text(
                                             text = if (busy == "geo:${row.name}") "下载中…" else "刷新",
                                             color = MiuixTheme.colorScheme.onPrimary,
@@ -177,14 +177,14 @@ fun DynamicResourcesScreen(navigator: Navigator) {
                             }
                         }
                         Spacer(modifier = Modifier.height(10.dp))
-                        Button(
+                        Button(colors = ButtonDefaults.buttonColorsPrimary(), 
                             onClick = {
                                 scope.launch {
                                     controller.requestRestartIfRunning()
                                     message = "已请求代理重载，核心将按规则集自己的 interval 重新拉取"
                                 }
                             },
-                        , colors = ButtonDefaults.buttonColorsPrimary()) {
+                        ) {
                             Text(text = "重载代理以刷新规则集", color = MiuixTheme.colorScheme.onPrimary)
                         }
                     }
@@ -205,7 +205,7 @@ fun DynamicResourcesScreen(navigator: Navigator) {
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
+                                Button(colors = ButtonDefaults.buttonColorsPrimary(), 
                                     onClick = {
                                         if (busy.isNotEmpty()) return@Button
                                         busy = "pack:${def.id}"
@@ -221,7 +221,7 @@ fun DynamicResourcesScreen(navigator: Navigator) {
                                             tick++
                                         }
                                     },
-                                , colors = ButtonDefaults.buttonColorsPrimary()) {
+                                ) {
                                     Text(
                                         text = if (busy == "pack:${def.id}") "安装中…" else if (installed) "更新" else "安装",
                                         color = MiuixTheme.colorScheme.onPrimary,
