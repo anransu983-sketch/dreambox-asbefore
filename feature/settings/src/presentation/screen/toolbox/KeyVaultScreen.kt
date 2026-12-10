@@ -37,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Switch
@@ -152,12 +153,11 @@ fun KeyVaultScreen(navigator: Navigator) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             KeyVaultStore.Kind.entries.forEach { k ->
-                                Button(onClick = { kind = k }) {
-                                    Text(
-                                        text = (if (kind == k) "● " else "") + k.label,
-                                        color = MiuixTheme.colorScheme.onPrimary,
-                                    )
-                                }
+                                ToolboxChip(
+                                    label = k.label,
+                                    selected = kind == k,
+                                    onClick = { kind = k },
+                                )
                             }
                         }
                         Spacer(modifier = Modifier.height(10.dp))
@@ -177,7 +177,7 @@ fun KeyVaultScreen(navigator: Navigator) {
                                     refresh()
                                 }
                             },
-                        ) {
+                        , colors = ButtonDefaults.buttonColorsPrimary()) {
                             Text(text = "加密保存", color = MiuixTheme.colorScheme.onPrimary)
                         }
                         if (message.isNotBlank()) {
@@ -223,7 +223,7 @@ fun KeyVaultScreen(navigator: Navigator) {
                                         }
                                     },
                                 ) {
-                                    Text(text = "复制", color = MiuixTheme.colorScheme.onPrimary)
+                                    Text(text = "复制", color = MiuixTheme.colorScheme.onSurface)
                                 }
                                 Button(
                                     onClick = {
@@ -236,7 +236,7 @@ fun KeyVaultScreen(navigator: Navigator) {
                                         }
                                     },
                                 ) {
-                                    Text(text = "删除", color = MiuixTheme.colorScheme.onPrimary)
+                                    Text(text = "删除", color = MiuixTheme.colorScheme.onSurface)
                                 }
                             }
                         }

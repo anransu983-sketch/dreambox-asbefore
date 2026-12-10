@@ -35,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
@@ -133,7 +134,7 @@ fun IperfScreen(navigator: Navigator) {
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { if (!running) runTest() }) {
+                            Button(onClick = { if (!running) runTest() }, colors = ButtonDefaults.buttonColorsPrimary()) {
                                 Text(text = if (running) "测速中…" else "开始测速", color = MiuixTheme.colorScheme.onPrimary)
                             }
                             Button(
@@ -144,7 +145,7 @@ fun IperfScreen(navigator: Navigator) {
                                     }
                                 },
                             ) {
-                                Text(text = "复制结果", color = MiuixTheme.colorScheme.onPrimary)
+                                Text(text = "复制结果", color = MiuixTheme.colorScheme.onSurface)
                             }
                         }
                         if (progress.isNotBlank()) {

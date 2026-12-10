@@ -39,6 +39,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
@@ -131,7 +132,7 @@ fun DnsToolsScreen(navigator: Navigator) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Button(onClick = { if (!querying) query() }) {
+                            Button(onClick = { if (!querying) query() }, colors = ButtonDefaults.buttonColorsPrimary()) {
                                 Text(text = if (querying) "查询中…" else "查询", color = MiuixTheme.colorScheme.onPrimary)
                             }
                             Button(onClick = {
@@ -144,7 +145,7 @@ fun DnsToolsScreen(navigator: Navigator) {
                                     controller?.requestRestartIfRunning()
                                 }
                             }) {
-                                Text(text = "清缓存", color = MiuixTheme.colorScheme.onPrimary)
+                                Text(text = "清缓存", color = MiuixTheme.colorScheme.onSurface)
                             }
                         }
                         if (message.isNotBlank()) {
@@ -183,7 +184,7 @@ fun DnsToolsScreen(navigator: Navigator) {
                                 clipboard.setText(AnnotatedString(copyText(r)))
                                 message = "结果已复制"
                             }) {
-                                Text(text = "复制结果", color = MiuixTheme.colorScheme.onPrimary)
+                                Text(text = "复制结果", color = MiuixTheme.colorScheme.onSurface)
                             }
                         }
                     }

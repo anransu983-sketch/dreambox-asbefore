@@ -37,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Switch
@@ -121,16 +122,15 @@ fun CloudNotifyScreen(navigator: Navigator) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             CloudNotifyStore.Mode.entries.forEach { m ->
-                                Button(onClick = { mode = m }) {
-                                    Text(
-                                        text = (if (mode == m) "● " else "") + when (m) {
-                                            CloudNotifyStore.Mode.OFF -> "关闭"
-                                            CloudNotifyStore.Mode.TELEGRAM -> "Telegram Bot"
-                                            CloudNotifyStore.Mode.WEBHOOK -> "Webhook"
-                                        },
-                                        color = MiuixTheme.colorScheme.onPrimary,
-                                    )
-                                }
+                                ToolboxChip(
+                                    label = when (m) {
+                                        CloudNotifyStore.Mode.OFF -> "关闭"
+                                        CloudNotifyStore.Mode.TELEGRAM -> "Telegram Bot"
+                                        CloudNotifyStore.Mode.WEBHOOK -> "Webhook"
+                                    },
+                                    selected = mode == m,
+                                    onClick = { mode = m },
+                                )
                             }
                         }
                         if (mode == CloudNotifyStore.Mode.TELEGRAM) {
@@ -167,7 +167,7 @@ fun CloudNotifyScreen(navigator: Navigator) {
                         ToggleRow("订阅到期/更新失败", notifySubscription) { notifySubscription = it }
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { save() }) {
+                            Button(onClick = { save() }, colors = ButtonDefaults.buttonColorsPrimary()) {
                                 Text(text = "保存", color = MiuixTheme.colorScheme.onPrimary)
                             }
                             Button(
@@ -190,7 +190,7 @@ fun CloudNotifyScreen(navigator: Navigator) {
                                     }
                                 },
                             ) {
-                                Text(text = if (testing) "发送中…" else "测试发送", color = MiuixTheme.colorScheme.onPrimary)
+                                Text(text = if (testing) "发送中…" else "测试发送", color = MiuixTheme.colorScheme.onSurface)
                             }
                         }
                         if (message.isNotBlank()) {
@@ -248,7 +248,7 @@ fun CloudNotifyScreen(navigator: Navigator) {
                                     }
                                 }
                             },
-                        ) {
+                        , colors = ButtonDefaults.buttonColorsPrimary()) {
                             Text(text = "检查并推送将到期订阅", color = MiuixTheme.colorScheme.onPrimary)
                         }
                     }

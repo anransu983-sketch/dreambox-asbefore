@@ -47,6 +47,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
@@ -134,7 +135,7 @@ fun NetDiagnosticsScreen(navigator: Navigator) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Button(onClick = { if (!running) runAll() }) {
+                            Button(onClick = { if (!running) runAll() }, colors = ButtonDefaults.buttonColorsPrimary()) {
                                 Text(text = if (running) "诊断中…" else "开始诊断", color = MiuixTheme.colorScheme.onPrimary)
                             }
                             Button(
@@ -145,7 +146,7 @@ fun NetDiagnosticsScreen(navigator: Navigator) {
                                     }
                                 },
                             ) {
-                                Text(text = "复制结果", color = MiuixTheme.colorScheme.onPrimary)
+                                Text(text = "复制结果", color = MiuixTheme.colorScheme.onSurface)
                             }
                         }
                         if (message.isNotBlank()) {

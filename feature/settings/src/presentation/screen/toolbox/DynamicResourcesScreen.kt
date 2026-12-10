@@ -41,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
@@ -148,14 +149,14 @@ fun DynamicResourcesScreen(navigator: Navigator) {
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = { if (busy.isEmpty()) refreshGeo(row.name, row.url) }) {
+                                    Button(onClick = { if (busy.isEmpty()) refreshGeo(row.name, row.url) }, colors = ButtonDefaults.buttonColorsPrimary()) {
                                         Text(
                                             text = if (busy == "geo:${row.name}") "下载中…" else "刷新",
                                             color = MiuixTheme.colorScheme.onPrimary,
                                         )
                                     }
                                     Button(onClick = { if (busy.isEmpty()) rollbackGeo(row.name) }) {
-                                        Text(text = "回滚", color = MiuixTheme.colorScheme.onPrimary)
+                                        Text(text = "回滚", color = MiuixTheme.colorScheme.onSurface)
                                     }
                                 }
                             }
@@ -183,7 +184,7 @@ fun DynamicResourcesScreen(navigator: Navigator) {
                                     message = "已请求代理重载，核心将按规则集自己的 interval 重新拉取"
                                 }
                             },
-                        ) {
+                        , colors = ButtonDefaults.buttonColorsPrimary()) {
                             Text(text = "重载代理以刷新规则集", color = MiuixTheme.colorScheme.onPrimary)
                         }
                     }
@@ -220,7 +221,7 @@ fun DynamicResourcesScreen(navigator: Navigator) {
                                             tick++
                                         }
                                     },
-                                ) {
+                                , colors = ButtonDefaults.buttonColorsPrimary()) {
                                     Text(
                                         text = if (busy == "pack:${def.id}") "安装中…" else if (installed) "更新" else "安装",
                                         color = MiuixTheme.colorScheme.onPrimary,
@@ -236,7 +237,7 @@ fun DynamicResourcesScreen(navigator: Navigator) {
                                             }
                                         },
                                     ) {
-                                        Text(text = "卸载", color = MiuixTheme.colorScheme.onPrimary)
+                                        Text(text = "卸载", color = MiuixTheme.colorScheme.onSurface)
                                     }
                                 }
                             }

@@ -1,5 +1,13 @@
 package com.suanran.dreambox.feature.settings.presentation.screen.toolbox
 
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.Alignment
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -35,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
@@ -155,13 +164,29 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                             Text(text = "没有读到配置。")
                         } else {
                             profiles.forEach { p ->
-                                Button(
-                                    onClick = { selectedUuid = p.uuid.toString() },
+                                val isSelected = selectedUuid == p.uuid.toString()
+                                Row(
+                                    modifier = Modifier.fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (isSelected) MiuixTheme.colorScheme.primary.copy(alpha = 0.08f)
+                                            else Color.Transparent,
+                                        )
+                                        .clickable { selectedUuid = p.uuid.toString() }
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = (if (selectedUuid == p.uuid.toString()) "● " else "") +
-                                            p.name + if (p.active) "（当前）" else "",
-                                        color = MiuixTheme.colorScheme.onPrimary,
+                                        text = if (isSelected) "●" else "○",
+                                        fontSize = 13.sp,
+                                        color = if (isSelected) MiuixTheme.colorScheme.primary
+                                        else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = p.name + if (p.active) "（当前）" else "",
+                                        fontSize = 15.sp,
+                                        color = MiuixTheme.colorScheme.onSurface,
                                     )
                                 }
                             }
@@ -182,7 +207,7 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                                         }
                                     }
                                 },
-                            ) {
+                            , colors = ButtonDefaults.buttonColorsPrimary()) {
                                 Text(text = "手动留一版", color = MiuixTheme.colorScheme.onPrimary)
                             }
                         }
@@ -207,9 +232,9 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = { loadDiff(v.timestampMillis) }) {
-                                    Text(text = "看 diff", color = MiuixTheme.colorScheme.onPrimary)
+                                    Text(text = "看 diff", color = MiuixTheme.colorScheme.onSurface)
                                 }
-                                Button(onClick = { rollback(v.timestampMillis) }) {
+                                Button(onClick = { rollback(v.timestampMillis) }, colors = ButtonDefaults.buttonColorsPrimary()) {
                                     Text(text = "回滚到这版", color = MiuixTheme.colorScheme.onPrimary)
                                 }
                             }

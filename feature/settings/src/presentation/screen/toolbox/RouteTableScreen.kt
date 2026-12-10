@@ -33,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
@@ -100,12 +101,12 @@ fun RouteTableScreen(navigator: Navigator) {
             item {
                 BocchiCard {
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space14)) {
-                        Button(onClick = { load() }) {
+                        Button(onClick = { load() }, colors = ButtonDefaults.buttonColorsPrimary()) {
                             Text(text = if (loaded) "刷新路由表" else "读取路由表", color = MiuixTheme.colorScheme.onPrimary)
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                         Button(onClick = { if (!checking) checkHijack() }) {
-                            Text(text = if (checking) "检查中…" else "检查 DNS 劫持", color = MiuixTheme.colorScheme.onPrimary)
+                            Text(text = if (checking) "检查中…" else "检查 DNS 劫持", color = MiuixTheme.colorScheme.onSurface)
                         }
                         if (verdict.isNotBlank()) {
                             Spacer(modifier = Modifier.height(8.dp))
