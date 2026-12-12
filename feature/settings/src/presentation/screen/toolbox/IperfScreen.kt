@@ -149,7 +149,7 @@ fun IperfScreen(navigator: Navigator) {
     val scope = rememberCoroutineScope()
     val controller: NetworkSettingsControllerContract = koinInject()
 
-    var downUrl by remember { mutableStateOf("https://speed.cloudflare.com/__down?bytes=100000000") }
+    var downUrl by remember { mutableStateOf("https://speed.cloudflare.com/__down?bytes=10000000") }
     var upUrl by remember { mutableStateOf("https://speed.cloudflare.com/__up") }
     var policy by remember { mutableStateOf(SpeedPolicy.CURRENT) }
     var concurrency by remember { mutableStateOf(4) }
@@ -577,7 +577,9 @@ private suspend fun runPhase(
     fun reportError(text: String) {
         if (ending.get() || cancelled.get()) return
         firstError.offer(text)
-        if (errorCount.incrementAndGet() <= 8) appendLog("Error: $text")
+        // 并发 worker 会把同一个错误报 N 遍（如 8 并发下行 403 出 8 行），
+        // 只打印第一行，其余只计数。
+        if (errorCount.incrementAndGet() == 1) appendLog("Error: $text")
     }
 
     val timer = launch {
@@ -605,7 +607,7 @@ private suspend fun runPhase(
             if (now - segStart >= 1_000 || workersDone || cancelled.get()) {
                 val segMs = now - segStart
                 val delta = total.get() - segBytes
-                if (segMs >= 200 && (delta > 0 || segStart == start)) {
+                if (segMs >= 200) {
                     val mbps = delta * 8.0 / (segMs / 1000.0) / 1_000_000.0
                     val mbs = delta / (segMs / 1000.0) / (1024.0 * 1024.0)
                     if (mbps > peakMbps) peakMbps = mbps
@@ -725,7 +727,12 @@ private fun uploadWorker(
     registry: ConnRegistry,
     reportError: (String) -> Unit,
 ) {
-    val chunk = ByteArray(64 * 1024).also { java.security.SecureRandom().nextBytes(it) }
+    // 上行按 1MB 分片逐片发、逐片等服务器回 2xx 才计数。旧版把整段
+    // capBytes 定长流式写进 socket 就计数，本地缓冲一口吞下上百 MB，
+    // 写完不等于送达，数字虚高（真机出过 1054 Mbps）。只数服务器确认
+    // 收到的分片，截止时还在途的分片不计。
+    val chunkBytes = 1024 * 1024
+    val chunk = ByteArray(chunkBytes).also { java.security.SecureRandom().nextBytes(it) }
     var errorAttempts = 0
     while (phaseActive(deadline, capBytes, total, cancelled, ending)) {
         val conn = runCatching { URL(url).openConnection() as HttpsURLConnection }.getOrElse {
@@ -739,30 +746,21 @@ private fun uploadWorker(
             conn.useCaches = false
             conn.requestMethod = "POST"
             conn.doOutput = true
-            // 定长流式：长度给足上限，实际到时/到上限/停止时 disconnect 收尾；
-            // 计的是写进 socket 的字节（与 Surge 口径一致）。
-            conn.setFixedLengthStreamingMode(capBytes)
+            conn.setFixedLengthStreamingMode(chunkBytes)
             conn.setRequestProperty("Content-Type", "application/octet-stream")
             conn.setRequestProperty("User-Agent", "DreamBox-SpeedTest")
-            var sentThisConn = 0L
             conn.outputStream.use { out ->
-                while (phaseActive(deadline, capBytes, total, cancelled, ending) &&
-                    sentThisConn < capBytes
-                ) {
-                    val n = minOf(chunk.size.toLong(), capBytes - sentThisConn).toInt()
-                    out.write(chunk, 0, n)
-                    sentThisConn += n
-                    total.addAndGet(n.toLong())
-                }
+                out.write(chunk)
                 out.flush()
             }
-            if (sentThisConn >= capBytes) {
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    reportError("HTTP $code")
-                    return
-                }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                reportError("HTTP $code")
+                return
             }
+            runCatching { conn.inputStream.use { it.readBytes() } }
+            total.addAndGet(chunkBytes.toLong())
+            errorAttempts = 0
         } catch (e: Exception) {
             if (!phaseActive(deadline, capBytes, total, cancelled, ending)) return
             errorAttempts++
