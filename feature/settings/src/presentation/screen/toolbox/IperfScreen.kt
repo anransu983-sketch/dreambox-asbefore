@@ -658,9 +658,11 @@ private suspend fun runPhase(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        // tag 必须用装箱 Integer：Int::class.java 是原始类型 int.class，
+        // OkHttp tag() 内部 Class.cast 会抛 ClassCastException（1.258 闪退）。
         .eventListenerFactory { call ->
             SpeedEventListener(
-                worker = call.request().tag(Int::class.java) ?: -1,
+                worker = call.request().tag(Integer::class.java)?.toInt() ?: -1,
                 phase = if (upload) "Upload" else "Download",
                 appendLog = appendLog,
             )
@@ -751,7 +753,7 @@ private fun downloadWorker(
     while (phaseActive(deadline, capBytes, total, cancelled, ending)) {
         val request = Request.Builder()
             .url(url)
-            .tag(Int::class.java, index)
+            .tag(Integer::class.java, Integer.valueOf(index))
             .header("User-Agent", "DreamBox-SpeedTest")
             .header("Accept-Encoding", "identity")
             .build()
@@ -841,7 +843,7 @@ private fun uploadWorker(
         }
         val request = Request.Builder()
             .url(url)
-            .tag(Int::class.java, index)
+            .tag(Integer::class.java, Integer.valueOf(index))
             .header("User-Agent", "DreamBox-SpeedTest")
             .post(body)
             .build()
