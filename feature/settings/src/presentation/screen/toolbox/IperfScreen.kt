@@ -815,14 +815,13 @@ private fun uploadWorker(
     registry: ConnRegistry,
     reportError: (String) -> Unit,
 ) {
-    // 上行改长 POST：每个请求 4MB body，64KB 一块写出并 flush 后计数，
-    // 请求之间走连接池复用。旧法（1.256）1MB 一片、每片新建连接且
-    // disconnect、等服务器回 2xx 才计数，真机 8 并发 10 秒只确认了
-    // 8MB/1MB，逐秒长时间 0——每片都重走 TCP+TLS 握手（经代理节点），
-    // 握手开销把有效吞吐吃光。更旧的整段流式计数虚高（1054 Mbps）
-    // 是因为一次性把上百 MB 写进本地缓冲就计数；这里 64KB 写出+flush
-    // 才计数，在途量被块大小和 socket 缓冲封顶，不会重蹈虚高。
-    val bodyBytes = 4L * 1024 * 1024
+    // 上行 256KB 一请求、等服务器回 2xx 才计数，请求之间走连接池复用
+    // （只首个请求付握手）。两版教训：1.256 是 1MB 一片但每片新建连接
+    // 且 disconnect，握手反复付；1.259 改 4MB 长 POST 写出即计数，真机
+    // 8 并发第 1 秒就「写出」32MB（峰值 267 Mbps）随后 9 秒全 0——
+    // socket/TUN 缓冲把 32MB 全吞下，写出不等于送达，数字虚高且逐秒
+    // 失真。确认计数 + 复用连接 + 小分片，逐秒才是服务器真收到的量。
+    val bodyBytes = 256L * 1024
     val block = ByteArray(64 * 1024).also { java.security.SecureRandom().nextBytes(it) }
     var errorAttempts = 0
     while (phaseActive(deadline, capBytes, total, cancelled, ending)) {
@@ -839,9 +838,7 @@ private fun uploadWorker(
                     }
                     val n = minOf(block.size.toLong(), bodyBytes - written).toInt()
                     sink.write(block, 0, n)
-                    sink.flush()
                     written += n
-                    total.addAndGet(n.toLong())
                 }
             }
         }
@@ -862,6 +859,8 @@ private fun uploadWorker(
                 // 读完响应体连接才能回池复用
                 response.body?.bytes()
             }
+            // 服务器确认收到才计数
+            total.addAndGet(bodyBytes)
             errorAttempts = 0
         } catch (e: Exception) {
             if (!phaseActive(deadline, capBytes, total, cancelled, ending)) return
