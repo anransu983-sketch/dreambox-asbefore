@@ -55,7 +55,7 @@ fun ToolboxScreen(navigator: Navigator) {
         ToolboxEntry("路由表查看", "看 TUN 实际下发的 IPv4/IPv6 路由与 DNS 劫持状态，验漏不漏", Route.ToolboxRouteTable),
         ToolboxEntry("动态资源管理", "规则集、GeoIP/GeoSite、模块的更新时间、大小、手动刷新与回滚", Route.ToolboxDynamicResources),
         ToolboxEntry("密钥库 + 指纹锁", "订阅令牌、SSH 密钥、节点凭据集中保管，进梦盒先验指纹", Route.ToolboxKeyVault),
-        ToolboxEntry("iPerf 测速", "对自己的 VPS 测真实吞吐（需服务器端开 iperf3），功能包形式提供", Route.ToolboxIperf),
+        ToolboxEntry("吞吐量测速", "选当前出口/DIRECT/指定节点多并发测速，逐秒出速度，10 秒与数据量双封顶", Route.ToolboxIperf),
         ToolboxEntry("云通知", "节点挂了、隔离熔断、订阅到期推到 TG 机器人或 Webhook", Route.ToolboxCloudNotify),
         ToolboxEntry("配置版本记录", "每次保存配置自动留一版，能看 diff、能回滚", Route.ToolboxConfigVersions),
         ToolboxEntry("流量排行", "今日按出口与按域名各取前 10 名，紧凑版排行", Route.ToolboxTrafficRanking),

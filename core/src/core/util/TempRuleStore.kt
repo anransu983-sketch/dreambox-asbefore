@@ -29,6 +29,9 @@ enum class TempRuleAction {
     DIRECT,
     PROXY,
     REJECT,
+
+    /** 指向某个具体节点/策略组（1.255 吞吐测速选节点用），名字放 [TempRule.targetName]。 */
+    NODE,
 }
 
 data class TempRule(
@@ -38,6 +41,8 @@ data class TempRule(
     val action: TempRuleAction,
     val expiresAtMillis: Long,
     val createdAtMillis: Long = System.currentTimeMillis(),
+    /** action=NODE 时的节点/策略组名；其余动作为空。 */
+    val targetName: String = "",
 ) {
     fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
         nowMillis >= expiresAtMillis
@@ -60,6 +65,7 @@ object TempRuleStore {
         val action: String = "",
         val expiresAtMillis: Long = 0L,
         val createdAtMillis: Long = 0L,
+        val targetName: String = "",
     )
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -75,6 +81,16 @@ object TempRuleStore {
             TempRuleKind.IP -> isValidIpOrCidr(t)
             TempRuleKind.APP -> AppBindingStore.isValidPackageName(t)
         }
+    }
+
+    /**
+     * NODE 动作的节点名是否可安全写进 mihomo 规则：规则按逗号分段，名字里
+     * 有逗号/换行会把规则拆坏（重载可能整份配置被拒），一律拒绝；空格和
+     * emoji 在规则目标段里没问题，允许。
+     */
+    fun isValidTargetName(name: String): Boolean {
+        val n = name.trim()
+        return n.isNotEmpty() && n.length <= 128 && n.none { it == ',' || it == '\n' || it == '\r' }
     }
 
     private fun isValidIpOrCidr(value: String): Boolean {
@@ -103,8 +119,10 @@ object TempRuleStore {
                     action = action,
                     expiresAtMillis = e.expiresAtMillis,
                     createdAtMillis = e.createdAtMillis,
+                    targetName = e.targetName.trim(),
                 )
-                if (!isValidTarget(rule.target, kind) || rule.isExpired(now)) null else rule
+                val nameOk = action != TempRuleAction.NODE || isValidTargetName(rule.targetName)
+                if (!isValidTarget(rule.target, kind) || !nameOk || rule.isExpired(now)) null else rule
             }.sortedBy { it.expiresAtMillis }
         }.getOrDefault(emptyList())
     }
@@ -112,8 +130,11 @@ object TempRuleStore {
     fun save(filesDir: File, rules: List<TempRule>) {
         val now = System.currentTimeMillis()
         val payload = Payload(
-            rules.filter { !it.isExpired(now) && isValidTarget(it.target, it.kind) }
-                .distinctBy { it.kind to it.target.lowercase() to it.action }
+            rules.filter {
+                    !it.isExpired(now) && isValidTarget(it.target, it.kind) &&
+                        (it.action != TempRuleAction.NODE || isValidTargetName(it.targetName))
+                }
+                .distinctBy { Triple(it.kind, it.target.lowercase(), it.action to it.targetName.trim()) }
                 .map {
                     Entry(
                         id = it.id,
@@ -122,6 +143,7 @@ object TempRuleStore {
                         action = it.action.name,
                         expiresAtMillis = it.expiresAtMillis,
                         createdAtMillis = it.createdAtMillis,
+                        targetName = it.targetName.trim(),
                     )
                 },
         )

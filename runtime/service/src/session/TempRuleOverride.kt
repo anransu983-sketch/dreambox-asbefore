@@ -18,7 +18,9 @@ import java.io.File
  * 动作映射：
  * - DIRECT / REJECT：mihomo 原生规则目标，直接用；
  * - PROXY：指到名为 "Proxy" 的策略组；没有就取第一个 select/url-test/
- *   fallback 组；再没有才回落 DIRECT（JS 里算，缺组时不断网、只记不住）。
+ *   fallback 组；再没有才回落 DIRECT（JS 里算，缺组时不断网、只记不住）；
+ * - NODE（1.255）：指到 targetName 写明的具体节点/策略组（吞吐测速选节点
+ *   用）；名字已在 TempRuleStore 校验过不含逗号/换行，写进规则不会拆坏。
  * 目标写法：
  * - 域名：DOMAIN-SUFFIX,<domain>,<target>（*.example.com 去掉 *. 后同样处理）；
  * - IP：IP-CIDR,<ip或CIDR>,<target>,no-resolve（裸 IP 补 /32 或 /128）；
@@ -48,6 +50,7 @@ object TempRuleOverride {
                         "target" to JsonPrimitive(it.target.trim()),
                         "kind" to JsonPrimitive(it.kind.name),
                         "action" to JsonPrimitive(it.action.name),
+                        "targetName" to JsonPrimitive(it.targetName.trim()),
                     ),
                 )
             },
@@ -67,15 +70,16 @@ object TempRuleOverride {
             |    }
             |    return "DIRECT";
             |  }
-            |  function targetOf(action) {
-            |    if (action === "DIRECT") return "DIRECT";
-            |    if (action === "REJECT") return "REJECT";
+            |  function targetOf(r) {
+            |    if (r.action === "DIRECT") return "DIRECT";
+            |    if (r.action === "REJECT") return "REJECT";
+            |    if (r.action === "NODE" && typeof r.targetName === "string" && r.targetName.trim()) return r.targetName.trim();
             |    return proxyTarget();
             |  }
-            |  function ipRule(target, action) {
+            |  function ipRule(target, r) {
             |    var t = target;
             |    if (t.indexOf("/") < 0) t = t + (t.indexOf(":") >= 0 ? "/128" : "/32");
-            |    return "IP-CIDR," + t + "," + targetOf(action) + ",no-resolve";
+            |    return "IP-CIDR," + t + "," + targetOf(r) + ",no-resolve";
             |  }
             |  var tempRules = [];
             |  for (var i = 0; i < rules.length; i++) {
@@ -84,11 +88,11 @@ object TempRuleOverride {
             |    if (!target) continue;
             |    if (r.kind === "DOMAIN") {
             |      if (target.indexOf("*.") === 0) target = target.slice(2);
-            |      tempRules.push("DOMAIN-SUFFIX," + target + "," + targetOf(r.action));
+            |      tempRules.push("DOMAIN-SUFFIX," + target + "," + targetOf(r));
             |    } else if (r.kind === "IP") {
-            |      tempRules.push(ipRule(target, r.action));
+            |      tempRules.push(ipRule(target, r));
             |    } else if (r.kind === "APP") {
-            |      tempRules.push("PROCESS-NAME," + target + "," + targetOf(r.action));
+            |      tempRules.push("PROCESS-NAME," + target + "," + targetOf(r));
             |    }
             |  }
             |  if (!tempRules.length) return profile;

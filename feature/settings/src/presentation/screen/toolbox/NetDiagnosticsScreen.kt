@@ -1,5 +1,6 @@
 package com.suanran.dreambox.feature.settings.presentation.screen.toolbox
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +29,7 @@ import com.suanran.dreambox.presentation.component.misc.BocchiCard
 import com.suanran.dreambox.presentation.component.navigation.NavigationBackIcon
 import com.suanran.dreambox.presentation.component.navigation.TopBar
 import com.suanran.dreambox.presentation.navigation.Navigator
+import com.suanran.dreambox.presentation.navigation.Route
 import com.suanran.dreambox.presentation.theme.AppTheme
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
@@ -37,6 +40,9 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
 import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
@@ -62,6 +68,8 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * 规则命中读本地 mihomo external-controller（127.0.0.1:9090）：本配置没开时
  * 该项报未核，不硬编一个答案。NAT 类型只做单点映射比对，完整分类要双 STUN
  * 探测，本版结论一律标推测。
+ * 下载/上传带宽两行（1.255）只显示上次吞吐测速结果（SpeedTestStore），
+ * 本页不自动跑测速防烧流量，点击进吞吐量测速页。
  */
 @Composable
 fun NetDiagnosticsScreen(navigator: Navigator) {
@@ -74,6 +82,11 @@ fun NetDiagnosticsScreen(navigator: Navigator) {
     var running by remember { mutableStateOf(false) }
     var results by remember { mutableStateOf<List<String>>(emptyList()) }
     var message by remember { mutableStateOf("") }
+    var lastSpeed by remember { mutableStateOf<SpeedTestLast?>(null) }
+
+    LaunchedEffect(Unit) {
+        lastSpeed = withContext(Dispatchers.IO) { SpeedTestStore.load(context.filesDir) }
+    }
 
     fun runAll() {
         val domain = target.trim().removePrefix("https://").removePrefix("http://").substringBefore('/')
@@ -121,6 +134,44 @@ fun NetDiagnosticsScreen(navigator: Navigator) {
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 )
+            }
+            item {
+                BocchiCard {
+                    Column(
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable { navigator.push(Route.ToolboxIperf) }
+                            .padding(horizontal = spacing.space16, vertical = spacing.space14),
+                    ) {
+                        val last = lastSpeed
+                        val whenText = if (last == null) {
+                            "未测试，点这里去测"
+                        } else {
+                            val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.US)
+                            "上次 ${fmt.format(Date(last.timeMillis))} · ${last.policyLabel}，点这里重测"
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(text = "下载带宽", modifier = Modifier.weight(1f))
+                            Text(text = last?.downText ?: "未测试")
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(text = "上传带宽", modifier = Modifier.weight(1f))
+                            Text(text = last?.upText ?: "未测试")
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = whenText,
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                    }
+                }
             }
             item {
                 BocchiCard {

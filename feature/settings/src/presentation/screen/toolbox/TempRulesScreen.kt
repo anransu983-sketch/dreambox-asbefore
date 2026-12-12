@@ -140,12 +140,14 @@ fun TempRulesScreen(navigator: Navigator) {
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TempRuleAction.entries.forEach { a ->
+                            // NODE 是吞吐测速选节点时程序加的，手动添加不露出这一档
+                            TempRuleAction.entries.filter { it != TempRuleAction.NODE }.forEach { a ->
                                 ChoiceChip(
                                     label = when (a) {
                                         TempRuleAction.DIRECT -> "直连"
                                         TempRuleAction.PROXY -> "代理"
                                         TempRuleAction.REJECT -> "拒绝"
+                                        TempRuleAction.NODE -> "节点"
                                     },
                                     selected = action == a,
                                     onClick = { action = a },
@@ -247,7 +249,7 @@ fun TempRulesScreen(navigator: Navigator) {
                             )
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "${kindLabel(rule.kind)} → ${actionLabel(rule.action)} · $remainText",
+                                text = "${kindLabel(rule.kind)} → ${actionLabel(rule)} · $remainText",
                                 fontSize = 11.sp,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )
@@ -281,10 +283,11 @@ private fun kindLabel(kind: TempRuleKind): String = when (kind) {
     TempRuleKind.APP -> "应用"
 }
 
-private fun actionLabel(action: TempRuleAction): String = when (action) {
+private fun actionLabel(rule: TempRule): String = when (rule.action) {
     TempRuleAction.DIRECT -> "直连"
     TempRuleAction.PROXY -> "代理"
     TempRuleAction.REJECT -> "拒绝"
+    TempRuleAction.NODE -> "节点 ${rule.targetName}"
 }
 
 @Composable
