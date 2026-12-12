@@ -48,10 +48,10 @@ import java.net.URL
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,7 +62,21 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.EventListener
+import okhttp3.Handshake
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody
+import okio.BufferedSink
 import org.json.JSONObject
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import org.koin.compose.koinInject
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -111,22 +125,63 @@ private data class PhaseResult(
     }
 }
 
-/** 测速连接登记表：停止/到时时统一 disconnect，打断阻塞中的读写。 */
+/** 测速 Call 登记表：停止/到时时统一 cancel，打断阻塞中的读写。 */
 private class ConnRegistry {
-    private val conns: MutableSet<HttpsURLConnection> =
+    private val calls: MutableSet<Call> =
         Collections.synchronizedSet(mutableSetOf())
 
-    fun add(conn: HttpsURLConnection) {
-        conns.add(conn)
+    fun add(call: Call) {
+        calls.add(call)
     }
 
-    fun remove(conn: HttpsURLConnection) {
-        conns.remove(conn)
+    fun remove(call: Call) {
+        calls.remove(call)
     }
 
     fun disconnectAll() {
-        val snapshot = synchronized(conns) { conns.toList() }
-        snapshot.forEach { runCatching { it.disconnect() } }
+        val snapshot = synchronized(calls) { calls.toList() }
+        snapshot.forEach { runCatching { it.cancel() } }
+    }
+}
+
+/**
+ * 每个 worker 首个请求的建连打点：把 TCP+TLS 握手耗时单独打进日志，
+ * 下次再出现「上行卡 0」能直接看是握手慢还是传输慢，不用猜。
+ * 连接复用命中的请求不会触发 connectStart，日志里没这行即复用。
+ */
+private class SpeedEventListener(
+    private val worker: Int,
+    private val phase: String,
+    private val appendLog: (String) -> Unit,
+) : EventListener() {
+    private var connectStartMs = 0L
+    private var tlsStartMs = 0L
+    private var tlsMs = -1L
+    private var logged = false
+
+    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+        connectStartMs = System.currentTimeMillis()
+    }
+
+    override fun secureConnectStart(call: Call) {
+        tlsStartMs = System.currentTimeMillis()
+    }
+
+    override fun secureConnectEnd(call: Call, handshake: Handshake?) {
+        if (tlsStartMs > 0) tlsMs = System.currentTimeMillis() - tlsStartMs
+    }
+
+    override fun connectEnd(
+        call: Call,
+        inetSocketAddress: InetSocketAddress,
+        proxy: Proxy,
+        protocol: Protocol?,
+    ) {
+        if (logged || connectStartMs == 0L) return
+        logged = true
+        val totalMs = System.currentTimeMillis() - connectStartMs
+        val tlsText = if (tlsMs >= 0) ", TLS ${tlsMs}ms" else ""
+        appendLog("$phase worker $worker connect: ${totalMs}ms$tlsText")
     }
 }
 
@@ -587,12 +642,36 @@ private suspend fun runPhase(
         ending.set(true)
         registry.disconnectAll()
     }
-    val workers = List(concurrency) {
+    // 全 phase 共用一个 OkHttpClient：连接池大小与 Dispatcher 上限都按并发数
+    // 放开（OkHttp 默认 maxRequestsPerHost=5，8 并发同 host 会有 3 个排队；
+    // 默认空闲池也只有 5）。强制 HTTP/1.1 保证每个 worker 一条独立连接，
+    // 不让 h2 把 8 路复用到同一条连接上改变并发语义。
+    val client = OkHttpClient.Builder()
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = concurrency
+                maxRequestsPerHost = concurrency
+            },
+        )
+        .connectionPool(ConnectionPool(concurrency, 5, TimeUnit.MINUTES))
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .eventListenerFactory { call ->
+            SpeedEventListener(
+                worker = call.request().tag(Int::class.java) ?: -1,
+                phase = if (upload) "Upload" else "Download",
+                appendLog = appendLog,
+            )
+        }
+        .build()
+    val workers = List(concurrency) { index ->
         async(Dispatchers.IO) {
             if (upload) {
-                uploadWorker(url, deadline, capBytes, total, cancelled, ending, registry, ::reportError)
+                uploadWorker(client, index, url, deadline, capBytes, total, cancelled, ending, registry, ::reportError)
             } else {
-                downloadWorker(url, deadline, capBytes, total, cancelled, ending, registry, ::reportError)
+                downloadWorker(client, index, url, deadline, capBytes, total, cancelled, ending, registry, ::reportError)
             }
         }
     }
@@ -657,6 +736,8 @@ private fun phaseActive(
         System.currentTimeMillis() < deadline && total.get() < capBytes
 
 private fun downloadWorker(
+    client: OkHttpClient,
+    index: Int,
     url: String,
     deadline: Long,
     capBytes: Long,
@@ -668,26 +749,25 @@ private fun downloadWorker(
 ) {
     var errorAttempts = 0
     while (phaseActive(deadline, capBytes, total, cancelled, ending)) {
-        val conn = runCatching { URL(url).openConnection() as HttpsURLConnection }.getOrElse {
-            reportError("${it.javaClass.simpleName}: ${it.message}")
-            return
-        }
-        registry.add(conn)
+        val request = Request.Builder()
+            .url(url)
+            .tag(Int::class.java, index)
+            .header("User-Agent", "DreamBox-SpeedTest")
+            .header("Accept-Encoding", "identity")
+            .build()
+        val call = client.newCall(request)
+        registry.add(call)
         var gotBytes = 0L
         try {
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 15_000
-            conn.useCaches = false
-            conn.setRequestProperty("User-Agent", "DreamBox-SpeedTest")
-            conn.setRequestProperty("Accept-Encoding", "identity")
-            // 先看状态码再读体：非 2xx 时 getInputStream() 抛的异常 message
-            // 就是 URL 本身——1.252 真机下行失败只剩一行 URL 的教训。
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                reportError("HTTP $code")
-                return
-            }
-            conn.inputStream.use { input ->
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    reportError("HTTP ${response.code}")
+                    return
+                }
+                val input = response.body?.byteStream() ?: run {
+                    reportError("empty response")
+                    return
+                }
                 val buf = ByteArray(64 * 1024)
                 while (phaseActive(deadline, capBytes, total, cancelled, ending)) {
                     val n = input.read(buf)
@@ -703,7 +783,8 @@ private fun downloadWorker(
                 if (errorAttempts >= 4) return
                 Thread.sleep(300)
             }
-            // 文件拉完但时长/上限没到：再拉一轮（自定义小文件也测满 10 秒）
+            // 文件拉完但时长/上限没到：再拉一轮，连接走池复用不再重握手
+            // （自定义小文件也测满 10 秒）
         } catch (e: Exception) {
             if (!phaseActive(deadline, capBytes, total, cancelled, ending)) return
             errorAttempts++
@@ -711,13 +792,14 @@ private fun downloadWorker(
             if (errorAttempts >= 4) return
             runCatching { Thread.sleep(300) }
         } finally {
-            registry.remove(conn)
-            runCatching { conn.disconnect() }
+            registry.remove(call)
         }
     }
 }
 
 private fun uploadWorker(
+    client: OkHttpClient,
+    index: Int,
     url: String,
     deadline: Long,
     capBytes: Long,
@@ -727,39 +809,53 @@ private fun uploadWorker(
     registry: ConnRegistry,
     reportError: (String) -> Unit,
 ) {
-    // 上行按 1MB 分片逐片发、逐片等服务器回 2xx 才计数。旧版把整段
-    // capBytes 定长流式写进 socket 就计数，本地缓冲一口吞下上百 MB，
-    // 写完不等于送达，数字虚高（真机出过 1054 Mbps）。只数服务器确认
-    // 收到的分片，截止时还在途的分片不计。
-    val chunkBytes = 1024 * 1024
-    val chunk = ByteArray(chunkBytes).also { java.security.SecureRandom().nextBytes(it) }
+    // 上行改长 POST：每个请求 4MB body，64KB 一块写出并 flush 后计数，
+    // 请求之间走连接池复用。旧法（1.256）1MB 一片、每片新建连接且
+    // disconnect、等服务器回 2xx 才计数，真机 8 并发 10 秒只确认了
+    // 8MB/1MB，逐秒长时间 0——每片都重走 TCP+TLS 握手（经代理节点），
+    // 握手开销把有效吞吐吃光。更旧的整段流式计数虚高（1054 Mbps）
+    // 是因为一次性把上百 MB 写进本地缓冲就计数；这里 64KB 写出+flush
+    // 才计数，在途量被块大小和 socket 缓冲封顶，不会重蹈虚高。
+    val bodyBytes = 4L * 1024 * 1024
+    val block = ByteArray(64 * 1024).also { java.security.SecureRandom().nextBytes(it) }
     var errorAttempts = 0
     while (phaseActive(deadline, capBytes, total, cancelled, ending)) {
-        val conn = runCatching { URL(url).openConnection() as HttpsURLConnection }.getOrElse {
-            reportError("${it.javaClass.simpleName}: ${it.message}")
-            return
+        val body = object : RequestBody() {
+            override fun contentType() = "application/octet-stream".toMediaType()
+
+            override fun contentLength(): Long = bodyBytes
+
+            override fun writeTo(sink: BufferedSink) {
+                var written = 0L
+                while (written < bodyBytes) {
+                    if (!phaseActive(deadline, capBytes, total, cancelled, ending)) {
+                        throw IOException("speed test phase ended")
+                    }
+                    val n = minOf(block.size.toLong(), bodyBytes - written).toInt()
+                    sink.write(block, 0, n)
+                    sink.flush()
+                    written += n
+                    total.addAndGet(n.toLong())
+                }
+            }
         }
-        registry.add(conn)
+        val request = Request.Builder()
+            .url(url)
+            .tag(Int::class.java, index)
+            .header("User-Agent", "DreamBox-SpeedTest")
+            .post(body)
+            .build()
+        val call = client.newCall(request)
+        registry.add(call)
         try {
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 15_000
-            conn.useCaches = false
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.setFixedLengthStreamingMode(chunkBytes)
-            conn.setRequestProperty("Content-Type", "application/octet-stream")
-            conn.setRequestProperty("User-Agent", "DreamBox-SpeedTest")
-            conn.outputStream.use { out ->
-                out.write(chunk)
-                out.flush()
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    reportError("HTTP ${response.code}")
+                    return
+                }
+                // 读完响应体连接才能回池复用
+                response.body?.bytes()
             }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                reportError("HTTP $code")
-                return
-            }
-            runCatching { conn.inputStream.use { it.readBytes() } }
-            total.addAndGet(chunkBytes.toLong())
             errorAttempts = 0
         } catch (e: Exception) {
             if (!phaseActive(deadline, capBytes, total, cancelled, ending)) return
@@ -768,8 +864,7 @@ private fun uploadWorker(
             if (errorAttempts >= 4) return
             runCatching { Thread.sleep(300) }
         } finally {
-            registry.remove(conn)
-            runCatching { conn.disconnect() }
+            registry.remove(call)
         }
     }
 }
