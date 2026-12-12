@@ -144,6 +144,9 @@ private class ConnRegistry {
     }
 }
 
+/** OkHttp tag 载体：worker 序号（不能直接用 Int，见 runPhase 注释）。 */
+private class WorkerTag(val index: Int)
+
 /**
  * 每个 worker 首个请求的建连打点：把 TCP+TLS 握手耗时单独打进日志，
  * 下次再出现「上行卡 0」能直接看是握手慢还是传输慢，不用猜。
@@ -658,11 +661,12 @@ private suspend fun runPhase(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
-        // tag 必须用装箱 Integer：Int::class.java 是原始类型 int.class，
-        // OkHttp tag() 内部 Class.cast 会抛 ClassCastException（1.258 闪退）。
+        // tag 不能用 Int：Int::class.java 是原始类型 int.class，OkHttp
+        // tag() 内部 Class.cast 装箱 Integer 会抛 ClassCastException
+        // （1.258 闪退），故用 WorkerTag 包装类。
         .eventListenerFactory { call ->
             SpeedEventListener(
-                worker = call.request().tag(Integer::class.java)?.toInt() ?: -1,
+                worker = call.request().tag(WorkerTag::class)?.index ?: -1,
                 phase = if (upload) "Upload" else "Download",
                 appendLog = appendLog,
             )
@@ -753,7 +757,7 @@ private fun downloadWorker(
     while (phaseActive(deadline, capBytes, total, cancelled, ending)) {
         val request = Request.Builder()
             .url(url)
-            .tag(Integer::class.java, Integer.valueOf(index))
+            .tag(WorkerTag::class, WorkerTag(index))
             .header("User-Agent", "DreamBox-SpeedTest")
             .header("Accept-Encoding", "identity")
             .build()
@@ -843,7 +847,7 @@ private fun uploadWorker(
         }
         val request = Request.Builder()
             .url(url)
-            .tag(Integer::class.java, Integer.valueOf(index))
+            .tag(WorkerTag::class, WorkerTag(index))
             .header("User-Agent", "DreamBox-SpeedTest")
             .post(body)
             .build()
