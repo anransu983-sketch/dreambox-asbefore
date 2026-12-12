@@ -255,20 +255,21 @@ from urllib.parse import quote
  hy2_pass, hy2_port, ss_key, ss_port,
  tuic_uuid, tuic_pass, tuic_port) = sys.argv[1:17]
 disp = name if name else sub_id
+host_url = ("[" + host + "]") if (":" in host and not host.startswith("[")) else host
 enc = quote(disp, safe="")
 plist = [p for p in protos.split(",") if p]
 out = []
 out.append("vless://%s@%s:%s?security=reality&encryption=none&pbk=%s&fp=chrome&type=tcp&sni=%s&sid=%s&flow=xtls-rprx-vision#%s"
-           % (uuid, host, port, pub, sni, sid, enc))
+           % (uuid, host_url, port, pub, sni, sid, enc))
 if "hy2" in plist:
     out.append("hysteria2://%s@%s:%s/?insecure=1&sni=%s#%s"
-               % (hy2_pass, host, hy2_port, sni, enc))
+               % (hy2_pass, host_url, hy2_port, sni, enc))
 if "ss" in plist:
     b64 = base64.urlsafe_b64encode(("2022-blake3-aes-256-gcm:" + ss_key).encode()).decode()
-    out.append("ss://%s@%s:%s#%s" % (b64, host, ss_port, enc))
+    out.append("ss://%s@%s:%s#%s" % (b64, host_url, ss_port, enc))
 if "tuic" in plist:
     out.append("tuic://%s:%s@%s:%s?congestion_control=bbr&alpn=h3&sni=%s&udp_relay_mode=native&allow_insecure=1#%s%%20TUIC"
-               % (tuic_uuid, tuic_pass, host, tuic_port, sni, enc))
+               % (tuic_uuid, tuic_pass, host_url, tuic_port, sni, enc))
 print("\n".join(out))
 PYEOF
 )"

@@ -267,6 +267,8 @@ if [ -z "$PUBLIC_HOST" ]; then
     PUBLIC_HOST="$(curl -s --max-time 8 https://api.ipify.org 2>/dev/null || true)"
     [ -n "$PUBLIC_HOST" ] && log "公网地址自动探测为 $PUBLIC_HOST（订阅链接用）"
 fi
+# IPv6 地址拼进链接要包方括号，否则冒号被当端口分隔符
+case "$PUBLIC_HOST" in *:*) URL_HOST="[${PUBLIC_HOST}]" ;; *) URL_HOST="$PUBLIC_HOST" ;; esac
 log "检查已有入站"
 INB_LIST="$(curl -s --max-time 25 -b "$CJ" "$API/inbounds")"
 # 认领优先级（v13 实测教训：表单端口填错时按 tag/端口都认不到，
@@ -746,9 +748,9 @@ HY2_LINK=""
 if has_proto hy2 && [ -n "$PUBLIC_HOST" ] && [ -n "$HY2_PASS" ]; then
     HY2_NAME_ENC="$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$NODE_NAME")"
     if [ -n "$HY2_NAME_ENC" ]; then
-        HY2_LINK="hysteria2://${HY2_PASS}@${PUBLIC_HOST}:${HY2_PORT}/?insecure=1&sni=www.microsoft.com#${HY2_NAME_ENC}%20Hy2"
+        HY2_LINK="hysteria2://${HY2_PASS}@${URL_HOST}:${HY2_PORT}/?insecure=1&sni=www.microsoft.com#${HY2_NAME_ENC}%20Hy2"
     else
-        HY2_LINK="hysteria2://${HY2_PASS}@${PUBLIC_HOST}:${HY2_PORT}/?insecure=1&sni=www.microsoft.com#Hy2"
+        HY2_LINK="hysteria2://${HY2_PASS}@${URL_HOST}:${HY2_PORT}/?insecure=1&sni=www.microsoft.com#Hy2"
     fi
 fi
 
@@ -1122,9 +1124,9 @@ EOF3
         if [ -n "$PUBLIC_HOST" ] && [ -z "$HY2_LINK" ]; then
             HY2_NAME_ENC="$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$NODE_NAME")"
             if [ -n "$HY2_NAME_ENC" ]; then
-                HY2_LINK="hysteria2://${HY2_PASS}@${PUBLIC_HOST}:${HY2_PORT}/?insecure=1&sni=www.microsoft.com#${HY2_NAME_ENC}%20Hy2"
+                HY2_LINK="hysteria2://${HY2_PASS}@${URL_HOST}:${HY2_PORT}/?insecure=1&sni=www.microsoft.com#${HY2_NAME_ENC}%20Hy2"
             else
-                HY2_LINK="hysteria2://${HY2_PASS}@${PUBLIC_HOST}:${HY2_PORT}/?insecure=1&sni=www.microsoft.com#Hy2"
+                HY2_LINK="hysteria2://${HY2_PASS}@${URL_HOST}:${HY2_PORT}/?insecure=1&sni=www.microsoft.com#Hy2"
             fi
         fi
     else

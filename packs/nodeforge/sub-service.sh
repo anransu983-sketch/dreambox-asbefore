@@ -238,7 +238,7 @@ PYEOF
     code_bad="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "http://127.0.0.1:$port/" 2>/dev/null || true)"
     if [ "$code_ok" = "200" ] && [ "$code_bad" = "404" ] && grep -q 'proxies:' /tmp/nfsub-test.yaml 2>/dev/null; then
         NF_SUB_PORT="$port"
-        NF_SUB_URL="http://${PUBLIC_HOST}:${port}/${token}"
+        case "$PUBLIC_HOST" in *:*) NF_SUB_URL="http://[${PUBLIC_HOST}]:${port}/${token}" ;; *) NF_SUB_URL="http://${PUBLIC_HOST}:${port}/${token}" ;; esac
         NF_SUB_OK="ok"
         log "订阅服务就绪（端口 $port，令牌路径，错路径 404 已验）"
     else

@@ -366,6 +366,11 @@
     }).catch(function () { /* 轮询失败不打断 */ });
   }
 
+  function urlHost(h) {
+    h = (h || '').trim();
+    return (h.indexOf(':') >= 0 && h.charAt(0) !== '[') ? '[' + h + ']' : h;
+  }
+
   function maskHost(h) {
     var p = (h || '').split('.');
     if (p.length === 4 && p.every(function (x) { return /^\d+$/.test(x); })) {
@@ -496,7 +501,7 @@
   function buildVless(r) {
     if (r.vlessLink) return r.vlessLink;
     var name = encodeURIComponent(lastOpts.nodeName || r.subId);
-    return 'vless://' + r.uuid + '@' + lastOpts.host + ':' + r.nodePort +
+    return 'vless://' + r.uuid + '@' + urlHost(lastOpts.host) + ':' + r.nodePort +
       '?security=reality&encryption=none&pbk=' + r.publicKey +
       '&fp=chrome&type=tcp&sni=' + r.sni + '&sid=' + r.shortId +
       '&flow=xtls-rprx-vision#' + name;
@@ -590,7 +595,7 @@
       $('resultCard').scrollIntoView({ behavior: 'smooth' });
       return;
     }
-    var sub = 'http://' + lastOpts.host + ':' + r.subPort + r.subPath + r.subId;
+    var sub = 'http://' + urlHost(lastOpts.host) + ':' + r.subPort + r.subPath + r.subId;
     var tunnel = 'ssh -L ' + r.panelPort + ':127.0.0.1:' + r.panelPort +
       (lastOpts.sshPort !== 22 ? ' -p ' + lastOpts.sshPort : '') +
       ' ' + lastOpts.sshUser + '@' + lastOpts.host;

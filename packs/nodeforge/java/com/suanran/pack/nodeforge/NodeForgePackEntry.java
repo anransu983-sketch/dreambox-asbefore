@@ -300,9 +300,30 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
     // 跳（WebView 未处理 shouldOverrideUrlLoading 会报未知协议），包内直接发
     // Intent 并 setPackage 锁定本应用。
 
+
+    // IPv6 地址拼进链接没包方括号时补上（http://::1:2096/... 会被解析成坏端口）
+    private static String bracketIpv6Host(String url) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#]+)(.*)$", java.util.regex.Pattern.DOTALL)
+                .matcher(url);
+        if (!m.matches()) return url;
+        String authority = m.group(2);
+        int at = authority.lastIndexOf('@');
+        String userinfo = at >= 0 ? authority.substring(0, at + 1) : "";
+        String hostPort = at >= 0 ? authority.substring(at + 1) : authority;
+        if (hostPort.startsWith("[")) return url;
+        int colons = hostPort.length() - hostPort.replace(":", "").length();
+        if (colons < 2) return url;
+        int lastColon = hostPort.lastIndexOf(':');
+        String tail = hostPort.substring(lastColon + 1);
+        String host = tail.matches("\\d+") ? hostPort.substring(0, lastColon) : hostPort;
+        String port = tail.matches("\\d+") ? ":" + tail : "";
+        return m.group(1) + userinfo + "[" + host + "]" + port + m.group(3);
+    }
+
     private void importSubscription(JSONObject opts, PackCallback callback) {
         try {
-            String url = opts.getString("url").trim();
+            String url = bracketIpv6Host(opts.getString("url").trim());
             if (url.isEmpty()) {
                 throw new IllegalArgumentException("订阅链接为空");
             }
