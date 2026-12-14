@@ -168,8 +168,9 @@ class SessionRuntime(
                     RuntimeOperationResult(success = true)
                 }
                 catch (e: CancellationException) {
-                    startupLog(spec, "session: reload cancelled")
-                    rollback(spec, e.message ?: "reload cancelled")
+                    // 被更新的 reload 请求取代，不是失败：不 rollback 拆线，
+                    // 交给马上要跑的那个新 reload 决定最终状态。
+                    startupLog(spec, "session: reload cancelled (superseded)")
                     throw e
                 }
                 catch (error: Exception) {
@@ -200,8 +201,7 @@ class SessionRuntime(
                         RuntimeOperationResult(success = true)
                 }
                 catch (e: CancellationException) {
-                    startupLog(spec, "session: restart cancelled")
-                    rollback(spec, e.message ?: "restart cancelled")
+                    startupLog(spec, "session: restart cancelled (superseded)")
                     throw e
                 }
                 catch (error: Exception) {
@@ -478,7 +478,13 @@ class SessionRuntime(
     }
 
     private suspend fun reloadInternal(spec: RuntimeSpec) {
-        check(currentSpec != null) { "runtime not started" }
+        if (currentSpec == null) {
+            // 没有可重载的会话（例如取消/回滚后），直接当启动处理，
+            // 不干抛 "runtime not started" 把连接卡死在未连接。
+            startupLog(spec, "session: reload with no session, starting instead")
+            startInternal(spec)
+            return
+        }
         updateSnapshot {
             currentSnapshot.copy(
                 phase = RuntimePhase.Starting,

@@ -126,11 +126,18 @@ class ModuleOverrideBridge(
             sb.append("    port: ").append(MitmManager.UPSTREAM_PORT).append("\n")
             sb.append("    listen: \"127.0.0.1\"\n")
             sb.append("    udp: false\n")
+            // 回程出口组：只含真实出口、不含 dreambox-mitm 本身，
+            // 避免 GLOBAL 里恰好选中 dreambox-mitm 时形成自环。
+            sb.append("proxy-groups-merge:\n")
+            sb.append("  - name: \"dreambox-mitm-out\"\n")
+            sb.append("    type: \"select\"\n")
+            sb.append("    include-all: true\n")
+            sb.append("    exclude-filter: \"^dreambox-mitm$\"\n")
         }
         sb.append("rules-start:\n")
         if (mitmHosts.isNotEmpty()) {
             sb.append("  - ")
-                .append(yamlDoubleQuoted("IN-NAME,${MitmManager.UPSTREAM_NAME},GLOBAL"))
+                .append(yamlDoubleQuoted("IN-NAME,${MitmManager.UPSTREAM_NAME},dreambox-mitm-out"))
                 .append("\n")
             for (host in mitmHosts) {
                 val (kind, domain) = if (host.startsWith("*.")) {

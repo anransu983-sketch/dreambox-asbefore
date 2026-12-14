@@ -1288,8 +1288,13 @@ fn module_mitm_routing_override_lands() {
             "    port: 18098\n",
             "    listen: \"127.0.0.1\"\n",
             "    udp: false\n",
+            "proxy-groups-merge:\n",
+            "  - name: \"dreambox-mitm-out\"\n",
+            "    type: \"select\"\n",
+            "    include-all: true\n",
+            "    exclude-filter: \"^dreambox-mitm$\"\n",
             "rules-start:\n",
-            "  - \"IN-NAME,dreambox-mitm-up,GLOBAL\"\n",
+            "  - \"IN-NAME,dreambox-mitm-up,dreambox-mitm-out\"\n",
             "  - \"AND,((DOMAIN-SUFFIX,googlevideo.com),(NETWORK,UDP)),REJECT\"\n",
             "  - \"DOMAIN-SUFFIX,googlevideo.com,dreambox-mitm\"\n",
             "  - \"AND,((DOMAIN,youtubei.googleapis.com),(NETWORK,UDP)),REJECT\"\n",
@@ -1299,12 +1304,14 @@ fn module_mitm_routing_override_lands() {
     let result = engine::apply_overrides(root, &overrides, false).expect("apply mitm override");
     let proxies = result.root["proxies"].as_array().expect("proxies");
     assert!(proxies.iter().any(|p| p["name"] == "dreambox-mitm"), "mitm proxy missing: {proxies:?}");
+    let groups = result.root["proxy-groups"].as_array().expect("proxy-groups");
+    assert!(groups.iter().any(|g| g["name"] == "dreambox-mitm-out"), "mitm-out group missing: {groups:?}");
     let listeners = result.root["listeners"].as_array().expect("listeners");
     assert!(listeners.iter().any(|l| l["name"] == "dreambox-mitm-up"), "mitm listener missing: {listeners:?}");
     assert_eq!(
         rule_texts(&result.root),
         vec![
-            "IN-NAME,dreambox-mitm-up,GLOBAL",
+            "IN-NAME,dreambox-mitm-up,dreambox-mitm-out",
             "AND,((DOMAIN-SUFFIX,googlevideo.com),(NETWORK,UDP)),REJECT",
             "DOMAIN-SUFFIX,googlevideo.com,dreambox-mitm",
             "AND,((DOMAIN,youtubei.googleapis.com),(NETWORK,UDP)),REJECT",
