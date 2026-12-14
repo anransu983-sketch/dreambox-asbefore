@@ -111,7 +111,7 @@ class ModuleOverrideBridge(
             sb.append("  - ")
                 .append(yamlDoubleQuoted("IN-NAME,${MitmManager.UPSTREAM_NAME},GLOBAL"))
                 .append("\n")
-            for host in mitmHosts) {
+            for (host in mitmHosts)) {
                 val (kind, domain) = if (host.startsWith("*.")) {
                     "DOMAIN-SUFFIX" to host.removePrefix("*.")
                 } else {
