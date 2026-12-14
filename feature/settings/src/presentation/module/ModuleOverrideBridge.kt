@@ -49,11 +49,14 @@ class ModuleOverrideBridge(
             updatedAt = now,
         )).copy(content = content, updatedAt = now)
         configRepo.save(config)
-        if (existing == null) {
-            queryActiveProfile()?.let { profile ->
-                val binding = bindingReader.getBinding(profile.uuid.toString())
-                val updated = (binding ?: ProfileBinding.disabled(profile.uuid.toString()))
-                    .addOverride(AGGREGATE_ID)
+        // 绑定每次都确保：聚合覆写首次创建时绑的是当时的活动配置，
+        // 之后切了配置再启用模块，覆写不在新配置的链里就会静默不生效
+        // （2026-12-14 YouTube MITM 连接 0 实测）。
+        queryActiveProfile()?.let { profile ->
+            val binding = bindingReader.getBinding(profile.uuid.toString())
+            val updated = (binding ?: ProfileBinding.disabled(profile.uuid.toString()))
+                .addOverride(AGGREGATE_ID)
+            if (updated != binding) {
                 bindingReader.setBinding(updated)
             }
         }

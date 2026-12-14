@@ -1261,3 +1261,55 @@ fn pack_traffic_encodes_both_directions() {
     assert_eq!((bits >> 32) & 0xC000_0000, 1u64 << 30);
     assert_eq!(bits & 0xC000_0000, 1u64 << 30);
 }
+
+#[test]
+fn module_mitm_routing_override_lands() {
+    // Exact aggregate override shape ModuleOverrideBridge renders when a
+    // scriptings module is enabled: proxies-merge + listeners-start +
+    // IN-NAME/QUIC/DOMAIN rules ahead of subscription rules.
+    let root = json!({
+        "mode": "rule",
+        "proxies": [{"name": "node1", "type": "ss", "server": "1.2.3.4", "port": 8388}],
+        "proxy-groups": [{"name": "GLOBAL", "type": "select", "proxies": ["node1"]}],
+        "rules": ["MATCH,GLOBAL"]
+    });
+    let overrides = vec![LoadedOverride {
+        path: "dreambox-modules.yaml".to_string(),
+        ext: "yaml".to_string(),
+        content: concat!(
+            "proxies-merge:\n",
+            "  - name: \"dreambox-mitm\"\n",
+            "    type: \"http\"\n",
+            "    server: \"127.0.0.1\"\n",
+            "    port: 18099\n",
+            "listeners-start:\n",
+            "  - name: \"dreambox-mitm-up\"\n",
+            "    type: \"socks\"\n",
+            "    port: 18098\n",
+            "    listen: \"127.0.0.1\"\n",
+            "    udp: false\n",
+            "rules-start:\n",
+            "  - \"IN-NAME,dreambox-mitm-up,GLOBAL\"\n",
+            "  - \"AND,((DOMAIN-SUFFIX,googlevideo.com),(NETWORK,UDP)),REJECT\"\n",
+            "  - \"DOMAIN-SUFFIX,googlevideo.com,dreambox-mitm\"\n",
+            "  - \"AND,((DOMAIN,youtubei.googleapis.com),(NETWORK,UDP)),REJECT\"\n",
+            "  - \"DOMAIN,youtubei.googleapis.com,dreambox-mitm\"\n",
+        ).to_string(),
+    }];
+    let result = engine::apply_overrides(root, &overrides, false).expect("apply mitm override");
+    let proxies = result.root["proxies"].as_array().expect("proxies");
+    assert!(proxies.iter().any(|p| p["name"] == "dreambox-mitm"), "mitm proxy missing: {proxies:?}");
+    let listeners = result.root["listeners"].as_array().expect("listeners");
+    assert!(listeners.iter().any(|l| l["name"] == "dreambox-mitm-up"), "mitm listener missing: {listeners:?}");
+    assert_eq!(
+        rule_texts(&result.root),
+        vec![
+            "IN-NAME,dreambox-mitm-up,GLOBAL",
+            "AND,((DOMAIN-SUFFIX,googlevideo.com),(NETWORK,UDP)),REJECT",
+            "DOMAIN-SUFFIX,googlevideo.com,dreambox-mitm",
+            "AND,((DOMAIN,youtubei.googleapis.com),(NETWORK,UDP)),REJECT",
+            "DOMAIN,youtubei.googleapis.com,dreambox-mitm",
+            "MATCH,GLOBAL"
+        ]
+    );
+}
