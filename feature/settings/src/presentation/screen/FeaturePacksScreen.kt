@@ -502,6 +502,25 @@ fun FeaturePacksScreen(navigator: Navigator) {
                                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                             }
                         },
+                        onMitmSelfCheck = {
+                            scope.launch {
+                                val report = try {
+                                    moduleBridge.selfCheck() + "\n" + withContext(Dispatchers.IO) {
+                                        com.suanran.dreambox.feature.settings.presentation.module
+                                            .MitmManager.selfCheck()
+                                    }
+                                } catch (t: Throwable) {
+                                    "自检失败：${t.message}"
+                                }
+                                val clipboard = context.getSystemService(
+                                    android.content.Context.CLIPBOARD_SERVICE,
+                                ) as android.content.ClipboardManager
+                                clipboard.setPrimaryClip(
+                                    android.content.ClipData.newPlainText("Dreambox MITM selfcheck", report),
+                                )
+                                Toast.makeText(context, report, Toast.LENGTH_LONG).show()
+                            }
+                        },
                         onCopyMitmLog = {
                             scope.launch {
                                 val log = withContext(Dispatchers.IO) {
@@ -797,6 +816,7 @@ private fun ModuleDetailCard(
     onCopyCa: () -> Unit = {},
     onInstallCa: () -> Unit = {},
     onCopyMitmLog: () -> Unit = {},
+    onMitmSelfCheck: () -> Unit = {},
 ) {
     GlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth().padding(20.dp)) {
@@ -927,6 +947,13 @@ private fun ModuleDetailCard(
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
                 ) { onCopyMitmLog() }
+                Spacer(modifier = Modifier.height(8.dp))
+                PackActionButton(
+                    text = "MITM 自检（复制结果）",
+                    filled = false,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { onMitmSelfCheck() }
             }
             if (installed) {
                 Spacer(modifier = Modifier.height(12.dp))

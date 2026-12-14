@@ -63,6 +63,24 @@ class ModuleOverrideBridge(
         applier.reapplyActiveProfileIfUsingOverride(AGGREGATE_ID)
     }
 
+    /** 自检：聚合覆写在不在、内容有没有 MITM 路由、绑没绑到当前活动配置。 */
+    suspend fun selfCheck(): String {
+        val existing = configRepo.getById(AGGREGATE_ID)
+        val profile = queryActiveProfile()
+        val binding = profile?.let { bindingReader.getBinding(it.uuid.toString()) }
+        return buildString {
+            append("聚合覆写：").append(if (existing != null) "存在" else "不存在").append("\n")
+            append("含 MITM 路由：")
+                .append(if (existing?.content?.contains("dreambox-mitm") == true) "是" else "否")
+                .append("\n")
+            append("活动配置：").append(profile?.name ?: "无").append("\n")
+            append("已绑定：")
+                .append(if (binding?.overrideIds?.contains(AGGREGATE_ID) == true) "是" else "否")
+                .append("\n")
+            append("绑定链：").append(binding?.overrideIds?.joinToString(",") ?: "无")
+        }
+    }
+
     private fun renderContent(enabled: List<ModuleDef>): String {
         val sb = StringBuilder()
         sb.append("# 梦盒模块市场聚合规则（rules-start = 排在配置规则之前）\n")
