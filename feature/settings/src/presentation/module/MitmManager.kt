@@ -157,15 +157,31 @@ object MitmManager {
         }
     }.getOrElse { "MITM 状态读取失败：${it.message}" }
 
-    /** 自检补充：引擎状态 + 18099 端口能不能连上。 */
-    fun selfCheck(): String {
+    /** 自检补充：引擎状态 + 18099 端口 + 启动日志里的 reload 结果。 */
+    fun selfCheck(context: Context): String {
         val portOk = runCatching {
             java.net.Socket().use { socket ->
                 socket.connect(java.net.InetSocketAddress("127.0.0.1", PROXY_PORT), 1500)
                 true
             }
         }.getOrDefault(false)
-        return statusText() + "\n18099 端口：" + if (portOk) "通" else "不通"
+        val reloadLines = listOf(
+            "local_tun_startup.log",
+            "local_http_startup.log",
+            "root_tun_startup.log",
+        ).flatMap { name ->
+            val file = File(context.filesDir, name)
+            if (!file.exists()) {
+                emptyList()
+            } else {
+                runCatching { file.readLines() }.getOrDefault(emptyList())
+                    .filter { it.contains("reload") || it.contains("failed") }
+                    .takeLast(4)
+                    .map { "$name: $it" }
+            }
+        }
+        return statusText() + "\n18099 端口：" + if (portOk) "通" else "不通" +
+            "\n重载日志：\n" + if (reloadLines.isEmpty()) "（无）" else reloadLines.joinToString("\n")
     }
 
     /** mitm.log 尾部（给用户复制发回来定位）。 */

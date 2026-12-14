@@ -512,7 +512,7 @@ fun FeaturePacksScreen(navigator: Navigator) {
                                         "\n代理运行中：" + if (connectionRepo.isRunning.value) "是" else "否" +
                                         "\n" + withContext(Dispatchers.IO) {
                                             com.suanran.dreambox.feature.settings.presentation.module
-                                                .MitmManager.selfCheck()
+                                                .MitmManager.selfCheck(context)
                                         }
                                 } catch (t: Throwable) {
                                     "自检失败：${t.message}"
