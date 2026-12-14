@@ -970,6 +970,35 @@ fn multiple_yaml_overrides_accumulate_list_start_end() {
 }
 
 #[test]
+fn module_rule_providers_merge_preserves_subscription_providers() {
+    // Module aggregate override shape rendered by ModuleOverrideBridge:
+    // rule-providers-merge must ADD module providers without wiping the
+    // subscription's own provider table (bare rule-providers would
+    // replace it), and the namespaced RULE-SET line must land in
+    // rules-start ahead of the subscription rules.
+    let root = json!({
+        "mode": "rule",
+        "rule-providers": {
+            "ads": {"type": "http", "url": "https://example.com/sub-ads.yaml", "behavior": "domain", "format": "yaml", "interval": 86400}
+        },
+        "rules": ["RULE-SET,ads,REJECT", "MATCH,PROXY"]
+    });
+    let overrides = vec![LoadedOverride {
+        path: "dreambox-modules.yaml".to_string(),
+        ext: "yaml".to_string(),
+        content: "rule-providers-merge:\n  \"mod_adblock_ads\":\n    type: \"http\"\n    url: \"https://example.com/mod-ads.mrs\"\n    behavior: \"domain\"\n    format: \"mrs\"\n    interval: 86400\nrules-start:\n  - \"RULE-SET,mod_adblock_ads,REJECT\"\n".to_string(),
+    }];
+    let result = engine::apply_overrides(root, &overrides, false).expect("apply module override");
+    let providers = result.root["rule-providers"].as_object().expect("providers object");
+    assert!(providers.contains_key("ads"), "subscription provider wiped: {providers:?}");
+    assert!(providers.contains_key("mod_adblock_ads"), "module provider missing: {providers:?}");
+    assert_eq!(
+        rule_texts(&result.root),
+        vec!["RULE-SET,mod_adblock_ads,REJECT", "RULE-SET,ads,REJECT", "MATCH,PROXY"]
+    );
+}
+
+#[test]
 fn later_rules_start_applies_after_rules_replacement() {
     let root = json!({
         "mode": "rule",

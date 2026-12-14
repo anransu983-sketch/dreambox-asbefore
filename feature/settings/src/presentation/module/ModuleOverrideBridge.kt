@@ -66,12 +66,34 @@ class ModuleOverrideBridge(
         sb.append("# 已启用：")
         sb.append(enabled.joinToString("、") { "${it.name} v${it.version}" })
         sb.append("\n")
+        // 远程规则源：必须用 rule-providers-merge 并入订阅自带 provider 表。
+        // 裸 rule-providers 在覆写语义里是 Replace，会整表冲掉订阅的 provider
+        // （Rust compiler/patch/keys.rs + document.rs 实证）。
+        // provider 名加模块命名空间前缀，两个模块都叫 ads 也不会互相覆盖；
+        // path 省略，编译层按 URL 哈希自动生成并校验。
+        val withProviders = enabled.filter { it.ruleProviders.isNotEmpty() }
+        if (withProviders.isNotEmpty()) {
+            sb.append("rule-providers-merge:\n")
+            for (def in withProviders) {
+                for ((providerName, provider) in def.ruleProviders) {
+                    sb.append("  ").append(yamlDoubleQuoted(providerNamespace(def.id) + providerName)).append(":\n")
+                    sb.append("    type: ").append(yamlDoubleQuoted(provider.type)).append("\n")
+                    sb.append("    url: ").append(yamlDoubleQuoted(provider.url)).append("\n")
+                    sb.append("    behavior: ").append(yamlDoubleQuoted(provider.behavior)).append("\n")
+                    sb.append("    format: ").append(yamlDoubleQuoted(provider.format)).append("\n")
+                    sb.append("    interval: ").append(provider.interval).append("\n")
+                }
+            }
+        }
         sb.append("rules-start:\n")
         val seen = LinkedHashSet<String>()
         for (def in enabled) {
             for (rule in def.rules) {
-                if (seen.add(rule)) {
-                    sb.append("  - \"").append(rule.replace("\"", "")).append("\"\n")
+                val rendered = namespaceRuleLine(def.id, rule)
+                // 去重键用命名空间改写后的行：两个模块各声明同名 provider
+                // 但内容不同时，改写后是两条不同规则，都得保留。
+                if (seen.add(rendered)) {
+                    sb.append("  - ").append(yamlDoubleQuoted(rendered)).append("\n")
                 }
             }
         }
@@ -80,5 +102,44 @@ class ModuleOverrideBridge(
 
     companion object {
         const val AGGREGATE_ID = "dreambox-modules"
+
+        fun providerNamespace(moduleId: String): String = "mod_${moduleId}_"
+
+        /** RULE-SET 行第二段换成带命名空间的 provider 名，其余行原样。 */
+        fun namespaceRuleLine(moduleId: String, rule: String): String {
+            val parts = rule.split(",")
+            if (parts.size < 3 || parts[0].trim().uppercase() != "RULE-SET") return rule
+            val renamed = parts.toMutableList()
+            renamed[1] = providerNamespace(moduleId) + parts[1].trim()
+            return renamed.joinToString(",")
+        }
+
+        /**
+         * YAML 双引号标量转义。模块内容是外部输入，裸拼就是 YAML 注入；
+         * 旧写法把引号直接删掉会弄坏 DOMAIN-REGEX 这类带引号/反斜杠的规则。
+         */
+        fun yamlDoubleQuoted(value: String): String {
+            val sb = StringBuilder(value.length + 2)
+            sb.append('"')
+            for (ch in value) {
+                when (ch) {
+                    '"' -> sb.append("\\\"")
+                    '\\' -> sb.append("\\\\")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> {
+                        if (ch.code < 0x20 || ch.code == 0x7F) {
+                            sb.append("\\x").append(ch.code.toString(16).padStart(2, '0'))
+                        } else {
+                            sb.append(ch)
+                        }
+                    }
+                }
+            }
+            sb.append('"')
+            return sb.toString()
+        }
     }
+
 }

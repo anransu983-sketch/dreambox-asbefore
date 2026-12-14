@@ -42,6 +42,9 @@ object Bridge {
 
     external fun nativeCompile(requestJson: String): String
 
+    /** Blocking panel/generic module script run; call off the main thread. */
+    external fun nativeRunPanelScript(requestJson: String): String
+
     external fun nativeCompileAndLoadConfigSummary(
         completable: CompletableDeferred<Unit>,
         requestJson: String,

@@ -43,6 +43,8 @@ import com.suanran.dreambox.core.contract.ProfileBindingReader
 import com.suanran.dreambox.feature.settings.presentation.module.ModuleDef
 import com.suanran.dreambox.feature.settings.presentation.module.ModuleOverrideBridge
 import com.suanran.dreambox.feature.settings.presentation.module.ModuleStore
+import com.suanran.dreambox.feature.settings.presentation.module.PanelDef
+import com.suanran.dreambox.feature.settings.presentation.module.PanelScriptRunner
 import com.suanran.dreambox.feature.settings.presentation.module.SeedModules
 import com.suanran.dreambox.feature.settings.presentation.pack.PACKS_VISIBILITY_SCOPE
 import com.suanran.dreambox.feature.settings.presentation.pack.PackDef
@@ -181,6 +183,9 @@ fun FeaturePacksScreen(navigator: Navigator) {
     var moduleEnabledOverride by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     // 最后点到的那个模块，下面详情卡就讲它。
     var selectedModuleId by remember { mutableStateOf<String?>(null) }
+    val panelRunner = remember { PanelScriptRunner(context) }
+    var panelBusyId by remember { mutableStateOf<String?>(null) }
+    var panelResultText by remember { mutableStateOf<String?>(null) }
     // 1.200 分页签：0=模块市场，1=功能包。两区不再叠在一页里滑到底，默认停模块市场。
     var selectedTab by remember { mutableStateOf(0) }
     // 每次刷新都重拉一次远程索引（拉不到就回内置种子，不报错）。
@@ -244,6 +249,24 @@ fun FeaturePacksScreen(navigator: Navigator) {
                 moduleEnabledOverride = moduleEnabledOverride - def.id
                 refreshTick++
                 Log.d("ModuleToggle", "toggle finally id=${def.id} refreshTick=$refreshTick")
+            }
+        }
+    }
+    fun runPanel(def: ModuleDef, panel: PanelDef) {
+        panelBusyId = panel.id
+        panelResultText = null
+        scope.launch {
+            try {
+                val result = panelRunner.run(def, panel)
+                panelResultText = when {
+                    result.ok && result.content.isNotBlank() -> "${result.title}\n${result.content}"
+                    result.ok -> result.title
+                    else -> "面板运行失败：${result.error ?: "未知错误"}"
+                }
+            } catch (t: Throwable) {
+                panelResultText = "面板运行失败：${t.message}"
+            } finally {
+                panelBusyId = null
             }
         }
     }
@@ -416,6 +439,7 @@ fun FeaturePacksScreen(navigator: Navigator) {
                         installed = installed,
                         busy = busy,
                         onTap = {
+                            if (selectedModuleId != def.id) panelResultText = null
                             selectedModuleId = def.id
                             if (installed) toggleModule(def, !enabled, enabled) else installModule(def)
                         },
@@ -442,6 +466,9 @@ fun FeaturePacksScreen(navigator: Navigator) {
                         onUpdate = { updateModule(selectedDef) },
                         onToggle = { toggleModule(selectedDef, !enabled, enabled) },
                         onDelete = { deleteModule(selectedDef) },
+                        panelBusyId = panelBusyId,
+                        panelResultText = panelResultText,
+                        onRunPanel = { panel -> runPanel(selectedDef, panel) },
                     )
                 }
             }
@@ -692,6 +719,9 @@ private fun ModuleDetailCard(
     onUpdate: () -> Unit,
     onToggle: () -> Unit,
     onDelete: () -> Unit,
+    panelBusyId: String? = null,
+    panelResultText: String? = null,
+    onRunPanel: (PanelDef) -> Unit = {},
 ) {
     GlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth().padding(20.dp)) {
@@ -774,6 +804,26 @@ private fun ModuleDetailCard(
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
                     ) { onDelete() }
+                }
+                if (def.panels.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    def.panels.forEach { panel ->
+                        PackActionButton(
+                            text = if (panelBusyId == panel.id) "运行中…" else "面板：${panel.title}",
+                            filled = false,
+                            enabled = !busy && panelBusyId == null,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { onRunPanel(panel) }
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                    panelResultText?.let { resultText ->
+                        Text(
+                            text = resultText,
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp,
+                            color = bocchiTitleColor(),
+                        )
+                    }
                 }
             } else {
                 Spacer(modifier = Modifier.height(12.dp))

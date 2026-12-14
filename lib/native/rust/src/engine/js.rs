@@ -1,46 +1,20 @@
-use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsNativeError, JsValue, NativeFunction, Source};
-use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::engine::fetch::{execute_fetch, FetchRequest};
 use crate::model::LoadedOverride;
 
 pub struct JsOverrideOutcome {
     pub root: JsonValue,
     pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FetchRequest {
-    url: String,
-    #[serde(default = "default_fetch_method")]
-    method: String,
-    #[serde(default)]
-    headers: BTreeMap<String, String>,
-    #[serde(default)]
-    body: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FetchResponsePayload {
-    ok: bool,
-    status: u16,
-    status_text: String,
-    url: String,
-    headers: BTreeMap<String, String>,
-    body: String,
 }
 
 /// Reused JS realm for one compile/override chain.
@@ -193,7 +167,7 @@ pub fn apply_js_override(
     }
 }
 
-fn set_global(context: &mut Context, key: &str, value: JsValue) -> Result<(), String> {
+pub(crate) fn set_global(context: &mut Context, key: &str, value: JsValue) -> Result<(), String> {
     context
         .global_object()
         .clone()
@@ -213,11 +187,11 @@ fn wrap_override_script(content: &str) -> String {
     wrapped
 }
 
-fn js_string_value(value: &str) -> JsValue {
+pub(crate) fn js_string_value(value: &str) -> JsValue {
     JsValue::new(js_string!(value))
 }
 
-fn register_native_helpers(context: &mut Context) -> Result<(), String> {
+pub(crate) fn register_native_helpers(context: &mut Context) -> Result<(), String> {
     let yaml_parse = FunctionObjectBuilder::new(
         context.realm(),
         NativeFunction::from_copy_closure(|_, args, context| {
@@ -359,14 +333,14 @@ fn register_native_helpers(context: &mut Context) -> Result<(), String> {
     Ok(())
 }
 
-fn evaluate(context: &mut Context, source: &str, label: &str) -> Result<JsValue, String> {
+pub(crate) fn evaluate(context: &mut Context, source: &str, label: &str) -> Result<JsValue, String> {
     context.eval(Source::from_bytes(source)).map_err(|err| {
         let detail = err.to_string();
         format!("{label} failed: {detail}")
     })
 }
 
-fn helper_script() -> &'static str {
+pub(crate) fn helper_script() -> &'static str {
     r#"
 const yaml = Object.freeze({
   parse(value) {
@@ -423,7 +397,7 @@ const deepMerge = (target, other, isOverride = true) => {
   return target;
 };
 const formatLogValue = (value) => {
-  if (__encrypted === "true") {
+  if (typeof __encrypted !== "undefined" && __encrypted === "true") {
     return "(redacted, encrypted profile)";
   }
   if (value instanceof Error) {
@@ -437,12 +411,22 @@ const formatLogValue = (value) => {
     return String(value);
   }
 };
+const emitConsoleLog = (level, args) => {
+  const message = args.map(formatLogValue).join(" ");
+  // Panel runs collect logs into the outcome instead of a log file:
+  // the host sets __consoleLogs to an array before evaluating anything.
+  if (typeof __consoleLogs !== "undefined" && Array.isArray(__consoleLogs)) {
+    if (__consoleLogs.length < 500) __consoleLogs.push(level + ": " + message);
+    return;
+  }
+  __consoleLogNative(level, message);
+};
 const console = Object.freeze({
-  log: (...args) => __consoleLogNative("log", args.map(formatLogValue).join(" ")),
-  info: (...args) => __consoleLogNative("info", args.map(formatLogValue).join(" ")),
-  error: (...args) => __consoleLogNative("error", args.map(formatLogValue).join(" ")),
-  debug: (...args) => __consoleLogNative("debug", args.map(formatLogValue).join(" ")),
-  warn: (...args) => __consoleLogNative("warn", args.map(formatLogValue).join(" "))
+  log: (...args) => emitConsoleLog("log", args),
+  info: (...args) => emitConsoleLog("info", args),
+  error: (...args) => emitConsoleLog("error", args),
+  debug: (...args) => emitConsoleLog("debug", args),
+  warn: (...args) => emitConsoleLog("warn", args)
 });
 const normalizeFetchRequest = (input, init = undefined) => {
   const base = typeof input === "string" ? { url: input } : { ...(input || {}) };
@@ -549,7 +533,7 @@ installBuiltin("fetch", fetch);
 "#
 }
 
-fn js_error(message: String) -> boa_engine::JsError {
+pub(crate) fn js_error(message: String) -> boa_engine::JsError {
     JsNativeError::typ().with_message(message).into()
 }
 
@@ -614,225 +598,6 @@ fn append_override_log_from_context(
         .map_err(|err| format!("stringify __overrideLogPath failed: {err}"))?
         .to_std_string_escaped();
     append_override_log(Path::new(&log_path), level, message)
-}
-
-fn execute_fetch(request: FetchRequest) -> Result<FetchResponsePayload, String> {
-    if request.url.trim().is_empty() {
-        return Err("fetch request url is empty".to_string());
-    }
-    let request_url = parse_fetch_url(&request.url)?;
-    if request_url.scheme != "http" {
-        return Err(format!(
-            "fetch only supports http:// urls in the embedded override engine: {}",
-            request.url
-        ));
-    }
-
-    let method = request.method.trim().to_ascii_uppercase();
-    let body = request.body.unwrap_or_default();
-    let mut stream = connect_fetch(&request_url.host, request_url.port)
-        .map_err(|err| format!("fetch {method} {} failed: {err}", request.url))?;
-    let mut request_headers = request.headers;
-    request_headers
-        .entry("host".to_string())
-        .or_insert_with(|| request_url.authority.clone());
-    request_headers
-        .entry("connection".to_string())
-        .or_insert_with(|| "close".to_string());
-    if !body.is_empty() {
-        request_headers
-            .entry("content-length".to_string())
-            .or_insert_with(|| body.len().to_string());
-    }
-
-    let mut raw_request = format!("{method} {} HTTP/1.1\r\n", request_url.path_and_query);
-    for (header_name, header_value) in &request_headers {
-        raw_request.push_str(header_name);
-        raw_request.push_str(": ");
-        raw_request.push_str(header_value);
-        raw_request.push_str("\r\n");
-    }
-    raw_request.push_str("\r\n");
-    raw_request.push_str(&body);
-
-    stream
-        .write_all(raw_request.as_bytes())
-        .map_err(|err| format!("send fetch request failed: {err}"))?;
-    let mut response_bytes = Vec::new();
-    stream
-        .read_to_end(&mut response_bytes)
-        .map_err(|err| format!("read fetch response failed: {err}"))?;
-    let (status, status_text, headers, response_body) = parse_http_response(&response_bytes)?;
-
-    Ok(FetchResponsePayload {
-        ok: (200..=299).contains(&status),
-        status,
-        status_text,
-        url: request.url,
-        headers,
-        body: String::from_utf8_lossy(&response_body).into_owned(),
-    })
-}
-
-const FETCH_IO_TIMEOUT: Duration = Duration::from_secs(15);
-
-fn connect_fetch(host: &str, port: u16) -> Result<TcpStream, String> {
-    let addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|err| format!("resolve fetch host {host}: {err}"))?;
-    let mut last_error = None;
-    for address in addresses {
-        match TcpStream::connect_timeout(&address, FETCH_IO_TIMEOUT) {
-            Ok(stream) => {
-                stream
-                    .set_read_timeout(Some(FETCH_IO_TIMEOUT))
-                    .map_err(|err| format!("set fetch read timeout: {err}"))?;
-                stream
-                    .set_write_timeout(Some(FETCH_IO_TIMEOUT))
-                    .map_err(|err| format!("set fetch write timeout: {err}"))?;
-                return Ok(stream);
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error
-        .map(|error| format!("connect fetch host {host}:{port}: {error}"))
-        .unwrap_or_else(|| format!("fetch host {host}:{port} resolved to no addresses")))
-}
-
-fn default_fetch_method() -> String {
-    "GET".to_string()
-}
-
-struct ParsedFetchUrl {
-    scheme: String,
-    authority: String,
-    host: String,
-    port: u16,
-    path_and_query: String,
-}
-
-fn parse_fetch_url(raw_url: &str) -> Result<ParsedFetchUrl, String> {
-    let (scheme, rest) = raw_url
-        .split_once("://")
-        .ok_or_else(|| format!("invalid fetch url: {raw_url}"))?;
-    let scheme = scheme.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return Err(format!("unsupported fetch scheme: {scheme}")),
-    };
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() {
-        return Err(format!("invalid fetch url authority: {raw_url}"));
-    }
-
-    let (host, port) = if authority.starts_with('[') {
-        let end = authority
-            .find(']')
-            .ok_or_else(|| format!("invalid IPv6 fetch authority: {authority}"))?;
-        let host = authority[..=end].to_string();
-        let port = authority[end + 1..]
-            .strip_prefix(':')
-            .map(parse_fetch_port)
-            .transpose()?
-            .unwrap_or(default_port);
-        (host, port)
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if host.contains(':') {
-            (authority.to_string(), default_port)
-        } else {
-            (host.to_string(), parse_fetch_port(port)?)
-        }
-    } else {
-        (authority.to_string(), default_port)
-    };
-
-    Ok(ParsedFetchUrl {
-        scheme,
-        authority: authority.to_string(),
-        host,
-        port,
-        path_and_query: path_and_query.to_string(),
-    })
-}
-
-fn parse_fetch_port(raw_port: &str) -> Result<u16, String> {
-    raw_port
-        .parse::<u16>()
-        .map_err(|err| format!("invalid fetch port {raw_port}: {err}"))
-}
-
-#[allow(clippy::type_complexity)]
-fn parse_http_response(
-    response_bytes: &[u8],
-) -> Result<(u16, String, BTreeMap<String, String>, Vec<u8>), String> {
-    let header_end = response_bytes
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| "invalid HTTP response: missing header terminator".to_string())?;
-    let header_bytes = &response_bytes[..header_end];
-    let body_bytes = &response_bytes[header_end + 4..];
-    let header_text = String::from_utf8_lossy(header_bytes);
-    let mut lines = header_text.lines();
-    let status_line = lines
-        .next()
-        .ok_or_else(|| "invalid HTTP response: missing status line".to_string())?;
-    let mut status_parts = status_line.splitn(3, ' ');
-    let _ = status_parts.next();
-    let status = status_parts
-        .next()
-        .ok_or_else(|| "invalid HTTP response: missing status code".to_string())?
-        .parse::<u16>()
-        .map_err(|err| format!("invalid HTTP status code: {err}"))?;
-    let status_text = status_parts.next().unwrap_or_default().trim().to_string();
-    let mut headers = BTreeMap::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-        }
-    }
-
-    let body = if headers
-        .get("transfer-encoding")
-        .map(|value| value.eq_ignore_ascii_case("chunked"))
-        .unwrap_or(false)
-    {
-        decode_chunked_body(body_bytes)?
-    } else {
-        body_bytes.to_vec()
-    };
-
-    Ok((status, status_text, headers, body))
-}
-
-fn decode_chunked_body(body_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut decoded = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < body_bytes.len() {
-        let size_end = body_bytes[cursor..]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .map(|index| cursor + index)
-            .ok_or_else(|| "invalid chunked response: missing chunk size terminator".to_string())?;
-        let size_text = String::from_utf8_lossy(&body_bytes[cursor..size_end]);
-        let chunk_size = usize::from_str_radix(size_text.trim(), 16)
-            .map_err(|err| format!("invalid chunk size: {err}"))?;
-        cursor = size_end + 2;
-        if chunk_size == 0 {
-            break;
-        }
-        let chunk_end = cursor + chunk_size;
-        if chunk_end > body_bytes.len() {
-            return Err("invalid chunked response: chunk exceeds body length".to_string());
-        }
-        decoded.extend_from_slice(&body_bytes[cursor..chunk_end]);
-        cursor = chunk_end + 2;
-    }
-    Ok(decoded)
 }
 
 fn base64_encode_string(data: &[u8]) -> String {

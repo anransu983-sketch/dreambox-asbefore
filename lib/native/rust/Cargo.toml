@@ -20,6 +20,12 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 noyalib = { version = "0.0.44", features = ["compat-serde-yaml"] }
 sha2 = "0.11.0"
+# Panel/override fetch TLS. ring backend only: aws-lc-rs needs cmake/bindgen
+# in the Android cross build. webpki roots, not the system store, so script
+# traffic does not trust user-installed CAs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+flate2 = "1.1"
 
 [profile.release]
 # This compiler spends its time parsing and rewriting large YAML trees. Optimize for startup

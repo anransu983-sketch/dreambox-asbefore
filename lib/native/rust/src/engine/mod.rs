@@ -1,4 +1,6 @@
+pub mod fetch;
 pub mod js;
+pub mod panel;
 pub mod yaml;
 
 use serde_json::Value as JsonValue;

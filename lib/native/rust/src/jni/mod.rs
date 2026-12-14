@@ -48,6 +48,7 @@ use crate::compiler::{
     inspect_compiled_groups_from_raw,
 };
 use crate::compiler::result::{compile_error_json, encode_compile_result};
+use crate::engine::panel::{run_panel_script, PanelRequest};
 use crate::model::CompileRequest;
 
 type QueryGroupNamesFn = unsafe extern "C" fn(c_int) -> *mut c_char;
@@ -1860,6 +1861,53 @@ pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeCompil
 ) -> jstring {
     env.with_env(|env| Ok::<_, jni::errors::Error>(handle_compile_request(env, request_json)))
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Panel/generic module script run. Blocking: call from a background
+/// thread. Request/outcome are JSON (see engine::panel).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeRunPanelScript<
+    'local,
+>(
+    mut env: EnvUnowned<'local>,
+    _bridge: JObject<'local>,
+    request_json: JString<'local>,
+) -> jstring {
+    env.with_env(|env| {
+        let payload = match request_json.try_to_string(env) {
+            Ok(value) => value,
+            Err(err) => {
+                env.exception_clear();
+                return Ok::<_, jni::errors::Error>(new_java_string(
+                    env,
+                    panel_error_json(format!("read JNI request: {err}")),
+                ));
+            }
+        };
+        let result = catch_compiler_panic(|| match serde_json::from_str::<PanelRequest>(&payload) {
+            Ok(request) => Ok(run_panel_script(request)),
+            Err(err) => Err(format!("decode panel request: {err}")),
+        });
+        let response_json = match result {
+            Ok(outcome) => serde_json::to_string(&outcome)
+                .unwrap_or_else(|err| panel_error_json(format!("encode panel outcome: {err}"))),
+            Err(err) => panel_error_json(err),
+        };
+        Ok::<_, jni::errors::Error>(new_java_string(env, response_json))
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+fn panel_error_json(error: String) -> String {
+    serde_json::json!({
+        "ok": false,
+        "done": null,
+        "error": error,
+        "logs": [],
+        "notifications": [],
+        "storeWrites": {},
+    })
+    .to_string()
 }
 
 #[unsafe(no_mangle)]

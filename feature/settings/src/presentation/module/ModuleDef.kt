@@ -6,11 +6,59 @@ import org.json.JSONObject
 /**
  * 轻模块（Loon 式 .plugin 的梦盒版）：一份 JSON 就是一个规则包。
  *
- * v1 只支持纯规则模块：[rules] 里的每一行都是一条 mihomo 规则，
- * 策略只允许 DIRECT / REJECT 系列 / PROXY（学 Loon 的限制）。
- * 重写 / 脚本 / MITM 不在 v1 里，[ruleProviders] 非空的模块安装时直接拒掉，
- * 不静默丢弃，避免“装上了却没生效”的假成功。
+ * v2 支持纯规则 + 远程规则源：[rules] 里的每一行都是一条 mihomo 规则，
+ * 策略只允许 DIRECT / REJECT 系列 / PROXY（学 Loon 的限制）；
+ * [ruleProviders] 声明 mihomo rule-provider（http 拉取），规则行用
+ * `RULE-SET,<provider名>,<策略>` 引用本模块自己声明的 provider。
+ * 重写 / 脚本 / MITM 不在这一层里，写了就拒，不静默丢弃，
+ * 避免“装上了却没生效”的假成功。
+ *
+ * Surge 的 `RULE-SET,<url>,<策略>`（第二段是 URL）不在本 schema 内：
+ * 那是 .sgmodule 导入器的活，它负责把 URL 转成 provider 定义 +
+ * 改写规则行第二段为 provider 名，再喂给 [parse]。
  */
+data class RuleProviderDef(
+    /** 只认 http：file/inline 要带本地文件或内联 payload，模块场景用不上。 */
+    val type: String = "http",
+    val url: String,
+    /** domain / ipcidr / classical。 */
+    val behavior: String = "domain",
+    /** 秒，mihomo 默认 86400。 */
+    val interval: Int = 86400,
+    /** yaml / text / mrs。 */
+    val format: String = "yaml",
+    // 故意不含 path：渲染时省略，Rust 编译层 patch_providers 按 URL
+    // 哈希自动生成 providers/rules/<hash>.<ext> 并校验路径逃逸。
+    // 也不含 proxy：模块不许指定拉取出口，避免借模块把拉取流量
+    // 导去任意策略组。
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("type", type)
+        .put("url", url)
+        .put("behavior", behavior)
+        .put("interval", interval)
+        .put("format", format)
+}
+
+/** 面板脚本：Surge/Loon 式 $done({title, content}) 面板，boa 引擎执行。 */
+data class PanelDef(
+    val id: String,
+    val title: String,
+    /** 内联脚本，与 [scriptUrl] 二选一。 */
+    val script: String = "",
+    /** 远程脚本地址（https），运行时拉取。 */
+    val scriptUrl: String = "",
+    /** 传给脚本的 $argument（字符串形式）。 */
+    val argument: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("title", title)
+        .put("script", script)
+        .put("scriptUrl", scriptUrl)
+        .put("argument", argument)
+}
+
 data class ModuleDef(
     val id: String,
     val name: String,
@@ -22,33 +70,47 @@ data class ModuleDef(
     /** 安装来源：市场填 ""，URL 安装填用户粘贴的地址。 */
     val sourceUrl: String,
     val rules: List<String>,
+    /** provider 名 -> 定义。名字只在本模块内有效，渲染时加命名空间前缀。 */
+    val ruleProviders: Map<String, RuleProviderDef> = emptyMap(),
+    val panels: List<PanelDef> = emptyList(),
 ) {
-    fun toJson(): JSONObject = JSONObject()
-        .put("id", id)
-        .put("name", name)
-        .put("desc", desc)
-        .put("author", author)
-        .put("homepage", homepage)
-        .put("version", version)
-        .put("category", category)
-        .put("kind", "rules")
-        .put("sourceUrl", sourceUrl)
-        .put("rules", JSONArray(rules))
-        .put("ruleProviders", JSONArray())
+    fun toJson(): JSONObject {
+        val providers = JSONObject()
+        for ((providerName, def) in ruleProviders) {
+            providers.put(providerName, def.toJson())
+        }
+        return JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("desc", desc)
+            .put("author", author)
+            .put("homepage", homepage)
+            .put("version", version)
+            .put("category", category)
+            .put("kind", "rules")
+            .put("sourceUrl", sourceUrl)
+            .put("rules", JSONArray(rules))
+            .put("ruleProviders", providers)
+            .put("panels", JSONArray(panels.map { it.toJson() }))
+    }
 
     companion object {
         val ALLOWED_STRATEGIES = setOf(
             "DIRECT", "REJECT", "REJECT-DROP", "REJECT-IMG", "REJECT-DICT", "REJECT-ARRAY", "PROXY",
         )
 
-        /** v1 允许的规则类型：AND/OR/NOT 这类复合规则不在内，写了就拒。 */
+        /** 允许的规则类型：AND/OR/NOT 这类复合规则不在内，写了就拒。 */
         val ALLOWED_TYPES = setOf(
             "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX",
             "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN",
             "SRC-PORT", "DST-PORT", "USER-AGENT", "URL-REGEX", "PROCESS-NAME",
+            "RULE-SET",
         )
 
         private val ID_REGEX = Regex("^[a-z0-9][a-z0-9_-]*$")
+        private val PROVIDER_NAME_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+        private val ALLOWED_BEHAVIORS = setOf("domain", "ipcidr", "classical")
+        private val ALLOWED_FORMATS = setOf("yaml", "text", "mrs")
 
         /** 校验一条规则行，返回 null 表示通过，否则返回原因。 */
         fun validateRule(line: String): String? {
@@ -56,9 +118,105 @@ data class ModuleDef(
             if (trimmed.isEmpty() || trimmed.startsWith("#")) return null
             val parts = trimmed.split(",")
             if (parts.size < 3) return "规则格式不对：$trimmed"
-            if (parts[0].trim().uppercase() !in ALLOWED_TYPES) return "v1 不支持的规则类型：${parts[0].trim()}"
+            val type = parts[0].trim().uppercase()
+            if (type !in ALLOWED_TYPES) return "不支持的规则类型：${parts[0].trim()}"
+            if (type == "RULE-SET") {
+                val providerName = parts[1].trim()
+                if (!providerName.matches(PROVIDER_NAME_REGEX)) {
+                    return "RULE-SET 引用的 provider 名不合法（Surge 的 URL 形式需先经导入器转换）：$trimmed"
+                }
+                if (parts.size > 4) return "RULE-SET 规则段数不对：$trimmed"
+                if (parts.size == 4 && parts[3].trim().lowercase() != "no-resolve") {
+                    return "RULE-SET 只支持 no-resolve 附加参数：$trimmed"
+                }
+            }
             if (parts[2].trim().uppercase() !in ALLOWED_STRATEGIES) return "只允许 DIRECT / REJECT / PROXY 策略：$trimmed"
             return null
+        }
+
+        private fun parseRuleProviders(json: JSONObject): Map<String, RuleProviderDef> {
+            json.optJSONArray("ruleProviders")?.let { arr ->
+                require(arr.length() == 0) { "ruleProviders 旧数组形式只支持空，新格式是对象" }
+                return emptyMap()
+            }
+            val obj = json.optJSONObject("ruleProviders") ?: return emptyMap()
+            val result = LinkedHashMap<String, RuleProviderDef>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val providerName = keys.next()
+                require(providerName.matches(PROVIDER_NAME_REGEX)) {
+                    "ruleProviders 的 provider 名不合法：$providerName"
+                }
+                val item = obj.optJSONObject(providerName)
+                    ?: throw IllegalArgumentException("ruleProviders.$providerName 必须是对象")
+                val type = item.optString("type", "http").trim().lowercase()
+                require(type == "http") { "ruleProviders.$providerName 只支持 type=http，不支持 $type" }
+                val url = item.optString("url").trim()
+                require(url.startsWith("https://") || url.startsWith("http://")) {
+                    "ruleProviders.$providerName 的 url 必须是 http/https：$url"
+                }
+                require(url.none { it.isWhitespace() || it == '"' || it == '\'' || it == '\\' }) {
+                    "ruleProviders.$providerName 的 url 含非法字符：$url"
+                }
+                val behavior = item.optString("behavior", "domain").trim().lowercase()
+                require(behavior in ALLOWED_BEHAVIORS) {
+                    "ruleProviders.$providerName 的 behavior 只支持 domain/ipcidr/classical：$behavior"
+                }
+                val format = item.optString("format", "yaml").trim().lowercase()
+                require(format in ALLOWED_FORMATS) {
+                    "ruleProviders.$providerName 的 format 只支持 yaml/text/mrs：$format"
+                }
+                require(!(format == "mrs" && behavior == "classical")) {
+                    "ruleProviders.$providerName 的 mrs 格式不支持 classical behavior"
+                }
+                val interval = item.optInt("interval", 86400)
+                require(interval in 60..604800) {
+                    "ruleProviders.$providerName 的 interval 须在 60..604800 秒：$interval"
+                }
+                result[providerName] = RuleProviderDef(
+                    type = type,
+                    url = url,
+                    behavior = behavior,
+                    interval = interval,
+                    format = format,
+                )
+            }
+            return result
+        }
+
+        private fun parsePanels(json: JSONObject): List<PanelDef> {
+            val arr = json.optJSONArray("panels") ?: return emptyList()
+            require(arr.length() <= 8) { "面板最多 8 个" }
+            val result = mutableListOf<PanelDef>()
+            val seenIds = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i)
+                    ?: throw IllegalArgumentException("panels[$i] 必须是对象")
+                val panelId = item.optString("id").trim()
+                require(panelId.matches(ID_REGEX)) { "面板 id 不合法：$panelId" }
+                require(seenIds.add(panelId)) { "面板 id 重复：$panelId" }
+                val title = item.optString("title").trim()
+                require(title.isNotEmpty()) { "面板 $panelId 缺少 title" }
+                val script = item.optString("script")
+                val scriptUrl = item.optString("scriptUrl").trim()
+                require(script.isNotEmpty() xor scriptUrl.isNotEmpty()) {
+                    "面板 $panelId 的 script 与 scriptUrl 必须二选一"
+                }
+                require(script.length <= 512 * 1024) { "面板 $panelId 脚本超过 512KB" }
+                if (scriptUrl.isNotEmpty()) {
+                    require(scriptUrl.startsWith("https://")) {
+                        "面板 $panelId 的 scriptUrl 必须是 https：$scriptUrl"
+                    }
+                }
+                result += PanelDef(
+                    id = panelId,
+                    title = title,
+                    script = script,
+                    scriptUrl = scriptUrl,
+                    argument = item.optString("argument"),
+                )
+            }
+            return result
         }
 
         fun parse(json: JSONObject): ModuleDef {
@@ -69,19 +227,34 @@ data class ModuleDef(
             val version = json.optString("version").trim()
             require(version.isNotEmpty()) { "模块缺少 version" }
             val kind = json.optString("kind", "rules").trim()
-            require(kind == "rules") { "v1 只支持 rules 模块，不支持 kind=$kind" }
-            if (json.optJSONArray("ruleProviders")?.length() ?: 0 > 0) {
-                throw IllegalArgumentException("v1 暂不支持远程规则源（ruleProviders），只支持内联 rules")
-            }
+            require(kind == "rules") { "只支持 rules 模块，不支持 kind=$kind" }
+            val ruleProviders = parseRuleProviders(json)
             val rules = mutableListOf<String>()
             val arr = json.optJSONArray("rules") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val line = arr.optString(i).trim()
                 if (line.isEmpty() || line.startsWith("#")) continue
                 validateRule(line)?.let { throw IllegalArgumentException(it) }
+                val parts = line.split(",")
+                if (parts[0].trim().uppercase() == "RULE-SET") {
+                    val providerName = parts[1].trim()
+                    require(providerName in ruleProviders) {
+                        "RULE-SET 引用的 provider 未在本模块 ruleProviders 中声明：$providerName"
+                    }
+                }
                 rules += line
             }
-            require(rules.isNotEmpty()) { "模块没有可用规则" }
+            val panels = parsePanels(json)
+            require(rules.isNotEmpty() || panels.isNotEmpty()) { "模块没有可用规则也没有面板" }
+            val referenced = rules
+                .map { it.split(",") }
+                .filter { it[0].trim().uppercase() == "RULE-SET" }
+                .map { it[1].trim() }
+                .toSet()
+            val unreferenced = ruleProviders.keys - referenced
+            require(unreferenced.isEmpty()) {
+                "ruleProviders 声明了未被 RULE-SET 引用的 provider：${unreferenced.joinToString(",")}"
+            }
             return ModuleDef(
                 id = id,
                 name = name,
@@ -92,6 +265,8 @@ data class ModuleDef(
                 category = json.optString("category", "其他").ifBlank { "其他" },
                 sourceUrl = json.optString("sourceUrl"),
                 rules = rules,
+                ruleProviders = ruleProviders,
+                panels = panels,
             )
         }
 
