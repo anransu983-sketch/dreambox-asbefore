@@ -166,6 +166,7 @@ fun FeaturePacksScreen(navigator: Navigator) {
     val moduleApplier: OverrideApplier = koinInject()
     val moduleBindingReader: ProfileBindingReader = koinInject()
     val moduleProfilesRepo: ProfileRepositoryContract = koinInject()
+    val runtimeRuleRepo: com.suanran.dreambox.core.contract.RuntimeRuleRepository = koinInject()
     val moduleBridge = remember {
         ModuleOverrideBridge(
             configRepo = moduleConfigRepo,
@@ -505,10 +506,24 @@ fun FeaturePacksScreen(navigator: Navigator) {
                         onMitmSelfCheck = {
                             scope.launch {
                                 val report = try {
-                                    moduleBridge.selfCheck() + "\n" + withContext(Dispatchers.IO) {
-                                        com.suanran.dreambox.feature.settings.presentation.module
-                                            .MitmManager.selfCheck()
+                                    val rules = runCatching { runtimeRuleRepo.queryRules() }
+                                        .getOrElse { emptyList() }
+                                    val mitmRules = rules.filter {
+                                        it.proxy.contains("dreambox-mitm") ||
+                                            it.payload.contains("googlevideo") ||
+                                            it.payload.contains("youtubei")
                                     }
+                                    moduleBridge.selfCheck() +
+                                        "\n运行时规则总数：" + rules.size +
+                                        "\nMITM 相关规则：" + mitmRules.size +
+                                        mitmRules.joinToString("") {
+                                            "\n  [${it.index}] ${it.type},${it.payload} -> ${it.proxy}" +
+                                                " 命中${it.hitCount}" + if (it.disabled) " 已禁用" else ""
+                                        } +
+                                        "\n" + withContext(Dispatchers.IO) {
+                                            com.suanran.dreambox.feature.settings.presentation.module
+                                                .MitmManager.selfCheck()
+                                        }
                                 } catch (t: Throwable) {
                                     "自检失败：${t.message}"
                                 }
