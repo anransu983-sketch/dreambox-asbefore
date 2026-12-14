@@ -1,17 +1,11 @@
 === What went wrong ===
 * What went wrong:
-Execution failed for task ':feature:settings:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
-> A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
-   > Kotlin compiler: NONE_APPLICABLE
-       Kotlin compiler error
-         None of the following candidates is applicable:
-     
-         fun <T : Any> tag(type: KClass<T>, tag: T?): Request.Builder:
-           Argument type mismatch: actual type is 'Class<Integer>', but 'KClass<uninferred T (of fun <T : Any> tag)>' was expected.
-     
-         fun <T> tag(type: Class<in T>, tag: T?): Request.Builder:
-           Argument type mismatch: actual type is 'Int!', but 'Integer?' was expected.
-         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/IperfScreen.kt:756
+A problem occurred configuring project ':locale'.
+> Could not resolve all artifacts for configuration 'classpath'.
+   > Could not resolve com.squareup:kotlinpoet:2.3.+.
+     Required by:
+         buildscript of project ':locale' > ren.shiror.fyl.fytxt:ren.shiror.fyl.fytxt.gradle.plugin:2.2607.6 > ren.shiror.fyl.fytxt:plugin:2.2607.6
+      > Repository MavenRepo is disabled due to earlier error below:
 
 * Try:
 > Run with --stacktrace option to get the stack trace.
@@ -25,14 +19,9 @@ You can use '--warning-mode all' to show the individual deprecation warnings and
 
 For more on this, please refer to https://docs.gradle.org/9.8.0/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
 
-BUILD FAILED in 47s
-598 actionable tasks: 330 executed, 268 from cache
+BUILD FAILED in 18s
+9 actionable tasks: 3 executed, 6 from cache
 Configuration cache entry stored.
 
 === e: / FAILED lines ===
-> Task :feature:settings:compileReleaseKotlin FAILED
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/IperfScreen.kt:756:14 None of the following candidates is applicable:
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/IperfScreen.kt:757:14 Unresolved reference 'header'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/IperfScreen.kt:846:14 None of the following candidates is applicable:
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/screen/toolbox/IperfScreen.kt:847:14 Unresolved reference 'header'.
-BUILD FAILED in 47s
+BUILD FAILED in 18s
