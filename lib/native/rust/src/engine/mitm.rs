@@ -469,9 +469,8 @@ fn dial_upstream(host: &str, port: u16) -> Result<TcpStream, String> {
     match dial_socks(host, port) {
         Ok(stream) => Ok(stream),
         Err(socks_err) => TcpStream::connect((host, port))
-            .map(|stream| {
-                set_timeouts(&stream);
-                stream
+            .inspect(|stream| {
+                set_timeouts(stream);
             })
             .map_err(|e| format!("upstream socks failed ({socks_err}); direct failed: {e}")),
     }
@@ -619,6 +618,7 @@ fn leaf_certified_key(
     Ok(certified)
 }
 
+#[allow(deprecated)] // ring provider: no post-quantum needed for MITM
 fn tls_server_config(
     state: &Arc<ServerState>,
     fallback_host: &str,
@@ -638,6 +638,7 @@ fn tls_server_config(
     Ok(Arc::new(config))
 }
 
+#[allow(deprecated)] // ring provider: no post-quantum needed for MITM
 fn tls_client_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CONFIG
@@ -829,7 +830,7 @@ fn serve_http_first<S: Read + Write>(
         // Buffered path: read the whole request body, run scripts, forward.
         let mut req_body = client.read_body(&req_head)?;
         req_head.first_line = format!("{method} {path} HTTP/1.1");
-        let mut short_circuit: Option<(u16, Vec<(String, String)>, Vec<u8>)> = None;
+        let mut short_circuit: Option<ShortCircuit> = None;
         for script in &req_scripts {
             match run_script(
                 state,
@@ -1313,11 +1314,15 @@ fn stream_on<C: Read + Write, U: Read + Write>(
 
 // ── Script execution ─────────────────────────────────────────────────────
 
+type HeaderPair = (String, String);
+type HeaderList = Vec<HeaderPair>;
+type ShortCircuit = (u16, HeaderList, Vec<u8>);
+
 struct ScriptOutcome {
     body: Option<Vec<u8>>,
     headers: Option<Vec<(String, String)>>,
     /// Request-phase short circuit: respond without going upstream.
-    response: Option<(u16, Vec<(String, String)>, Vec<u8>)>,
+    response: Option<ShortCircuit>,
 }
 
 fn script_text(state: &ServerState, script: &CompiledScript) -> Result<String, String> {
@@ -1408,7 +1413,7 @@ fn run_script(
     method: &str,
     req_headers: &[(String, String)],
     req_body: Option<&[u8]>,
-    response: Option<(u16, &[(String, String)], &[u8])>,
+    response: Option<(u16, &[HeaderPair], &[u8])>,
 ) -> Result<ScriptOutcome, String> {
     state.script_runs.fetch_add(1, Ordering::Relaxed);
     let text = script_text(state, script)?;
