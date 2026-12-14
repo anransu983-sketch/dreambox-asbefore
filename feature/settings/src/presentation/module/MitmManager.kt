@@ -140,6 +140,31 @@ object MitmManager {
 
     fun status(): String = Bridge.nativeMitmStatus()
 
+    /** 详情卡状态行：引擎计数一句话，定位「广告还在」是没拦截还是脚本没跑。 */
+    fun statusText(): String = runCatching {
+        val json = JSONObject(status())
+        val running = json.optBoolean("running")
+        val connections = json.optLong("connections")
+        val intercepted = json.optLong("intercepted")
+        val scriptRuns = json.optLong("scriptRuns")
+        val scriptErrors = json.optLong("scriptErrors")
+        val lastError = json.optString("lastError")
+        buildString {
+            append(if (running) "MITM 引擎运行中" else "MITM 引擎未运行")
+            append(" · 连接 $connections · 解密 $intercepted · 脚本跑 $scriptRuns 次")
+            if (scriptErrors > 0) append(" · 脚本错 $scriptErrors 次")
+            if (lastError.isNotEmpty()) append("\n最近错误：$lastError")
+        }
+    }.getOrElse { "MITM 状态读取失败：${it.message}" }
+
+    /** mitm.log 尾部（给用户复制发回来定位）。 */
+    fun logTail(context: Context): String {
+        val file = File(modulesRoot(context), "mitm.log")
+        if (!file.isFile) return "（暂无 mitm.log）"
+        val text = file.readText()
+        return if (text.length > 8000) text.takeLast(8000) else text
+    }
+
     /** App 启动时按磁盘上的开关状态恢复引擎（覆写规则还在，引擎不能缺席）。 */
     fun syncFromDisk(context: Context) {
         runCatching {

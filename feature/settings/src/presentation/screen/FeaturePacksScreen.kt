@@ -502,6 +502,21 @@ fun FeaturePacksScreen(navigator: Navigator) {
                                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                             }
                         },
+                        onCopyMitmLog = {
+                            scope.launch {
+                                val log = withContext(Dispatchers.IO) {
+                                    com.suanran.dreambox.feature.settings.presentation.module
+                                        .MitmManager.logTail(context)
+                                }
+                                val clipboard = context.getSystemService(
+                                    android.content.Context.CLIPBOARD_SERVICE,
+                                ) as android.content.ClipboardManager
+                                clipboard.setPrimaryClip(
+                                    android.content.ClipData.newPlainText("Dreambox MITM log", log),
+                                )
+                                Toast.makeText(context, "MITM 日志已复制", Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         onCopyCa = {
                             scope.launch {
                                 try {
@@ -781,6 +796,7 @@ private fun ModuleDetailCard(
     onArgumentChange: (String, String) -> Unit = { _, _ -> },
     onCopyCa: () -> Unit = {},
     onInstallCa: () -> Unit = {},
+    onCopyMitmLog: () -> Unit = {},
 ) {
     GlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth().padding(20.dp)) {
@@ -877,6 +893,20 @@ private fun ModuleDetailCard(
             }
             if (installed && def.scriptings.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(12.dp))
+                var mitmStatus by remember(def.id) { mutableStateOf("MITM 状态读取中…") }
+                LaunchedEffect(def.id) {
+                    mitmStatus = withContext(Dispatchers.IO) {
+                        com.suanran.dreambox.feature.settings.presentation.module
+                            .MitmManager.statusText()
+                    }
+                }
+                Text(
+                    text = mitmStatus,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    color = bocchiSummaryColor(),
+                )
+                Spacer(modifier = Modifier.height(8.dp))
                 PackActionButton(
                     text = "装 CA 到系统证书库（root）",
                     filled = true,
@@ -890,6 +920,13 @@ private fun ModuleDetailCard(
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
                 ) { onCopyCa() }
+                Spacer(modifier = Modifier.height(8.dp))
+                PackActionButton(
+                    text = "复制 MITM 日志",
+                    filled = false,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { onCopyMitmLog() }
             }
             if (installed) {
                 Spacer(modifier = Modifier.height(12.dp))
