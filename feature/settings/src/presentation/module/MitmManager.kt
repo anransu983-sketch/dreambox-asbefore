@@ -52,7 +52,7 @@ object MitmManager {
         val script = """
             set -e
             Z=${'$'}(pidof zygote64 || pidof zygote)
-            if nsenter -t ${'$'}Z -m test -f /apex/com.android.conscrypt/cacerts/$CA_HASH_NAME; then
+            if nsenter -t ${'$'}Z -m -- ls /apex/com.android.conscrypt/cacerts/$CA_HASH_NAME >/dev/null 2>&1; then
               echo CA_ALREADY
               exit 0
             fi
@@ -62,9 +62,9 @@ object MitmManager {
             cp $certPath ${'$'}D/$CA_HASH_NAME
             chmod 644 ${'$'}D/*
             chcon -R u:object_r:system_file:s0 ${'$'}D 2>/dev/null || true
-            nsenter -t ${'$'}Z -m mount --bind ${'$'}D /apex/com.android.conscrypt/cacerts
-            nsenter -t ${'$'}Z -m mount --bind ${'$'}D /system/etc/security/cacerts 2>/dev/null || true
-            nsenter -t ${'$'}Z -m ls /apex/com.android.conscrypt/cacerts/$CA_HASH_NAME >/dev/null && echo CA_MOUNT_OK
+            nsenter -t ${'$'}Z -m -- mount --bind ${'$'}D /apex/com.android.conscrypt/cacerts
+            nsenter -t ${'$'}Z -m -- mount --bind ${'$'}D /system/etc/security/cacerts 2>/dev/null || true
+            nsenter -t ${'$'}Z -m -- ls /apex/com.android.conscrypt/cacerts/$CA_HASH_NAME >/dev/null && echo CA_MOUNT_OK
         """.trimIndent()
         val stdout = mutableListOf<String>()
         val stderr = mutableListOf<String>()

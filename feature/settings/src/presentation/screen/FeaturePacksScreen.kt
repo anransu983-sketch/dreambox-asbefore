@@ -864,7 +864,11 @@ private fun ModuleDetailCard(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         val choices = argument.options.ifEmpty {
-                            listOf("true", "false")
+                            if (argument.defaultValue == "true" || argument.defaultValue == "false") {
+                                listOf("true", "false")
+                            } else {
+                                listOf(argument.defaultValue)
+                            }
                         }
                         val next = choices[(choices.indexOf(current) + 1).mod(choices.size)]
                         onArgumentChange(argument.key, next)
