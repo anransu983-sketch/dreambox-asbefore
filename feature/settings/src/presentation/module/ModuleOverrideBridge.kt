@@ -133,6 +133,22 @@ class ModuleOverrideBridge(
             sb.append("    type: \"select\"\n")
             sb.append("    include-all: true\n")
             sb.append("    exclude-filter: \"^dreambox-mitm$\"\n")
+            // TUN 下 DOMAIN 规则靠嗅探 SNI 才有域名可匹配（非 fake-ip 时），
+            // 开嗅探并把 MITM 域名列入 force-domain。
+            sb.append("sniffer:\n")
+            sb.append("  enable: true\n")
+            sb.append("  force-dns-mapping: true\n")
+            sb.append("  parse-pure-ip: true\n")
+            sb.append("  sniff:\n")
+            sb.append("    TLS:\n")
+            sb.append("      ports: [443]\n")
+            sb.append("    HTTP:\n")
+            sb.append("      ports: [80]\n")
+            sb.append("  force-domain:\n")
+            for (host in mitmHosts) {
+                val domain = if (host.startsWith("*.")) "+." + host.removePrefix("*.") else host
+                sb.append("    - ").append(yamlDoubleQuoted(domain)).append("\n")
+            }
         }
         sb.append("rules-start:\n")
         if (mitmHosts.isNotEmpty()) {

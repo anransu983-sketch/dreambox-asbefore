@@ -509,7 +509,7 @@ fun FeaturePacksScreen(navigator: Navigator) {
                                     // 不查运行时规则表：queryRules 会 connectCurrentBackend，
                                     // 真机实测点自检就把连接断了（2026-12-14）。
                                     moduleBridge.selfCheck() +
-                                        "\n代理运行中：" + if (connectionRepo.isRunning.value) "是" else "否" +
+                                        "\n代理运行中：" + (if (connectionRepo.isRunning.value) "是" else "否") +
                                         "\n" + withContext(Dispatchers.IO) {
                                             com.suanran.dreambox.feature.settings.presentation.module
                                                 .MitmManager.selfCheck(context)
