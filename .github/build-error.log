@@ -2,15 +2,9 @@
 * What went wrong:
 Execution failed for task ':feature:settings:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
 > A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
-   > Kotlin compiler: ITERATOR_AMBIGUITY
+   > Kotlin compiler: SYNTAX
        Kotlin compiler error
-         Method 'iterator()' is ambiguous for this expression. Applicable candidates:
-         fun <T> Enumeration<T>.iterator(): Iterator<T>
-         fun <T> Iterator<T>.iterator(): Iterator<T>
-         fun <K, V> Map<out K, V>.iterator(): Iterator<Map.Entry<K, V>>
-         fun <K, V> MutableMap<K, V>.iterator(): MutableIterator<MutableMap.MutableEntry<K, V>>
-         fun CharSequence.iterator(): CharIterator
-         fun BufferedInputStream.iterator(): ByteIterator
+         Syntax error: Expecting an expression.
          Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:114
 
 * Try:
@@ -25,16 +19,16 @@ You can use '--warning-mode all' to show the individual deprecation warnings and
 
 For more on this, please refer to https://docs.gradle.org/9.8.0/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
 
-BUILD FAILED in 2m 8s
-429 actionable tasks: 231 executed, 198 from cache
+BUILD FAILED in 1m 59s
+559 actionable tasks: 315 executed, 244 from cache
 Configuration cache entry stored.
 
 === e: / FAILED lines ===
-> Task :feature:settings:compileReleaseKotlin FAILED
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:114:13 Method 'iterator()' is ambiguous for this expression. Applicable candidates:
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:114:16 Syntax error: Expecting '(' to open a loop range.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:114:34 Syntax error: Unexpected tokens (use ';' to separate expressions on the same line).
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:114:36 Syntax error: Expecting an expression.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:114:36 Syntax error: Unexpected tokens (use ';' to separate expressions on the same line).
 e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:115:42 Unresolved reference 'host'.
 e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:116:40 Unresolved reference 'host'.
 e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:118:33 Unresolved reference 'host'.
-BUILD FAILED in 2m 8s
+> Task :feature:settings:compileReleaseKotlin FAILED
+         Syntax error: Expecting an expression.
+BUILD FAILED in 1m 59s
