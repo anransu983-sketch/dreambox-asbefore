@@ -166,7 +166,6 @@ fun FeaturePacksScreen(navigator: Navigator) {
     val moduleApplier: OverrideApplier = koinInject()
     val moduleBindingReader: ProfileBindingReader = koinInject()
     val moduleProfilesRepo: ProfileRepositoryContract = koinInject()
-    val runtimeRuleRepo: com.suanran.dreambox.core.contract.RuntimeRuleRepository = koinInject()
     val connectionRepo: com.suanran.dreambox.core.contract.ConnectionRepository = koinInject()
     val moduleBridge = remember {
         ModuleOverrideBridge(
@@ -507,23 +506,10 @@ fun FeaturePacksScreen(navigator: Navigator) {
                         onMitmSelfCheck = {
                             scope.launch {
                                 val report = try {
-                                    val rulesResult = runCatching { runtimeRuleRepo.queryRules() }
-                                    val rules = rulesResult.getOrElse { emptyList() }
-                                    val rulesError = rulesResult.exceptionOrNull()?.message
-                                    val mitmRules = rules.filter {
-                                        it.proxy.contains("dreambox-mitm") ||
-                                            it.payload.contains("googlevideo") ||
-                                            it.payload.contains("youtubei")
-                                    }
+                                    // 不查运行时规则表：queryRules 会 connectCurrentBackend，
+                                    // 真机实测点自检就把连接断了（2026-12-14）。
                                     moduleBridge.selfCheck() +
                                         "\n代理运行中：" + if (connectionRepo.isRunning.value) "是" else "否" +
-                                        "\n运行时规则总数：" + rules.size +
-                                        (if (rulesError != null) "（查询失败：$rulesError）" else "") +
-                                        "\nMITM 相关规则：" + mitmRules.size +
-                                        mitmRules.joinToString("") {
-                                            "\n  [${it.index}] ${it.type},${it.payload} -> ${it.proxy}" +
-                                                " 命中${it.hitCount}" + if (it.disabled) " 已禁用" else ""
-                                        } +
                                         "\n" + withContext(Dispatchers.IO) {
                                             com.suanran.dreambox.feature.settings.presentation.module
                                                 .MitmManager.selfCheck()
