@@ -167,6 +167,7 @@ fun FeaturePacksScreen(navigator: Navigator) {
     val moduleBindingReader: ProfileBindingReader = koinInject()
     val moduleProfilesRepo: ProfileRepositoryContract = koinInject()
     val runtimeRuleRepo: com.suanran.dreambox.core.contract.RuntimeRuleRepository = koinInject()
+    val connectionRepo: com.suanran.dreambox.core.contract.ConnectionRepository = koinInject()
     val moduleBridge = remember {
         ModuleOverrideBridge(
             configRepo = moduleConfigRepo,
@@ -506,15 +507,18 @@ fun FeaturePacksScreen(navigator: Navigator) {
                         onMitmSelfCheck = {
                             scope.launch {
                                 val report = try {
-                                    val rules = runCatching { runtimeRuleRepo.queryRules() }
-                                        .getOrElse { emptyList() }
+                                    val rulesResult = runCatching { runtimeRuleRepo.queryRules() }
+                                    val rules = rulesResult.getOrElse { emptyList() }
+                                    val rulesError = rulesResult.exceptionOrNull()?.message
                                     val mitmRules = rules.filter {
                                         it.proxy.contains("dreambox-mitm") ||
                                             it.payload.contains("googlevideo") ||
                                             it.payload.contains("youtubei")
                                     }
                                     moduleBridge.selfCheck() +
+                                        "\n代理运行中：" + if (connectionRepo.isRunning.value) "是" else "否" +
                                         "\n运行时规则总数：" + rules.size +
+                                        (if (rulesError != null) "（查询失败：$rulesError）" else "") +
                                         "\nMITM 相关规则：" + mitmRules.size +
                                         mitmRules.joinToString("") {
                                             "\n  [${it.index}] ${it.type},${it.payload} -> ${it.proxy}" +
