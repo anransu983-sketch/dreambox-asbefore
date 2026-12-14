@@ -74,20 +74,20 @@ pub(crate) fn execute_fetch(request: FetchRequest) -> Result<FetchResponsePayloa
             fetch_once(&parsed, &method, &headers, &body, deadline)
                 .map_err(|err| format!("fetch {method} {url} failed: {err}"))?;
 
-        if [301, 302, 303, 307, 308].contains(&status) {
-            if let Some(location) = resp_headers.get("location") {
-                if redirect == MAX_REDIRECTS {
-                    return Err(format!("fetch {url}: too many redirects"));
-                }
-                url = resolve_location(&parsed, location)?;
-                if status == 303 || ((status == 301 || status == 302) && method == "POST") {
-                    if method != "HEAD" {
-                        method = "GET".to_string();
-                    }
-                    body = String::new();
-                }
-                continue;
+        if [301, 302, 303, 307, 308].contains(&status)
+            && let Some(location) = resp_headers.get("location")
+        {
+            if redirect == MAX_REDIRECTS {
+                return Err(format!("fetch {url}: too many redirects"));
             }
+            url = resolve_location(&parsed, location)?;
+            if status == 303 || ((status == 301 || status == 302) && method == "POST") {
+                if method != "HEAD" {
+                    method = "GET".to_string();
+                }
+                body = String::new();
+            }
+            continue;
         }
 
         let decoded = decode_body(&resp_headers, resp_body)?;
@@ -217,13 +217,15 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
         .clone()
 }
 
+type RawHttpResponse = (u16, String, BTreeMap<String, String>, Vec<u8>);
+
 fn fetch_once(
     parsed: &ParsedFetchUrl,
     method: &str,
     headers: &BTreeMap<String, String>,
     body: &str,
     deadline: Instant,
-) -> Result<(u16, String, BTreeMap<String, String>, Vec<u8>), String> {
+) -> Result<RawHttpResponse, String> {
     let tcp = connect_tcp(&parsed.host, parsed.port, deadline)?;
     let mut stream = if parsed.scheme == "https" {
         let bare_host = parsed.host.trim_start_matches('[').trim_end_matches(']');
@@ -416,10 +418,7 @@ fn resolve_location(base: &ParsedFetchUrl, location: &str) -> Result<String, Str
     ))
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_http_response(
-    response_bytes: &[u8],
-) -> Result<(u16, String, BTreeMap<String, String>, Vec<u8>), String> {
+fn parse_http_response(response_bytes: &[u8]) -> Result<RawHttpResponse, String> {
     let header_end = response_bytes
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
