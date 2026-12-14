@@ -142,6 +142,12 @@ class App : Application() {
         startupScope.launch {
             withContext(Dispatchers.IO) {
                 safeRun("App", "Bridge preload") { Bridge.preload() }
+                // 模块 MITM 引擎：覆写里的路由规则重启后还在，引擎必须跟着回来，
+                // 否则 MITM 域名会打到没人监听的 127.0.0.1:18099。
+                safeRun("App", "Module MITM sync") {
+                    com.suanran.dreambox.feature.settings.presentation.module.MitmManager
+                        .syncFromDisk(this@App)
+                }
             }
         }
         // "按需 mihomo 日志→AppLogBuffer 订阅。

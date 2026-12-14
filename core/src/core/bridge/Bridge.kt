@@ -45,6 +45,19 @@ object Bridge {
     /** Blocking panel/generic module script run; call off the main thread. */
     external fun nativeRunPanelScript(requestJson: String): String
 
+    /** Convert Egern YAML / Surge .sgmodule / Loon .plugin text to module JSON, or {"error":...}. */
+    external fun nativeImportModule(text: String, sourceUrl: String): String
+
+    /** Generate the module MITM CA; returns {"certPem":...,"keyPem":...} or {"error":...}. */
+    external fun nativeMitmGenerateCa(): String
+
+    /** Start/restart the MITM intercept proxy from a JSON config; returns status JSON. */
+    external fun nativeMitmStart(configJson: String): String
+
+    external fun nativeMitmStop()
+
+    external fun nativeMitmStatus(): String
+
     external fun nativeCompileAndLoadConfigSummary(
         completable: CompletableDeferred<Unit>,
         requestJson: String,

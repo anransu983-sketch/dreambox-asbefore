@@ -1,5 +1,7 @@
 pub mod fetch;
+pub mod import;
 pub mod js;
+pub mod mitm;
 pub mod panel;
 pub mod yaml;
 

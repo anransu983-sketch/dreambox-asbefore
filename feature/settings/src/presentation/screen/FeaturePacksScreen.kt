@@ -207,6 +207,10 @@ fun FeaturePacksScreen(navigator: Navigator) {
             val enabled = withContext(Dispatchers.IO) { moduleStore.listInstalled() }
                 .filter { it.enabled }.map { it.def }
             moduleBridge.syncEnabled(enabled)
+            withContext(Dispatchers.IO) {
+                com.suanran.dreambox.feature.settings.presentation.module.MitmManager
+                    .sync(context, enabled)
+            }
             true
         }
         if (ok != true) {
@@ -457,7 +461,7 @@ fun FeaturePacksScreen(navigator: Navigator) {
                     val busy = busyModuleId == selectedDef.id
                     val hasUpdate = installed != null && installed.def.version != selectedDef.version
                     ModuleDetailCard(
-                        def = selectedDef,
+                        def = installed?.def ?: selectedDef,
                         installed = installed != null,
                         enabled = enabled,
                         hasUpdate = hasUpdate,
@@ -469,6 +473,45 @@ fun FeaturePacksScreen(navigator: Navigator) {
                         panelBusyId = panelBusyId,
                         panelResultText = panelResultText,
                         onRunPanel = { panel -> runPanel(selectedDef, panel) },
+                        onArgumentChange = { key, value ->
+                            val base = installed?.def ?: selectedDef
+                            scope.launch {
+                                try {
+                                    moduleStore.saveDef(
+                                        base.copy(
+                                            argumentValues = base.argumentValues + (key to value),
+                                        ),
+                                    )
+                                    syncModules()
+                                    refreshTick++
+                                } catch (t: Throwable) {
+                                    Toast.makeText(context, "参数保存失败：${t.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        onCopyCa = {
+                            scope.launch {
+                                try {
+                                    val pem = withContext(Dispatchers.IO) {
+                                        com.suanran.dreambox.feature.settings.presentation.module
+                                            .MitmManager.ensureCa(context)
+                                    }
+                                    val clipboard = context.getSystemService(
+                                        android.content.Context.CLIPBOARD_SERVICE,
+                                    ) as android.content.ClipboardManager
+                                    clipboard.setPrimaryClip(
+                                        android.content.ClipData.newPlainText("Dreambox MITM CA", pem),
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        "CA 证书已复制，装进系统证书库后 MITM 脚本才能解密",
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                } catch (t: Throwable) {
+                                    Toast.makeText(context, "CA 生成失败：${t.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -722,6 +765,8 @@ private fun ModuleDetailCard(
     panelBusyId: String? = null,
     panelResultText: String? = null,
     onRunPanel: (PanelDef) -> Unit = {},
+    onArgumentChange: (String, String) -> Unit = { _, _ -> },
+    onCopyCa: () -> Unit = {},
 ) {
     GlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth().padding(20.dp)) {
@@ -778,6 +823,49 @@ private fun ModuleDetailCard(
                 fontSize = 12.5.sp,
                 color = bocchiSummaryColor(),
             )
+            if (def.scriptings.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "MITM 脚本 ${def.scriptings.size} 条 · 解密 ${def.mitmIncludes.joinToString("、")}",
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    color = bocchiSummaryColor(),
+                )
+            }
+            if (installed && def.arguments.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "参数（点值切换）",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = bocchiTitleColor(),
+                )
+                def.arguments.forEach { argument ->
+                    val current = def.argumentValues[argument.key] ?: argument.defaultValue
+                    Spacer(modifier = Modifier.height(8.dp))
+                    PackActionButton(
+                        text = "${argument.name}：$current",
+                        filled = false,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        val choices = argument.options.ifEmpty {
+                            listOf("true", "false")
+                        }
+                        val next = choices[(choices.indexOf(current) + 1).mod(choices.size)]
+                        onArgumentChange(argument.key, next)
+                    }
+                }
+            }
+            if (installed && def.scriptings.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                PackActionButton(
+                    text = "复制 MITM CA 证书",
+                    filled = false,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { onCopyCa() }
+            }
             if (installed) {
                 Spacer(modifier = Modifier.height(12.dp))
                 // 开关只用 PackActionButton（Box + clickable），这是卡片里唯一一直能点的按钮。

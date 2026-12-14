@@ -85,7 +85,46 @@ class ModuleOverrideBridge(
                 }
             }
         }
+        // MITM 路由：有脚本的模块把声明域名送进本机拦截代理（18099），
+        // 引擎解密跑完脚本后经专用 socks 入站（18098）回 mihomo，
+        // IN-NAME 规则让回程流量走 GLOBAL 出口组而不是再进拦截代理成环。
+        // UDP/443（QUIC）对这些域名直接 REJECT，逼客户端回落 TCP 才能解密。
+        val mitmHosts = enabled
+            .filter { it.scriptings.isNotEmpty() }
+            .flatMap { it.mitmIncludes }
+            .distinct()
+        if (mitmHosts.isNotEmpty()) {
+            sb.append("proxies-merge:\n")
+            sb.append("  - name: ").append(yamlDoubleQuoted(MitmManager.PROXY_NAME)).append("\n")
+            sb.append("    type: \"http\"\n")
+            sb.append("    server: \"127.0.0.1\"\n")
+            sb.append("    port: ").append(MitmManager.PROXY_PORT).append("\n")
+            sb.append("listeners-start:\n")
+            sb.append("  - name: ").append(yamlDoubleQuoted(MitmManager.UPSTREAM_NAME)).append("\n")
+            sb.append("    type: \"socks\"\n")
+            sb.append("    port: ").append(MitmManager.UPSTREAM_PORT).append("\n")
+            sb.append("    listen: \"127.0.0.1\"\n")
+            sb.append("    udp: false\n")
+        }
         sb.append("rules-start:\n")
+        if (mitmHosts.isNotEmpty()) {
+            sb.append("  - ")
+                .append(yamlDoubleQuoted("IN-NAME,${MitmManager.UPSTREAM_NAME},GLOBAL"))
+                .append("\n")
+            for host in mitmHosts) {
+                val (kind, domain) = if (host.startsWith("*.")) {
+                    "DOMAIN-SUFFIX" to host.removePrefix("*.")
+                } else {
+                    "DOMAIN" to host
+                }
+                sb.append("  - ")
+                    .append(yamlDoubleQuoted("AND,(($kind,$domain),(NETWORK,UDP)),REJECT"))
+                    .append("\n")
+                sb.append("  - ")
+                    .append(yamlDoubleQuoted("$kind,$domain,${MitmManager.PROXY_NAME}"))
+                    .append("\n")
+            }
+        }
         val seen = LinkedHashSet<String>()
         for (def in enabled) {
             for (rule in def.rules) {

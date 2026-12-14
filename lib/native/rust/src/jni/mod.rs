@@ -1898,6 +1898,94 @@ pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeRunPan
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+
+fn error_json(error: String) -> String {
+    serde_json::json!({ "error": error }).to_string()
+}
+
+fn read_jstring(env: &mut jni::Env<'_>, value: &JString<'_>) -> Result<String, String> {
+    match value.try_to_string(env) {
+        Ok(text) => Ok(text),
+        Err(err) => {
+            env.exception_clear();
+            Err(format!("read JNI string: {err}"))
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeImportModule<'local>(
+    mut env: EnvUnowned<'local>,
+    _bridge: JObject<'local>,
+    text: JString<'local>,
+    source_url: JString<'local>,
+) -> jstring {
+    env.with_env(|env| {
+        let result = (|| -> Result<String, String> {
+            let text = read_jstring(env, &text)?;
+            let source_url = read_jstring(env, &source_url)?;
+            catch_compiler_panic(|| crate::engine::import::import_module(&text, &source_url))
+        })();
+        let response = result.unwrap_or_else(error_json);
+        Ok::<_, jni::errors::Error>(new_java_string(env, response))
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeMitmGenerateCa<'local>(
+    mut env: EnvUnowned<'local>,
+    _bridge: JObject<'local>,
+) -> jstring {
+    env.with_env(|env| {
+        let result = catch_compiler_panic(|| {
+            crate::engine::mitm::generate_ca().map(|(cert_pem, key_pem)| {
+                serde_json::json!({ "certPem": cert_pem, "keyPem": key_pem }).to_string()
+            })
+        });
+        let response = result.unwrap_or_else(error_json);
+        Ok::<_, jni::errors::Error>(new_java_string(env, response))
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeMitmStart<'local>(
+    mut env: EnvUnowned<'local>,
+    _bridge: JObject<'local>,
+    config_json: JString<'local>,
+) -> jstring {
+    env.with_env(|env| {
+        let result = (|| -> Result<String, String> {
+            let config_json = read_jstring(env, &config_json)?;
+            catch_compiler_panic(|| crate::engine::mitm::mitm_start(&config_json))
+        })();
+        let response = result.unwrap_or_else(error_json);
+        Ok::<_, jni::errors::Error>(new_java_string(env, response))
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeMitmStop<'local>(
+    mut _env: EnvUnowned<'local>,
+    _bridge: JObject<'local>,
+) {
+    crate::engine::mitm::mitm_stop();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeMitmStatus<'local>(
+    mut env: EnvUnowned<'local>,
+    _bridge: JObject<'local>,
+) -> jstring {
+    env.with_env(|env| {
+        let response = crate::engine::mitm::status_json();
+        Ok::<_, jni::errors::Error>(new_java_string(env, response))
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 fn panel_error_json(error: String) -> String {
     serde_json::json!({
         "ok": false,

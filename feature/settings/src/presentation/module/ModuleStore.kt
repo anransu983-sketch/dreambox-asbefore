@@ -2,6 +2,7 @@ package com.suanran.dreambox.feature.settings.presentation.module
 
 import android.content.Context
 import android.util.Log
+import com.suanran.dreambox.core.bridge.Bridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -99,7 +100,10 @@ class ModuleStore(context: Context) {
         def
     }
 
-    /** 从 URL 安装：拉一份 module.json，校验通过才落盘。 */
+    /**
+     * 从 URL 安装：梦盒 module.json 直接解析；Egern YAML / Surge .sgmodule /
+     * Loon .plugin 先经 Rust 导入器转成 module.json 再校验落盘。
+     */
     suspend fun installFromUrl(rawUrl: String): ModuleDef = withContext(Dispatchers.IO) {
         val url = rawUrl.trim()
         require(url.startsWith("http://") || url.startsWith("https://")) { "只支持 http/https 链接" }
@@ -108,8 +112,25 @@ class ModuleStore(context: Context) {
             if (!response.isSuccessful) throw IllegalStateException("下载失败（HTTP ${response.code}）")
             response.body.string()
         }
-        val def = ModuleDef.parseText(text).copy(sourceUrl = url)
+        val def = if (text.trimStart().startsWith("{")) {
+            ModuleDef.parseText(text)
+        } else {
+            val converted = Bridge.nativeImportModule(text, url)
+            val json = JSONObject(converted)
+            json.optString("error").takeIf { it.isNotEmpty() }?.let {
+                throw IllegalArgumentException("导入失败：$it")
+            }
+            ModuleDef.parse(json)
+        }.copy(sourceUrl = url)
         install(def)
+    }
+
+    /** 保存模块定义（参数值等），开关状态保持不变。 */
+    suspend fun saveDef(def: ModuleDef): ModuleDef = withContext(Dispatchers.IO) {
+        val dir = dirOf(def.id)
+        dir.mkdirs()
+        File(dir, "module.json").writeText(def.toJson().toString(2))
+        def
     }
 
     /** 更新：用市场里的新版覆盖旧文件，开关状态保持不变。 */

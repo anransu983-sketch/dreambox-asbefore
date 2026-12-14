@@ -27,6 +27,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 flate2 = "1.1"
 
+# MITM module engine: CA/leaf cert generation, script match regex, brotli bodies.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+brotli = "8"
+time = "0.3"
+
 [profile.release]
 # This compiler spends its time parsing and rewriting large YAML trees. Optimize for startup
 # throughput rather than APK footprint; packaging can compress the resulting shared object.
