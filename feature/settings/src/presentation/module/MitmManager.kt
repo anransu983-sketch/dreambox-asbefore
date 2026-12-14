@@ -175,8 +175,7 @@ object MitmManager {
                 emptyList()
             } else {
                 runCatching { file.readLines() }.getOrDefault(emptyList())
-                    .filter { it.contains("reload") || it.contains("failed") }
-                    .takeLast(4)
+                    .takeLast(6)
                     .map { "$name: $it" }
             }
         }
