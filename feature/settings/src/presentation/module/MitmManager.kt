@@ -34,6 +34,50 @@ object MitmManager {
     fun hasCa(context: Context): Boolean =
         caCertFile(context).isFile && caKeyFile(context).isFile
 
+    // CA 的 subject 固定（CN=Dreambox Module MITM CA, O=Dreambox），
+    // subject_hash_old 只取决于 subject，每台机器生成都一样。
+    private const val CA_HASH_NAME = "24682e55.0"
+
+    /**
+     * 用户点按钮才走：经 libsu root shell 把 CA 挂进系统证书库。
+     * Android 14+ 系统 CA 在 APEX conscrypt，App 进程从 zygote 继承挂载，
+     * 所以 bind mount 要进 zygote 的挂载命名空间，只挂自己进程没用。
+     * 原有系统证书先全量拷贝再加我们的，绝不让系统 CA 消失。
+     * 挂载重启即失效（临时 root 同理），重启后点一次按钮重挂。
+     * 返回给用户看的结果文本。
+     */
+    fun installCaToSystemStore(context: Context): String {
+        ensureCa(context)
+        val certPath = caCertFile(context).absolutePath
+        val script = """
+            set -e
+            Z=${'$'}(pidof zygote64 || pidof zygote)
+            if nsenter -t ${'$'}Z -m test -f /apex/com.android.conscrypt/cacerts/$CA_HASH_NAME; then
+              echo CA_ALREADY
+              exit 0
+            fi
+            D=/data/local/tmp/dreambox-ca
+            rm -rf ${'$'}D; mkdir -p ${'$'}D
+            cp /apex/com.android.conscrypt/cacerts/* ${'$'}D/ 2>/dev/null || cp /system/etc/security/cacerts/* ${'$'}D/
+            cp $certPath ${'$'}D/$CA_HASH_NAME
+            chmod 644 ${'$'}D/*
+            chcon -R u:object_r:system_file:s0 ${'$'}D 2>/dev/null || true
+            nsenter -t ${'$'}Z -m mount --bind ${'$'}D /apex/com.android.conscrypt/cacerts
+            nsenter -t ${'$'}Z -m mount --bind ${'$'}D /system/etc/security/cacerts 2>/dev/null || true
+            nsenter -t ${'$'}Z -m ls /apex/com.android.conscrypt/cacerts/$CA_HASH_NAME >/dev/null && echo CA_MOUNT_OK
+        """.trimIndent()
+        val stdout = mutableListOf<String>()
+        val stderr = mutableListOf<String>()
+        val result = com.topjohnwu.superuser.Shell.cmd(script).to(stdout, stderr).exec()
+        val out = (stdout + stderr).joinToString("\n")
+        return when {
+            out.contains("CA_ALREADY") -> "CA 已在系统证书库里，不用重复装"
+            out.contains("CA_MOUNT_OK") -> "CA 已装进系统证书库，强停目标 App 后重开生效（重启后需重装）"
+            !result.isSuccess -> "装 CA 失败（root 没授权或挂载被拒）：${out.take(200)}"
+            else -> "装 CA 结果未知：${out.take(200)}"
+        }
+    }
+
     /** 没有 CA 就生成一份。返回证书 PEM（给用户装系统证书用）。 */
     fun ensureCa(context: Context): String {
         val certFile = caCertFile(context)

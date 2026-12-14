@@ -489,6 +489,19 @@ fun FeaturePacksScreen(navigator: Navigator) {
                                 }
                             }
                         },
+                        onInstallCa = {
+                            scope.launch {
+                                val message = try {
+                                    withContext(Dispatchers.IO) {
+                                        com.suanran.dreambox.feature.settings.presentation.module
+                                            .MitmManager.installCaToSystemStore(context)
+                                    }
+                                } catch (t: Throwable) {
+                                    "装 CA 失败：${t.message}"
+                                }
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                            }
+                        },
                         onCopyCa = {
                             scope.launch {
                                 try {
@@ -767,6 +780,7 @@ private fun ModuleDetailCard(
     onRunPanel: (PanelDef) -> Unit = {},
     onArgumentChange: (String, String) -> Unit = { _, _ -> },
     onCopyCa: () -> Unit = {},
+    onInstallCa: () -> Unit = {},
 ) {
     GlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth().padding(20.dp)) {
@@ -859,6 +873,13 @@ private fun ModuleDetailCard(
             }
             if (installed && def.scriptings.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(12.dp))
+                PackActionButton(
+                    text = "装 CA 到系统证书库（root）",
+                    filled = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { onInstallCa() }
+                Spacer(modifier = Modifier.height(8.dp))
                 PackActionButton(
                     text = "复制 MITM CA 证书",
                     filled = false,
