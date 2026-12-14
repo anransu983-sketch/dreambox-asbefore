@@ -1,0 +1,30 @@
+{
+  "id": "panel-selftest",
+  "name": "面板自检",
+  "desc": "验证模块 v2：远程规则源（广告域名集）+ 面板脚本（https 请求、store 计数、通知）",
+  "author": "梦盒内置样例",
+  "homepage": "",
+  "version": "1",
+  "category": "工具",
+  "kind": "rules",
+  "rules": [
+    "RULE-SET,ads,REJECT"
+  ],
+  "ruleProviders": {
+    "ads": {
+      "type": "http",
+      "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.mrs",
+      "behavior": "domain",
+      "format": "mrs",
+      "interval": 86400
+    }
+  },
+  "panels": [
+    {
+      "id": "selftest",
+      "title": "面板自检",
+      "argument": "dreambox",
+      "script": "console.log('panel start', $argument);\nconst count = Number($persistentStore.read('runCount') || 0) + 1;\n$persistentStore.write(String(count), 'runCount');\n$httpClient.get('https://example.com/', (error, response, data) => {\n  if (error) { $done({ title: '面板自检失败', content: String(error) }); return; }\n  const ok = response.status === 200 && String(data).includes('Example Domain');\n  $notification.post('面板自检', '', ok ? 'https 通，第 ' + count + ' 次运行' : 'https 异常 status=' + response.status);\n  $done({ title: '面板自检', content: (ok ? 'https 通' : 'https 异常') + ' · status ' + response.status + ' · 第 ' + count + ' 次运行（store 计数）' });\n});"
+    }
+  ]
+}
