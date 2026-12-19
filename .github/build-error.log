@@ -1,11 +1,11 @@
 === What went wrong ===
 * What went wrong:
-Execution failed for task ':feature:profiles:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
+Execution failed for task ':app:compileReleaseKotlin' (registered by plugin 'com.android.internal.application').
 > A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
-   > Kotlin compiler: DELEGATE_SPECIAL_FUNCTION_MISSING
+   > Kotlin compiler: UNRESOLVED_IMPORT
        Kotlin compiler error
-         Type 'State<List<Profile>>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
-         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:38
+         Unresolved reference 'Clock'.
+         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/app/src/presentation/screen/ToolsPager.kt:58
 
 * Try:
 > Run with --stacktrace option to get the stack trace.
@@ -19,19 +19,12 @@ You can use '--warning-mode all' to show the individual deprecation warnings and
 
 For more on this, please refer to https://docs.gradle.org/9.8.0/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
 
-BUILD FAILED in 2m 52s
-463 actionable tasks: 257 executed, 206 from cache
+BUILD FAILED in 2m 40s
+588 actionable tasks: 349 executed, 239 from cache
 Configuration cache entry stored.
 
 === e: / FAILED lines ===
-> Task :feature:profiles:compileReleaseKotlin FAILED
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:38:18 Type 'State<List<Profile>>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:39:19 Type 'State<Boolean>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:40:21 Type 'State<List<OverrideConfig>>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:41:24 Type 'State<List<OverrideConfig>>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:59:25 Unresolved reference 'material'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:60:25 Unresolved reference 'material'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:61:25 Unresolved reference 'material'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:394:47 Unresolved reference 'Icons'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:403:47 Unresolved reference 'Icons'.
-BUILD FAILED in 2m 52s
+> Task :app:compileReleaseKotlin FAILED
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/app/src/presentation/screen/ToolsPager.kt:58:54 Unresolved reference 'Clock'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/app/src/presentation/screen/ToolsPager.kt:110:100 Unresolved reference 'Clock'.
+BUILD FAILED in 2m 40s
