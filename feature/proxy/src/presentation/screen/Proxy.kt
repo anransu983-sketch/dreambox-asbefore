@@ -94,6 +94,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.suanran.dreambox.core.model.proxy.DelayTestMode
 import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.util.AppBinding
+import com.suanran.dreambox.core.util.ChainGroup
+import com.suanran.dreambox.core.util.ChainGroupLogic
 import com.suanran.dreambox.core.model.proxy.ProxyDisplayMode
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
 import com.suanran.dreambox.core.model.proxy.ProxySortMode
@@ -205,6 +207,7 @@ fun ProxyPager(
     val proxyGroups by proxyViewModel.sortedProxyGroups.collectAsStateWithLifecycle()
     val nodeVisibility by proxyViewModel.nodeVisibility.collectAsStateWithLifecycle()
     val appBindings by proxyViewModel.appBindings.collectAsStateWithLifecycle()
+    val chainGroups by proxyViewModel.chainGroups.collectAsStateWithLifecycle()
     val appBindingForceStopOnTrip by
         proxyViewModel.appBindingForceStopOnTrip.collectAsStateWithLifecycle()
     val appBindingFreezeOnTrip by
@@ -588,6 +591,10 @@ fun ProxyPager(
                             onDeleteNode = proxyViewModel::deleteNode,
                             onRestoreNode = proxyViewModel::restoreNode,
                             appBindings = appBindings,
+                            chainGroups = chainGroups,
+                            onCreateChainGroup = proxyViewModel::createChainGroup,
+                            onDeleteChainGroup = proxyViewModel::deleteChainGroup,
+                            onSetChainGroupEnabled = proxyViewModel::setChainGroupEnabled,
                             bindableApps = bindableApps,
                             bindableAppsLoading = bindableAppsLoading,
                             onEnsureBindableApps = proxyViewModel::ensureBindableAppsLoaded,
@@ -908,6 +915,16 @@ internal fun NodeListPage(
     onDeleteNode: (String) -> Unit = {},
     onRestoreNode: (String) -> Unit = {},
     appBindings: List<AppBinding> = emptyList(),
+    chainGroups: List<ChainGroup> = emptyList(),
+    onCreateChainGroup: (
+        String,
+        String,
+        String,
+        List<ChainGroupLogic.Candidate>,
+        Set<String>,
+    ) -> String? = { _, _, _, _, _ -> null },
+    onDeleteChainGroup: (String) -> Unit = {},
+    onSetChainGroupEnabled: (String, Boolean) -> Unit = { _, _ -> },
     bindableApps: List<ProxyViewModel.BindableApp> = emptyList(),
     bindableAppsLoading: Boolean = false,
     onEnsureBindableApps: () -> Unit = {},
@@ -956,6 +973,7 @@ internal fun NodeListPage(
     var pendingDeleteProxy by remember { mutableStateOf<Proxy?>(null) }
     var hiddenSheetVisible by remember { mutableStateOf(false) }
     var bindingsSheetVisible by remember { mutableStateOf(false) }
+    var chainGroupsSheetVisible by remember { mutableStateOf(false) }
     var bindingNodeName by remember { mutableStateOf<String?>(null) }
     val leafNodes =
         remember(allGroups) {
@@ -1045,6 +1063,25 @@ internal fun NodeListPage(
         ) {
             Text(
                 text = "应用隔离（${appBindings.size}）",
+                style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "管理",
+                style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.primary,
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = UiDp.dp12, vertical = UiDp.dp6)
+                .clickable { chainGroupsSheetVisible = true },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "链式组（${chainGroups.size}）",
                 style = MiuixTheme.textStyles.body2,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 modifier = Modifier.weight(1f),
@@ -1156,6 +1193,18 @@ internal fun NodeListPage(
             onRestoreNode(name)
             if (hiddenNodes.size <= 1) hiddenSheetVisible = false
         },
+    )
+    ChainGroupsSheet(
+        show = chainGroupsSheetVisible,
+        chains = chainGroups,
+        leafNodes = leafNodes,
+        takenNames = remember(allGroups, leafNodes) {
+            allGroups.map { it.name }.toSet() + leafNodes.map { it.name }.toSet()
+        },
+        onDismiss = { chainGroupsSheetVisible = false },
+        onCreate = onCreateChainGroup,
+        onDelete = onDeleteChainGroup,
+        onSetEnabled = onSetChainGroupEnabled,
     )
     AppBindingsSheet(
         show = bindingsSheetVisible,

@@ -38,6 +38,7 @@ import com.suanran.dreambox.runtime.service.records.ImportedDao
 import com.suanran.dreambox.runtime.service.root.EbpfOverride
 import com.suanran.dreambox.runtime.service.root.RootTunConfigFactory
 import com.suanran.dreambox.runtime.service.session.AppBindingOverride
+import com.suanran.dreambox.runtime.service.session.ChainGroupOverride
 import com.suanran.dreambox.runtime.service.session.DelayTuningOverride
 import com.suanran.dreambox.runtime.service.session.ExternalControllerOverride
 import com.suanran.dreambox.runtime.service.session.GlobalUaOverride
@@ -72,6 +73,7 @@ class SessionRuntimeSpecFactory(
             listOf(delayTuningOverrideSpec(profileDir)) + userOverrides + GlobalUaOverride.materialize(profileDir) +
                 listOfNotNull(
                     NodeFilterOverride.materialize(profileDir),
+                    ChainGroupOverride.materialize(context.filesDir, profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                     TempRuleOverride.materialize(context.filesDir, profileDir),
                     ExternalControllerOverride.materialize(profileDir),
@@ -117,6 +119,7 @@ class SessionRuntimeSpecFactory(
             listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides + GlobalUaOverride.materialize(profileDir) +
                 listOfNotNull(
                     NodeFilterOverride.materialize(profileDir),
+                    ChainGroupOverride.materialize(context.filesDir, profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                     TempRuleOverride.materialize(context.filesDir, profileDir),
                     ExternalControllerOverride.materialize(profileDir),
@@ -178,6 +181,7 @@ class SessionRuntimeSpecFactory(
             listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides +
                 listOfNotNull(
                     NodeFilterOverride.materialize(profileDir),
+                    ChainGroupOverride.materialize(context.filesDir, profileDir),
                     AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
                     TempRuleOverride.materialize(context.filesDir, profileDir),
                     ExternalControllerOverride.materialize(profileDir),

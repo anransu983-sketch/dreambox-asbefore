@@ -43,6 +43,9 @@ import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
 import com.suanran.dreambox.core.model.proxy.ProxySortMode
 import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.core.util.AppBindingStore
+import com.suanran.dreambox.core.util.ChainGroup
+import com.suanran.dreambox.core.util.ChainGroupLogic
+import com.suanran.dreambox.core.util.ChainGroupStore
 import com.suanran.dreambox.core.util.EnvironmentProbe
 import com.suanran.dreambox.core.util.NodeVisibility
 import com.suanran.dreambox.core.util.NodeVisibilityStore
@@ -180,6 +183,10 @@ class ProxyViewModel(
     /** 应用隔离绑定（全局存储，见 AppBindingStore）：绑定的应用只走指定节点，节点不在或不通就断网。 */
     private val _appBindings = MutableStateFlow<List<AppBinding>>(emptyList())
     val appBindings: StateFlow<List<AppBinding>> = _appBindings.asStateFlow()
+
+    /** 链式组定义（全局存储，见 ChainGroupStore）：入口→出口 dialer-proxy，手动 select 不漂移。 */
+    private val _chainGroups = MutableStateFlow<List<ChainGroup>>(emptyList())
+    val chainGroups: StateFlow<List<ChainGroup>> = _chainGroups.asStateFlow()
 
     /** 触发时强停绑定应用（需 Shizuku，默认关）。 */
     private val _appBindingForceStopOnTrip = MutableStateFlow(false)
@@ -683,6 +690,7 @@ class ProxyViewModel(
                 .collect { reloadNodeVisibility() }
         }
         viewModelScope.launch { reloadAppBindings() }
+        viewModelScope.launch { reloadChainGroups() }
     }
 
     val sortedProxyGroups: StateFlow<List<ProxyGroupInfo>> =
@@ -1283,6 +1291,82 @@ class ProxyViewModel(
      * 接入控制排除不了它，因此不再有「接入控制让隔离失效」的提醒。
      */
     fun bindingBypassWarning(packageName: String): String? = null
+
+    private suspend fun reloadChainGroups() {
+        _chainGroups.value =
+            withContext(Dispatchers.IO) { ChainGroupStore.load(appContext.filesDir) }
+    }
+
+    /**
+     * 一键建链式组：校验不过返回原因文案（界面原样显示），成功返回 null。
+     * 同名冲突自动改名（与现有节点/组/链式组都不撞），改名结果在成功提示里写明。
+     */
+    fun createChainGroup(
+        desiredName: String,
+        entryName: String,
+        exitName: String,
+        candidates: List<ChainGroupLogic.Candidate>,
+        takenNames: Set<String>,
+    ): String? {
+        val existing = _chainGroups.value
+        ChainGroupLogic.validate(desiredName, entryName, exitName, candidates, existing)
+            ?.let { return it }
+        val taken = takenNames + existing.flatMap { listOf(it.name, it.chainProxyName) }
+        val name = ChainGroupLogic.uniqueName(desiredName, taken)
+        val chain = ChainGroup(
+            id = "chain-" + System.currentTimeMillis().toString(36),
+            name = name,
+            entryName = entryName,
+            exitName = exitName,
+            enabled = true,
+            createdAt = System.currentTimeMillis(),
+        )
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                val next = ChainGroupStore.load(appContext.filesDir) + chain
+                ChainGroupStore.save(appContext.filesDir, next)
+                ChainGroupStore.load(appContext.filesDir)
+            }
+            _chainGroups.value = updated
+            networkSettingsController.requestRestartIfRunning()
+            showMessage(
+                if (name == desiredName.trim()) {
+                    "链式组「$name」已创建，去代理页选它里面的链式节点"
+                } else {
+                    "名字冲突，已自动改名为「$name」并创建"
+                },
+            )
+        }
+        return null
+    }
+
+    fun deleteChainGroup(id: String) {
+        viewModelScope.launch {
+            val name = _chainGroups.value.firstOrNull { it.id == id }?.name
+            val updated = withContext(Dispatchers.IO) {
+                val next = ChainGroupStore.load(appContext.filesDir).filter { it.id != id }
+                ChainGroupStore.save(appContext.filesDir, next)
+                ChainGroupStore.load(appContext.filesDir)
+            }
+            _chainGroups.value = updated
+            networkSettingsController.requestRestartIfRunning()
+            if (name != null) showMessage("链式组「$name」已删除，注入同步移除")
+        }
+    }
+
+    fun setChainGroupEnabled(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                val next = ChainGroupStore.load(appContext.filesDir).map {
+                    if (it.id == id) it.copy(enabled = enabled) else it
+                }
+                ChainGroupStore.save(appContext.filesDir, next)
+                ChainGroupStore.load(appContext.filesDir)
+            }
+            _chainGroups.value = updated
+            networkSettingsController.requestRestartIfRunning()
+        }
+    }
 
     private suspend fun reloadAppBindings() {
         _appBindings.value =
