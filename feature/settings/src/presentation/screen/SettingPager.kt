@@ -309,14 +309,40 @@ fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
     val visibleModules =
         modules.distinctBy { it.key }.filter { it.key !in hiddenKeys && it.key !in movedToTools }
 
+    // 按参考图分节：应用设置 / 网络与高级 / 系统与关于，条目仍是真实路由，不凑数。
+    val sections = listOf(
+        "应用设置" to listOf("app"),
+        "网络与高级" to listOf("network"),
+        "系统与关于" to listOf("log", "about"),
+    )
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        visibleModules.forEach { module ->
-            AnimeModuleCard(
-                module = module,
-                isDragging = false,
-                onClick = { module.route?.let { onOpen(it) } },
-            )
+        sections.forEach { (title, keys) ->
+            val sectionModules = visibleModules.filter { it.key in keys }
+            if (sectionModules.isNotEmpty()) {
+                Text(
+                    text = title,
+                    style = MiuixTheme.textStyles.title4,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+                sectionModules.forEach { module ->
+                    AnimeModuleCard(
+                        module = module,
+                        isDragging = false,
+                        onClick = { module.route?.let { onOpen(it) } },
+                    )
+                }
+            }
         }
+        // 分节表之外的模块（以后新增的）照常显示，不丢入口。
+        visibleModules.filter { module -> sections.none { module.key in it.second } }
+            .forEach { module ->
+                AnimeModuleCard(
+                    module = module,
+                    isDragging = false,
+                    onClick = { module.route?.let { onOpen(it) } },
+                )
+            }
     }
 }
 

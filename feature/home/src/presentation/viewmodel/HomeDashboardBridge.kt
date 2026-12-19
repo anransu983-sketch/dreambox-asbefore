@@ -115,6 +115,24 @@ object HomeDashboardBridge {
         }
     }
 
+    /**
+     * 沿选中链解析延迟：组选中的可能是另一个组（如 Proxy 选链式组、链式组选链路节点），
+     * 逐级跟 now 往下找，任一级的选中项带有效延迟就用它；全程没有测速记录才返回 null，
+     * 界面显示 --，不编数。
+     */
+    private fun resolveDelay(groups: List<ProxyGroupInfo>, start: ProxyGroupInfo): Int? {
+        val byName = groups.associateBy { it.name }
+        val visited = mutableSetOf<String>()
+        var group: ProxyGroupInfo? = start
+        while (group != null && visited.add(group.name)) {
+            val selected = group.proxies.firstOrNull { it.name == group.now }
+            val delay = selected?.delay?.takeIf { it in 1..MAX_VALID_LATENCY_MS }
+            if (delay != null) return delay
+            group = byName[group.now]
+        }
+        return null
+    }
+
     fun aggregate(
         isRunning: Boolean,
         startedAtMs: Long?,
@@ -135,7 +153,9 @@ object HomeDashboardBridge {
                     isRunning = isRunning,
                     startedAtMs = startedAtMs,
                     nowMs = nowMs,
-                    primaryDelayMs = primaryDelayMs,
+                    primaryDelayMs = primaryDelayMs?.takeIf { it in 1..MAX_VALID_LATENCY_MS }
+                        ?: groups.firstOrNull { it.name.equals("Proxy", ignoreCase = true) }
+                            ?.let { resolveDelay(groups, it) },
                     downloadBps = safeDown,
                     uploadBps = safeUp,
                     connections = connections.map {
@@ -146,12 +166,11 @@ object HomeDashboardBridge {
                         )
                     },
                     groups = groups.map { g ->
-                        val selectedProxy = g.proxies.firstOrNull { it.name == g.now }
                         NativePolicyGroupInput(
                             name = g.name,
                             groupType = g.type,
                             selected = g.now,
-                            delayMs = selectedProxy?.delay?.takeIf { it > 0 },
+                            delayMs = resolveDelay(groups, g),
                             nodeCount = g.proxies.size,
                             hidden = g.hidden,
                         )
@@ -223,17 +242,18 @@ object HomeDashboardBridge {
         } else {
             null
         }
-        val validLatency = if (isRunning && primaryDelayMs != null && primaryDelayMs in 1..MAX_VALID_LATENCY_MS) {
-            primaryDelayMs
-        } else {
+        val validLatency = if (!isRunning) {
             null
+        } else {
+            primaryDelayMs?.takeIf { it in 1..MAX_VALID_LATENCY_MS }
+                ?: groups.firstOrNull { it.name.equals("Proxy", ignoreCase = true) }
+                    ?.let { resolveDelay(groups, it) }
         }
         val shortcuts = groups
             .filter { !it.hidden && it.name.isNotBlank() }
             .take(maxShortcuts.coerceIn(1, 12))
             .map { g ->
-                val delay = g.proxies.firstOrNull { it.name == g.now }?.delay
-                    ?.takeIf { isRunning && it in 1..MAX_VALID_LATENCY_MS }
+                val delay = if (isRunning) resolveDelay(groups, g) else null
                 DashboardPolicyShortcut(
                     name = g.name,
                     groupType = g.type,

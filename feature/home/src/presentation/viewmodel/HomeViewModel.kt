@@ -197,6 +197,23 @@ class HomeViewModel(
         observeRuntimeFailures()
         syncRunModeState()
         observeProfileChanges()
+        observeSelectedNodeForExitIp()
+    }
+
+    private fun observeSelectedNodeForExitIp() {
+        viewModelScope.launch {
+            var first = true
+            selectedServerName.collect {
+                if (first) {
+                    first = false
+                    return@collect
+                }
+                if (controlState.value == HomeProxyControlState.Running) {
+                    exitIpJob?.cancel()
+                    refreshExitIp()
+                }
+            }
+        }
     }
 
     fun refreshProfiles() {
@@ -228,7 +245,11 @@ class HomeViewModel(
     private fun observeControlState() {
         viewModelScope.launch {
             controlState.collect { state ->
-                if (state != HomeProxyControlState.Running) {
+                // 仪表盘出口 IP 自动探测：连上就探一次，不用再点「点击刷新」。
+                if (state == HomeProxyControlState.Running) {
+                    refreshExitIp()
+                } else if (state == HomeProxyControlState.Idle) {
+                    clearExitIp()
                 }
                 _uiState.update {
                     it.copy(

@@ -184,6 +184,25 @@ internal fun NodeGroupCard(
                     .size(UiDp.dp36)
                     .clip(RoundedCornerShape(10.dp)),
             )
+        } else {
+            // Surge 式彩色图标方块：按组名定色，块内放组名首字（emoji 组名取其后首字）。
+            val tileColor = remember(group.name) { groupTileColor(group.name) }
+            val tileGlyph = remember(group.name) { groupTileGlyph(group.name) }
+            Box(
+                modifier = Modifier
+                    .padding(end = UiDp.dp10)
+                    .size(UiDp.dp36)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(tileColor),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = tileGlyph,
+                    style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.Bold, fontSize = 15.sp),
+                    color = Color.White,
+                    maxLines = 1,
+                )
+            }
         }
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -236,30 +255,19 @@ internal fun NodeGroupCard(
                 // 65535 是内核测速失败的哨兵值（uint16 最大），>5000 一律不算有效延迟，
                 // 否则节点明明能用却显示「最快 65535ms」。口径与 nodeLatencyLabel 一致。
                 // 面板模式不显示这一项，右侧延迟 pill 已是当前节点的延迟。
-                val fastestDelay = remember(group.proxies, panelStyle) {
-                    if (panelStyle) null
-                    else group.proxies.mapNotNull { it.delay }.filter { it in 1..5000 }.minOrNull()
-                }
-                if (fastestDelay != null && group.proxies.size > 1) {
-                    Text(
-                        text = "最快 ${fastestDelay}ms",
-                        style = MiuixTheme.textStyles.footnote1.copy(fontSize = 10.sp),
-                        color = badgeFg,
-                        modifier = Modifier.padding(start = UiDp.dp6),
-                    )
-                }
+
             }
         }
         // 面板模式：右侧显示当前节点的延迟 pill（无有效延迟时显示「未测速」）。
         // nodeLatencyLabel 是 @Composable，不能放进 remember 的计算块里，直接调。
-        if (panelStyle) {
+        run {
             val currentDelayLabel = nodeLatencyLabel(currentProxy?.delay, withUnit = true)
             val pillBg = currentDelayLabel?.second?.copy(alpha = 0.18f)
                 ?: MiuixTheme.colorScheme.onSurface.copy(alpha = 0.10f)
             val pillFg = currentDelayLabel?.second
                 ?: MiuixTheme.colorScheme.onSurfaceVariantSummary
             Text(
-                text = currentDelayLabel?.first ?: "未测速",
+                text = currentDelayLabel?.first ?: "--",
                 style = MiuixTheme.textStyles.footnote1.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
                 color = pillFg,
                 maxLines = 1,
@@ -350,3 +358,33 @@ internal fun NodeGroupCard(
         }
     }
 }
+
+private val GroupTilePalette = listOf(
+    Color(0xFF5E5CE6), Color(0xFFFF453A), Color(0xFF0A84FF), Color(0xFF30D158),
+    Color(0xFFFF9F0A), Color(0xFFBF5AF2), Color(0xFF64D2FF), Color(0xFFFF375F),
+    Color(0xFF66D4CF), Color(0xFFFF6482),
+)
+
+private fun groupTileColor(name: String): Color {
+    val lower = name.lowercase()
+    return when {
+        "proxy" in lower -> Color(0xFF5E5CE6)
+        "auto" in lower -> Color(0xFFFF453A)
+        "steam" in lower -> Color(0xFF1B2838)
+        "emby" in lower -> Color(0xFF52B54B)
+        "youtube" in lower -> Color(0xFFFF0000)
+        "telegram" in lower -> Color(0xFF229ED9)
+        "ai" in lower -> Color(0xFF10A37F)
+        "漏网" in name -> Color(0xFF0A84FF)
+        "链式" in name -> Color(0xFFFF9F0A)
+        else -> GroupTilePalette[(name.hashCode() and Int.MAX_VALUE) % GroupTilePalette.size]
+    }
+}
+
+private fun groupTileGlyph(name: String): String {
+    val cleaned = name.trim().trimStart { !it.isLetterOrDigit() && it.code < 0x2E80 }
+    val first = cleaned.firstOrNull() ?: return "P"
+    return if (first.isAsciiLetter()) first.uppercaseChar().toString() else first.toString()
+}
+
+private fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
