@@ -21,9 +21,14 @@
 
 package com.suanran.dreambox.presentation.screen
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import com.suanran.dreambox.feature.profiles.presentation.screen.MoreProfilesSection
 import com.suanran.dreambox.feature.settings.presentation.screen.MoreSettingsModulesSection
@@ -36,12 +41,11 @@ import com.suanran.dreambox.presentation.component.navigation.TopBar
 import com.suanran.dreambox.presentation.navigation.Route
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
- * 更多（底栏第 4 项，取代原来的配置/设置两页）：配置放最上面一节，点击当前配置可直接
- * 增删改切；往下是外观/应用隔离/网络/内核/关于等设置模块。两节都是不带自己 Scaffold 的
- * 内嵌版本（MoreProfilesSection / MoreSettingsModulesSection），这里只起一个外壳 + 单一
- * 可滚动列表的作用，不再是"配置页"和"设置页"两个各自独立滚动的页面。
+ * 更多（底栏第 4 项，Surge 6 式紧凑分组布局）：
+ * 统一 #F5F5F7 画布（深色跟随主题）、16dp 水平边距、顶部紧凑配置卡 + 底部单一设置分组卡。
  */
 @Composable
 fun MorePager(mainInnerPadding: PaddingValues) {
@@ -55,17 +59,20 @@ fun MorePager(mainInnerPadding: PaddingValues) {
             rootNavigator.push(route)
         }
     }
+    val isDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
+    val canvasBg = if (isDark) MiuixTheme.colorScheme.background else Color(0xFFF5F5F7)
 
     Scaffold(
         topBar = { TopBar(title = FlyTxt.Component.BottomBar.More, scrollBehavior = scrollBehavior) },
     ) { innerPadding ->
         ScreenLazyColumn(
+            modifier = Modifier.fillMaxSize().background(canvasBg),
             scrollBehavior = scrollBehavior,
             innerPadding = combinePaddingValues(innerPadding, mainInnerPadding),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            item { MoreProfilesSection() }
-            item { MoreSettingsModulesSection(onOpen = openSecondary) }
+            item(key = "more_profiles") { MoreProfilesSection() }
+            item(key = "more_settings") { MoreSettingsModulesSection(onOpen = openSecondary) }
         }
     }
 }

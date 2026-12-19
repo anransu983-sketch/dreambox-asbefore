@@ -27,7 +27,14 @@ import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -85,6 +92,44 @@ private val BocchiBlueBg = Color(0xFFE4F3FE)
 private val BocchiStar = Color(0xFFFF8FAB)
 
 @Composable
+private fun ProfileAmberSwitch(
+    checked: Boolean,
+    enabled: Boolean,
+    isDark: Boolean,
+    onClick: () -> Unit,
+) {
+    val trackOff = if (isDark) Color.White.copy(alpha = 0.14f) else Color(0xFFE5E5EA)
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) Color(0xFFF59E0B) else trackOff,
+        animationSpec = tween(200),
+        label = "profileSwitchTrack",
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 22.dp else 2.dp,
+        animationSpec = tween(200),
+        label = "profileSwitchThumb",
+    )
+    Box(
+        modifier = Modifier
+            .width(48.dp)
+            .height(28.dp)
+            .clip(CircleShape)
+            .background(trackColor.copy(alpha = if (enabled) 1f else 0.55f))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(24.dp)
+                .shadow(2.dp, CircleShape)
+                .clip(CircleShape)
+                .background(Color.White),
+        )
+    }
+}
+
+@Composable
 fun ProfileCard(
     profile: Profile,
     workDir: File,
@@ -105,7 +150,7 @@ fun ProfileCard(
 
     val colorScheme = MiuixTheme.colorScheme
 
-    val isDark = isSystemInDarkTheme()
+    val isDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
     val secondaryContainer = colorScheme.secondaryContainer.copy(alpha = opacity.strong)
     val actionIconTint =
         remember(isDark, opacity) {
@@ -136,12 +181,6 @@ fun ProfileCard(
                         color = colorScheme.onSurface,
                         maxLines = 1,
                         modifier = Modifier.weight(1f, fill = false).basicMarquee(),
-                    )
-                    Text(
-                        text = "✦",
-                        fontSize = 12.sp,
-                        color = BocchiStar,
-                        modifier = Modifier.padding(start = spacing.space4),
                     )
                 }
 
@@ -187,10 +226,11 @@ fun ProfileCard(
                 }
             }
 
-            Switch(
+            ProfileAmberSwitch(
                 checked = profile.enabled,
                 enabled = !isDownloading,
-                onCheckedChange = { onToggleEnabled(profile) },
+                isDark = isDark,
+                onClick = { onToggleEnabled(profile) },
             )
         }
 

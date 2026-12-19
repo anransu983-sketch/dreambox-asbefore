@@ -316,55 +316,23 @@ fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
     val dividerColor = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFFECECF1)
     val cardShape = RoundedCornerShape(20.dp)
 
-    // Surge 6 式分节：应用设置 / 网络与高级 / 系统与关于，每节收进一张内嵌白卡片。
-    val sections = listOf(
-        "应用设置" to listOf("app"),
-        "网络与高级" to listOf("network"),
-        "系统与关于" to listOf("log", "about"),
-    )
-    Column(
-        modifier = Modifier.padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        sections.forEach { (title, keys) ->
-            val sectionModules = visibleModules.filter { it.key in keys }
-            if (sectionModules.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = title,
-                        style = MiuixTheme.textStyles.title4,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 4.dp),
-                    )
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(cardShape)
-                            .background(cardBg)
-                            .border(1.dp, cardBorder, cardShape),
-                    ) {
-                        sectionModules.forEachIndexed { index, module ->
-                            GroupedModuleRow(
-                                module = module,
-                                onClick = { module.route?.let { onOpen(it) } },
-                            )
-                            if (index < sectionModules.lastIndex) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 62.dp)
-                                        .height(0.5.dp)
-                                        .background(dividerColor),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // 分节表之外的模块（以后新增的）照常显示，不丢入口。
-        val extraModules = visibleModules.filter { module -> sections.none { module.key in it.second } }
-        if (extraModules.isNotEmpty()) {
+    // Surge 6 式合并分组：应用 / 网络 / 日志 / 关于全部收进一张内嵌白卡片，
+    // 告别之前两个孤零零的单行卡片。
+    val orderedKeys = listOf("app", "network", "log", "about")
+    val orderedModules = orderedKeys.mapNotNull { key -> visibleModules.firstOrNull { it.key == key } } +
+        visibleModules.filter { it.key !in orderedKeys }
+
+    if (orderedModules.isNotEmpty()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "设置",
+                style = MiuixTheme.textStyles.title4,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -372,12 +340,12 @@ fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
                     .background(cardBg)
                     .border(1.dp, cardBorder, cardShape),
             ) {
-                extraModules.forEachIndexed { index, module ->
+                orderedModules.forEachIndexed { index, module ->
                     GroupedModuleRow(
                         module = module,
                         onClick = { module.route?.let { onOpen(it) } },
                     )
-                    if (index < extraModules.lastIndex) {
+                    if (index < orderedModules.lastIndex) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -844,7 +812,10 @@ private fun GroupedModuleRow(
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = if (module.badge != null) "${module.summary} · ${module.badge}" else module.summary,
-                fontSize = 12.sp,
+                style = MiuixTheme.textStyles.footnote1.copy(
+                    fontSize = 12.sp,
+                    fontFeatureSettings = "tnum",
+                ),
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -966,23 +937,26 @@ private fun MaterialModuleCard(
 
 @Composable
 private fun ModuleIcon(icon: ImageVector, key: String) {
-    val componentSizes = AppTheme.sizes
-    val radii = AppTheme.radii
-    // 图标圆底色按粉蓝绿轮换
-    val bg = when (abs(key.hashCode()) % 3) {
-        0 -> BocchiPinkBg
-        1 -> BocchiBlueBg
-        else -> Color(0xFFE3F5E9)
-    }
-    val fg = when (abs(key.hashCode()) % 3) {
-        0 -> BocchiStar
-        1 -> BocchiBlueFg
-        else -> Color(0xFF43A047)
+    // Surge 6 / ToolsPager 同款实心圆角方块图标，告别发灰浅色圆底。
+    val bg = when (key) {
+        "app" -> Color(0xFFFF375F)
+        "network" -> Color(0xFF30D158)
+        "log" -> Color(0xFF0A84FF)
+        "about" -> Color(0xFF5E5CE6)
+        "override" -> Color(0xFF5E5CE6)
+        "meta" -> Color(0xFF64D2FF)
+        "lab" -> Color(0xFFFF9F0A)
+        else -> when (abs(key.hashCode()) % 4) {
+            0 -> Color(0xFFFF375F)
+            1 -> Color(0xFF30D158)
+            2 -> Color(0xFF0A84FF)
+            else -> Color(0xFF5E5CE6)
+        }
     }
     Box(
         modifier = Modifier
-            .size(componentSizes.settingsIconContainerSize)
-            .clip(RoundedCornerShape(radii.radius16))
+            .size(36.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(bg),
         contentAlignment = Alignment.Center,
     ) {
@@ -991,14 +965,14 @@ private fun ModuleIcon(icon: ImageVector, key: String) {
             Image(
                 bitmap = customModuleIcon,
                 contentDescription = null,
-                modifier = Modifier.size(componentSizes.settingsIconContainerSize),
+                modifier = Modifier.size(36.dp),
             )
         } else {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = fg,
-                modifier = Modifier.size(componentSizes.settingsIconGlyphSize),
+                tint = Color.White,
+                modifier = Modifier.size(20.dp),
             )
         }
     }
