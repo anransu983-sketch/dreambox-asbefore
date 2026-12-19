@@ -162,6 +162,13 @@ internal fun ChainGroupsSheet(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                Text(
+                                    text = ChainGroupLogic.scopeLabel(chain, scan.profileNames),
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                             Switch(
                                 checked = chain.enabled,

@@ -83,6 +83,46 @@ object ChainGroupLogic {
     fun nodeKey(profileUuid: String, nodeName: String): String =
         "${profileUuid.trim()}|${nodeName.trim()}"
 
+    /**
+     * 作用域（1.278，真机教训：1.277 把链式组注入所有配置，香港配置
+     * 的 Proxy 里冒出与香港无关的「圣何塞→4837」链式组，用户原话
+     * 「hk快乐鸡不应该只有hk的链式吗」）：一条链式组只属于入口来源
+     * 配置 + 出口来源配置，只在这些配置里注入。入口出口同配置时只有
+     * 该配置。两侧 uuid 都空是 1.275 旧定义（不知来源配置），按旧
+     * 口径全配置解析兼容；一侧为空时作用域取另一侧。
+     */
+    fun scopeProfileUuids(chain: ChainGroup): List<String> =
+        listOf(chain.entryProfileUuid, chain.exitProfileUuid)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    /** 该链式组是否应注入 [activeProfileUuid] 配置。 */
+    fun appliesToProfile(chain: ChainGroup, activeProfileUuid: String): Boolean {
+        val scope = scopeProfileUuids(chain)
+        return scope.isEmpty() || activeProfileUuid.trim() in scope
+    }
+
+    /** 作用域配置名展示（管理抽屉标注用）：优先现存配置名，退回快照名。 */
+    fun scopeLabel(
+        chain: ChainGroup,
+        profileNames: Map<String, String> = emptyMap(),
+    ): String {
+        val sides = listOf(
+            chain.entryProfileUuid to chain.entryProfileName,
+            chain.exitProfileUuid to chain.exitProfileName,
+        )
+        val names = sides.mapNotNull { (uuid, snapshot) ->
+            val shown = profileNames[uuid.trim()] ?: snapshot.trim()
+            shown.ifBlank { null }
+        }.distinct()
+        return if (names.isEmpty()) {
+            "作用域：全部配置（旧定义）"
+        } else {
+            "作用域：${names.joinToString("、")}（只在这些配置出现）"
+        }
+    }
+
     fun isUdpExitType(type: String): Boolean =
         type.trim().lowercase().replace("-", "").replace("_", "") in
             UDP_EXIT_TYPES.map { it.replace("-", "") }

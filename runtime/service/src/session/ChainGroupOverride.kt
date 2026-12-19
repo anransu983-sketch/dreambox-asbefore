@@ -2,6 +2,7 @@ package com.suanran.dreambox.runtime.service.session
 
 import com.suanran.dreambox.core.model.OverrideSpec
 import com.suanran.dreambox.core.util.ChainGroup
+import com.suanran.dreambox.core.util.ChainGroupLogic
 import com.suanran.dreambox.core.util.ChainGroupStore
 import com.suanran.dreambox.core.util.ChainNodeCatalog
 import com.suanran.dreambox.core.util.YamlCodec
@@ -35,12 +36,19 @@ import java.io.File
  * 顺序：NodeFilterOverride 之后、AppBindingOverride 之前（应用隔离可绑
  * 链式节点，指纹含 dialer-proxy 的既有逻辑原样生效）。模块聚合覆写
  * 排在更前面，MITM 的 dreambox-mitm 节点/组不受影响。
+ *
+ * 作用域（1.278）：只注入与当前配置相关的链式组——入口来源配置 +
+ * 出口来源配置（见 ChainGroupLogic.appliesToProfile）。无关配置不生成
+ * 链式组/克隆节点、不追加引用，定义与凭据也不嵌入该配置的覆写脚本；
+ * 存量链式组按定义里的来源 uuid 自动迁移，无需用户重建。
  */
 object ChainGroupOverride {
     const val FILE_NAME = "__chain_groups__.js"
 
     fun materialize(filesDir: File, profileDir: File): OverrideSpec? {
+        val activeProfileUuid = profileDir.name
         val all = ChainGroupStore.load(filesDir)
+            .filter { ChainGroupLogic.appliesToProfile(it, activeProfileUuid) }
         val chains = all.filter { it.enabled }
         val disabledNames = all.filter { !it.enabled }.map { it.name }
         if (chains.isEmpty() && disabledNames.isEmpty()) return null

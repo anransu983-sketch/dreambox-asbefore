@@ -199,5 +199,106 @@ const crossChain = { ...base,
   check("删除后重新编译 Proxy 无链式",
     !fresh["proxy-groups"].find((g) => g.name === "Proxy")?.proxies?.includes(base.name));
 }
+// 13) 作用域（1.278 真机缺陷：香港配置 Proxy 里冒出圣何塞链式组）
+// Kotlin materialize 按 appliesToProfile 过滤后再生成脚本；这里镜像
+// 同一口径（scope=入口+出口来源 uuid，空 scope=旧定义全配置）模拟
+// 三配置注入，并用源码断言钉住 Kotlin 过滤行。
+{
+  const us = { name: "🇺🇸 美西4837", type: "vless", server: "us.example", port: 8691, uuid: "u-us" };
+  const mkChain = (name, entryName, exitName, scope, entry, exit) => ({
+    name, proxyName: `链路·${exitName}`, entryDirectName: `入口直连·${entryName}`,
+    exitDirectName: `出口直连·${exitName}`,
+    legacyNames: [`${name}·链路`, `${name}·入口直连`, `${name}·出口直连`],
+    entryKey: scope[0] + "|" + entryName, exitKey: scope[1] + "|" + exitName,
+    scope, entry, exit,
+  });
+  const hkChainInHk = mkChain("链式·hk-v6快乐→美西4837", hk.name, us.name,
+    ["hk-uuid", "us-uuid"],
+    { mode: "current", name: hk.name, def: null },
+    { mode: "clone", name: us.name, def: us });
+  const sjChainInHk = mkChain("链式·圣何塞cn2→美西4837", sj.name, us.name,
+    ["sj-uuid", "us-uuid"],
+    { mode: "clone", name: sj.name, def: sj },
+    { mode: "clone", name: us.name, def: us });
+  const sjChainInSj = mkChain("链式·圣何塞cn2→美西4837", sj.name, us.name,
+    ["sj-uuid", "us-uuid"],
+    { mode: "current", name: sj.name, def: null },
+    { mode: "clone", name: us.name, def: us });
+  const hkChainInUs = mkChain("链式·hk-v6快乐→美西4837", hk.name, us.name,
+    ["hk-uuid", "us-uuid"],
+    { mode: "clone", name: hk.name, def: hk },
+    { mode: "current", name: us.name, def: null });
+  const sjChainInUs = mkChain("链式·圣何塞cn2→美西4837", sj.name, us.name,
+    ["sj-uuid", "us-uuid"],
+    { mode: "clone", name: sj.name, def: sj },
+    { mode: "current", name: us.name, def: null });
+  const applies = (chain, uuid) => chain.scope.length === 0 || chain.scope.includes(uuid);
+  const profile = (node) => ({ proxies: [structuredClone(node)],
+    "proxy-groups": [{ name: "Proxy", type: "select", proxies: [node.name], now: node.name }] });
+
+  // 香港配置：只注入 hk 链式，圣何塞链式零注入零引用
+  const hkChains = [hkChainInHk, sjChainInHk].filter((c) => applies(c, "hk-uuid"));
+  const hkOut = buildMain(hkChains)(profile(hk));
+  check("作用域：香港配置有 hk 链式组",
+    hkOut["proxy-groups"].some((g) => g.name === hkChainInHk.name));
+  check("作用域：香港配置无圣何塞链式组",
+    !hkOut["proxy-groups"].some((g) => g.name === sjChainInHk.name));
+  check("作用域：香港 Proxy 只引用 hk 链式",
+    JSON.stringify(hkOut["proxy-groups"].find((g) => g.name === "Proxy").proxies)
+      === JSON.stringify([hk.name, hkChainInHk.name]));
+  check("作用域：香港配置无圣何塞克隆节点",
+    !hkOut.proxies.some((p) => p.uuid === "u-sj"));
+  check("作用域：香港配置选中不变",
+    hkOut["proxy-groups"].find((g) => g.name === "Proxy").now === hk.name);
+
+  // 圣何塞配置：只注入圣何塞链式
+  const sjChains = [hkChainInHk, sjChainInSj].filter((c) => applies(c, "sj-uuid"));
+  const sjOut = buildMain(sjChains)(profile(sj));
+  check("作用域：圣何塞配置有圣何塞链式组",
+    sjOut["proxy-groups"].some((g) => g.name === sjChainInSj.name));
+  check("作用域：圣何塞配置无 hk 链式组/克隆",
+    !sjOut["proxy-groups"].some((g) => g.name === hkChainInHk.name) &&
+    !sjOut.proxies.some((p) => p.uuid === "u-hk"));
+
+  // 4837 配置：两条都相关（共同出口），都注入
+  const usChains = [hkChainInUs, sjChainInUs].filter((c) => applies(c, "us-uuid"));
+  const usOut = buildMain(usChains)(profile(us));
+  check("作用域：4837 配置两条链式都在",
+    usOut["proxy-groups"].some((g) => g.name === hkChainInUs.name) &&
+    usOut["proxy-groups"].some((g) => g.name === sjChainInUs.name));
+  check("作用域：4837 Proxy 引用两条链式",
+    [hkChainInUs.name, sjChainInUs.name].every((n) =>
+      usOut["proxy-groups"].find((g) => g.name === "Proxy").proxies.includes(n)));
+
+  // 入口出口同配置：只注入该配置
+  const sameScope = mkChain("链式·hk→hk2", hk.name, "hk2", ["hk-uuid", "hk-uuid"],
+    { mode: "current", name: hk.name, def: null },
+    { mode: "current", name: "hk2", def: null });
+  check("作用域：同配置链式不进圣何塞",
+    !applies(sameScope, "sj-uuid") && applies(sameScope, "hk-uuid"));
+
+  // 停用清理只作用于相关配置：香港配置停用 hk 链式后组与引用移除，
+  // 圣何塞链式停用名单不进香港脚本（Kotlin 同过滤），香港不受影响。
+  const hkOff = buildMain([], [hkChainInHk.name])(structuredClone(hkOut));
+  check("作用域：停用后香港组与引用移除",
+    !hkOff["proxy-groups"].some((g) => g.name === hkChainInHk.name) &&
+    !hkOff["proxy-groups"].find((g) => g.name === "Proxy").proxies.includes(hkChainInHk.name));
+
+  // Kotlin 源码口径：作用域定义 + materialize 过滤 + 抽屉标注
+  const store = readFileSync(join(root, "core/src/core/util/ChainGroupStore.kt"), "utf8");
+  const override = readFileSync(join(root,
+    "runtime/service/src/session/ChainGroupOverride.kt"), "utf8");
+  const sheet = readFileSync(join(root,
+    "feature/proxy/src/presentation/screen/ChainGroupSheets.kt"), "utf8");
+  check("作用域：scope=入口+出口来源 uuid",
+    store.includes("listOf(chain.entryProfileUuid, chain.exitProfileUuid)"));
+  check("作用域：appliesToProfile 空 scope 旧定义兼容",
+    store.includes("return scope.isEmpty() || activeProfileUuid.trim() in scope"));
+  check("作用域：materialize 按当前配置过滤",
+    override.includes("ChainGroupLogic.appliesToProfile(it, activeProfileUuid)"));
+  check("作用域：抽屉标注作用域配置名",
+    sheet.includes("ChainGroupLogic.scopeLabel(chain, scan.profileNames)") &&
+    store.includes("只在这些配置出现"));
+}
 console.log(failures === 0 ? "ALL PASS" : `${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);
