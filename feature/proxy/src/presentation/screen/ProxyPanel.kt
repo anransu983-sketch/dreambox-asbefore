@@ -54,7 +54,8 @@ import com.suanran.dreambox.presentation.theme.UiDp
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-private val PanelUploadGreen = Color(0xFF52C41A)
+private val PanelDownloadBlue = Color(0xFF3B82F6)
+private val PanelUploadPink = Color(0xFFEC4899)
 private const val PANEL_SPEED_SAMPLE_LIMIT = 24
 
 /**
@@ -72,16 +73,18 @@ internal fun PanelDashboardHeader(
     onTogglePanelMode: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(AppTheme.radii.radius12)
+    val shape = RoundedCornerShape(20.dp)
     val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
-    val downloadColor = MiuixTheme.colorScheme.primary
+    val downloadColor = if (dark) Color(0xFF60A5FA) else PanelDownloadBlue
+    val uploadColor = if (dark) Color(0xFFF472B6) else PanelUploadPink
+    val borderColor = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFFEAEAEF)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(if (dark) MiuixTheme.colorScheme.surfaceContainer else Color.White)
-            .border(1.dp, Color(0xFFFFB7C5).copy(alpha = if (dark) 0.3f else 0.5f), shape)
-            .padding(horizontal = UiDp.dp14, vertical = UiDp.dp12),
+            .border(1.dp, borderColor, shape)
+            .padding(horizontal = UiDp.dp16, vertical = UiDp.dp14),
         verticalArrangement = Arrangement.spacedBy(UiDp.dp10),
     ) {
         Row(
@@ -89,22 +92,22 @@ internal fun PanelDashboardHeader(
             horizontalArrangement = Arrangement.spacedBy(UiDp.dp12),
         ) {
             PanelSpeedCell(
-                label = "下载 Download",
+                label = "↓ 下行速率",
                 speed = trafficNow.download,
                 color = downloadColor,
                 modifier = Modifier.weight(1f),
             )
             PanelSpeedCell(
-                label = "上传 Upload",
+                label = "↑ 上行速率",
                 speed = trafficNow.upload,
-                color = PanelUploadGreen,
+                color = uploadColor,
                 modifier = Modifier.weight(1f),
             )
         }
         PanelSpeedChart(
             speedHistory = speedHistory,
             downloadColor = downloadColor,
-            uploadColor = PanelUploadGreen,
+            uploadColor = uploadColor,
             modifier = Modifier.fillMaxWidth(),
         )
         Row(
@@ -154,7 +157,11 @@ private fun PanelSpeedCell(
         ) {
             Text(
                 text = value,
-                style = MiuixTheme.textStyles.title2.copy(fontSize = 28.sp, fontWeight = FontWeight.Bold),
+                style = MiuixTheme.textStyles.title2.copy(
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum",
+                ),
                 color = color,
                 maxLines = 1,
             )

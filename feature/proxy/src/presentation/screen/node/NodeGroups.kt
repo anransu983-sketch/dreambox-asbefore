@@ -215,12 +215,6 @@ internal fun NodeGroupCard(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 Text(
-                    text = "✦",
-                    style = MiuixTheme.textStyles.footnote1.copy(fontSize = 10.sp),
-                    color = badgeFg,
-                    modifier = Modifier.padding(start = UiDp.dp2),
-                )
-                Text(
                     text = group.type,
                     style = MiuixTheme.textStyles.footnote1.copy(fontSize = 10.sp),
                     color = badgeFg,

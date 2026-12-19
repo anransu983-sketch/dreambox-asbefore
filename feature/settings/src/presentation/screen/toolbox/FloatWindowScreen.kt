@@ -126,7 +126,8 @@ fun FloatWindowScreen(navigator: Navigator) {
                         Text(
                             text = "↓ 下行速度 · ↑ 上行速度 · 当前活跃请求数\n" +
                                 "例：↓ 1.2 MB/s ↑ 34 KB/s · 17 请求\n" +
-                                "请求数是控制器里当前活跃连接数，不是今日累计。",
+                                "请求数是控制器里当前活跃连接数，不是今日累计。\n" +
+                                "注：后台浮窗服务当前仅读取 /traffic 与 /connections 计数，暂不提供“最近请求明细”模式。",
                             style = MiuixTheme.textStyles.body1,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )

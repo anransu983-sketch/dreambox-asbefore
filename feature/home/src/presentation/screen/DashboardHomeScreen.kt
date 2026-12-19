@@ -1,5 +1,6 @@
 package com.suanran.dreambox.feature.home.presentation.screen
 
+import android.content.Context
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -10,24 +11,29 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,10 +48,13 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
 import com.suanran.dreambox.core.model.tunnel.TunnelState
 import com.suanran.dreambox.core.util.format.formatBytesForDisplay
 import com.suanran.dreambox.feature.home.presentation.viewmodel.DashboardAggregateSnapshot
@@ -59,9 +68,9 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.max
 
 /**
- * Light minimalist Surge-style dashboard skeleton paired with an Egern-style dual-curve
- * real-time speed chart. Every metric is bound strictly to real runtime state; unavailable
- * values render as "--" or clean empty states with zero hardcoded/mock numbers.
+ * Surge 6-inspired minimalist dashboard paired with an Egern-style dual-curve
+ * real-time speed chart. Every metric is bound strictly to real runtime state;
+ * unavailable values render as "--" with zero hardcoded/mock numbers.
  */
 private data class DashboardPalette(
     val bg: Color,
@@ -69,6 +78,7 @@ private data class DashboardPalette(
     val cardBorder: Color,
     val segmentTrack: Color,
     val segmentSelected: Color,
+    val divider: Color,
     val textPrimary: Color,
     val textSecondary: Color,
     val textMuted: Color,
@@ -88,6 +98,50 @@ private data class DashboardPalette(
     val gridLine: Color,
 )
 
+private const val DASHBOARD_PREFS_NAME = "dreambox_dashboard_prefs"
+private const val DASHBOARD_ORDER_KEY = "card_order_v1"
+private const val DASHBOARD_HIDDEN_KEY = "card_hidden_v1"
+
+private val defaultCardOrder = listOf(
+    "connection",
+    "outbound_mode",
+    "exit_latency",
+    "realtime_speed",
+    "traffic_share",
+    "policy_shortcuts",
+)
+
+private fun cardLabel(id: String): String = when (id) {
+    "connection" -> "连接开关"
+    "outbound_mode" -> "出站模式"
+    "exit_latency" -> "出口 IP 与延迟"
+    "realtime_speed" -> "实时速率与活动"
+    "traffic_share" -> "流量占比"
+    "policy_shortcuts" -> "策略组快捷"
+    else -> id
+}
+
+private fun loadCardOrder(context: Context): List<String> {
+    val prefs = context.getSharedPreferences(DASHBOARD_PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(DASHBOARD_ORDER_KEY, null) ?: return defaultCardOrder
+    val saved = raw.split(",").filter { it in defaultCardOrder }.distinct()
+    val missing = defaultCardOrder.filter { it !in saved }
+    return saved + missing
+}
+
+private fun loadHiddenCards(context: Context): Set<String> {
+    val prefs = context.getSharedPreferences(DASHBOARD_PREFS_NAME, Context.MODE_PRIVATE)
+    return prefs.getStringSet(DASHBOARD_HIDDEN_KEY, emptySet()) ?: emptySet()
+}
+
+private fun saveCardLayout(context: Context, order: List<String>, hidden: Set<String>) {
+    context.getSharedPreferences(DASHBOARD_PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(DASHBOARD_ORDER_KEY, order.joinToString(","))
+        .putStringSet(DASHBOARD_HIDDEN_KEY, hidden)
+        .apply()
+}
+
 @Composable
 private fun rememberDashboardPalette(): DashboardPalette {
     val isDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
@@ -98,6 +152,7 @@ private fun rememberDashboardPalette(): DashboardPalette {
             cardBorder = Color.White.copy(alpha = 0.08f),
             segmentTrack = Color.White.copy(alpha = 0.07f),
             segmentSelected = Color.White.copy(alpha = 0.16f),
+            divider = Color.White.copy(alpha = 0.08f),
             textPrimary = MiuixTheme.colorScheme.onSurface,
             textSecondary = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             textMuted = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.72f),
@@ -123,6 +178,7 @@ private fun rememberDashboardPalette(): DashboardPalette {
             cardBorder = Color(0xFFEAEAEF),
             segmentTrack = Color(0xFFEEEEF3),
             segmentSelected = Color.White,
+            divider = Color(0xFFECECF1),
             textPrimary = Color(0xFF18181B),
             textSecondary = Color(0xFF52525B),
             textMuted = Color(0xFF8E8E93),
@@ -155,17 +211,33 @@ fun DashboardHomeScreen(
     exitIpInfo: ExitIpInfo?,
     exitIpLoading: Boolean,
     aggregate: DashboardAggregateSnapshot,
+    connectionCount: Int = 0,
+    totalTrafficBytes: Long = 0L,
+    proxyGroups: List<ProxyGroupInfo> = emptyList(),
     onToggleConnection: () -> Unit,
     onSelectTunnelMode: (TunnelState.Mode) -> Unit,
     onRefreshExitIp: () -> Unit,
+    onTestPrimaryDelay: () -> Unit = {},
+    onSelectNode: (String, String) -> Unit = { _, _ -> },
+    onOpenConnections: () -> Unit = {},
     onOpenProxyTab: () -> Unit,
     onOpenTraffic: () -> Unit,
     onOpenDashboardPanel: (() -> Unit)?,
 ) {
+    val context = LocalContext.current
     val palette = rememberDashboardPalette()
     val isRunning = controlState == HomeProxyControlState.Running
     val isBusy = controlState == HomeProxyControlState.Connecting ||
         controlState == HomeProxyControlState.Disconnecting
+
+    var cardOrder by remember { mutableStateOf(loadCardOrder(context)) }
+    var hiddenCards by remember { mutableStateOf(loadHiddenCards(context)) }
+    var showCustomizeDialog by remember { mutableStateOf(false) }
+    var quickSelectGroupName by remember { mutableStateOf<String?>(null) }
+
+    val visibleCardIds = remember(cardOrder, hiddenCards) {
+        cardOrder.filter { it !in hiddenCards }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -180,7 +252,7 @@ fun DashboardHomeScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Minimal header row
+        // Minimal Surge 6 header row
         item("header") {
             Row(
                 modifier = Modifier
@@ -189,7 +261,7 @@ fun DashboardHomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
                         text = "仪表盘",
                         color = palette.textPrimary,
@@ -206,7 +278,13 @@ fun DashboardHomeScreen(
                         )
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HeaderPillBadge(
+                        label = "自定义",
+                        bg = palette.segmentTrack,
+                        fg = palette.textSecondary,
+                        onClick = { showCustomizeDialog = true },
+                    )
                     if (onOpenDashboardPanel != null) {
                         HeaderPillBadge(
                             label = "面板",
@@ -225,69 +303,106 @@ fun DashboardHomeScreen(
             }
         }
 
-        // 1. 连接开关 (Connection Toggle, Active Node, Uptime)
-        item("connection") {
-            ConnectionCard(
-                palette = palette,
-                isRunning = isRunning,
-                isBusy = isBusy,
-                statusText = statusText,
-                activeNodeName = if (isRunning) activeNodeName else null,
-                uptimeText = aggregate.uptimeHms,
-                onToggle = onToggleConnection,
-            )
+        visibleCardIds.forEach { cardId ->
+            when (cardId) {
+                "connection" -> item("connection") {
+                    ConnectionCard(
+                        palette = palette,
+                        isRunning = isRunning,
+                        isBusy = isBusy,
+                        statusText = statusText,
+                        activeNodeName = if (isRunning) activeNodeName else null,
+                        uptimeText = aggregate.uptimeHms,
+                        onToggle = onToggleConnection,
+                    )
+                }
+                "outbound_mode" -> item("outbound_mode") {
+                    OutboundModeCard(
+                        palette = palette,
+                        currentMode = tunnelMode,
+                        onSelect = onSelectTunnelMode,
+                    )
+                }
+                "exit_latency" -> item("exit_latency") {
+                    ExitIpLatencyCard(
+                        palette = palette,
+                        isRunning = isRunning,
+                        exitIpInfo = if (isRunning) exitIpInfo else null,
+                        isLoading = exitIpLoading,
+                        latencyMs = aggregate.latencyMs,
+                        onRefresh = onRefreshExitIp,
+                        onTestDelay = onTestPrimaryDelay,
+                    )
+                }
+                "realtime_speed" -> item("realtime_speed") {
+                    RealtimeSpeedCard(
+                        palette = palette,
+                        isRunning = isRunning,
+                        samples = aggregate.speed.samples,
+                        currentDownloadBps = aggregate.speed.currentDownloadBps,
+                        currentUploadBps = aggregate.speed.currentUploadBps,
+                        peakBps = aggregate.speed.peakBps,
+                        connectionCount = connectionCount,
+                        totalTrafficBytes = totalTrafficBytes,
+                        onOpenConnections = onOpenConnections,
+                    )
+                }
+                "traffic_share" -> item("traffic_share") {
+                    TrafficShareCard(
+                        palette = palette,
+                        share = aggregate.trafficShare,
+                        onClick = onOpenTraffic,
+                    )
+                }
+                "policy_shortcuts" -> item("policy_shortcuts") {
+                    PolicyGroupShortcutsCard(
+                        palette = palette,
+                        shortcuts = aggregate.shortcuts,
+                        onGroupClick = { groupName ->
+                            val hasGroup = proxyGroups.any { it.name == groupName }
+                            if (hasGroup) {
+                                quickSelectGroupName = groupName
+                            } else {
+                                onOpenProxyTab()
+                            }
+                        },
+                        onOpenProxyTab = onOpenProxyTab,
+                    )
+                }
+            }
         }
+    }
 
-        // 2. 出站模式三段 (Rule / Global / Direct)
-        item("outbound_mode") {
-            OutboundModeCard(
-                palette = palette,
-                currentMode = tunnelMode,
-                onSelect = onSelectTunnelMode,
-            )
-        }
+    if (showCustomizeDialog) {
+        CustomizeDashboardDialog(
+            palette = palette,
+            order = cardOrder,
+            hidden = hiddenCards,
+            onDismiss = { showCustomizeDialog = false },
+            onSave = { newOrder, newHidden ->
+                cardOrder = newOrder
+                hiddenCards = newHidden
+                saveCardLayout(context, newOrder, newHidden)
+                showCustomizeDialog = false
+            },
+        )
+    }
 
-        // 3. 出口 IP / 延迟 (Exit IP & Region + Latency ms)
-        item("exit_latency") {
-            ExitIpLatencyCard(
-                palette = palette,
-                isRunning = isRunning,
-                exitIpInfo = if (isRunning) exitIpInfo else null,
-                isLoading = exitIpLoading,
-                latencyMs = aggregate.latencyMs,
-                onRefresh = onRefreshExitIp,
-            )
-        }
-
-        // 4. 实时速率 (Egern-style dual-curve area chart with rolling buffer)
-        item("realtime_speed") {
-            RealtimeSpeedCard(
-                palette = palette,
-                isRunning = isRunning,
-                samples = aggregate.speed.samples,
-                currentDownloadBps = aggregate.speed.currentDownloadBps,
-                currentUploadBps = aggregate.speed.currentUploadBps,
-                peakBps = aggregate.speed.peakBps,
-            )
-        }
-
-        // 5. 流量占比 (Horizontal stacked bar: Proxy / Direct / Reject)
-        item("traffic_share") {
-            TrafficShareCard(
-                palette = palette,
-                share = aggregate.trafficShare,
-                onClick = onOpenTraffic,
-            )
-        }
-
-        // 6. 策略组快捷 (Policy group shortcut chips/cards)
-        item("policy_shortcuts") {
-            PolicyGroupShortcutsCard(
-                palette = palette,
-                shortcuts = aggregate.shortcuts,
-                onOpenProxyTab = onOpenProxyTab,
-            )
-        }
+    val targetGroup = quickSelectGroupName?.let { name -> proxyGroups.firstOrNull { it.name == name } }
+    if (targetGroup != null) {
+        QuickNodeSelectDialog(
+            palette = palette,
+            group = targetGroup,
+            onSelect = { nodeName ->
+                onSelectNode(targetGroup.name, nodeName)
+                quickSelectGroupName = null
+            },
+            onOpenFullProxy = {
+                quickSelectGroupName = null
+                onOpenProxyTab()
+            },
+            onDismiss = { quickSelectGroupName = null },
+        )
     }
 }
 
@@ -324,7 +439,7 @@ private fun HeaderPillBadge(
             .clip(RoundedCornerShape(50))
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 11.dp, vertical = 6.dp),
     ) {
         Text(
             text = label,
@@ -386,9 +501,12 @@ private fun ConnectionCard(
                     ) {
                         Text(
                             text = uptimeText ?: "--",
+                            style = MiuixTheme.textStyles.footnote1.copy(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
                             color = if (isRunning) palette.amberSoftFg else palette.textMuted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
                         )
                     }
                 }
@@ -517,15 +635,16 @@ private fun ExitIpLatencyCard(
     isLoading: Boolean,
     latencyMs: Int?,
     onRefresh: () -> Unit,
+    onTestDelay: () -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Exit IP / region card
+        // Exit IP / region / ISP card
         DashboardCard(
             palette = palette,
-            modifier = Modifier.weight(1.35f),
+            modifier = Modifier.weight(1.4f),
             onClick = if (isRunning) onRefresh else null,
         ) {
             Column {
@@ -564,15 +683,22 @@ private fun ExitIpLatencyCard(
                         exitIpInfo != null -> exitIpInfo.ip
                         else -> "--"
                     },
+                    style = MiuixTheme.textStyles.body1.copy(
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
                     color = palette.textPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(modifier = Modifier.height(2.dp))
+                val subtitle = listOfNotNull(
+                    exitIpInfo?.regionLabel?.takeIf { it.isNotBlank() },
+                    exitIpInfo?.isp?.takeIf { it.isNotBlank() },
+                ).joinToString(" · ")
                 Text(
-                    text = exitIpInfo?.regionLabel?.takeIf { it.isNotBlank() } ?: if (isRunning) "点击刷新" else "--",
+                    text = subtitle.ifBlank { if (isRunning) "点击刷新" else "--" },
                     color = palette.textMuted,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -581,10 +707,11 @@ private fun ExitIpLatencyCard(
             }
         }
 
-        // Latency card
+        // Latency card (tappable to re-test primary node delay)
         DashboardCard(
             palette = palette,
-            modifier = Modifier.weight(0.95f),
+            modifier = Modifier.weight(0.9f),
+            onClick = if (isRunning) onTestDelay else null,
         ) {
             val badgeBg = when {
                 latencyMs == null -> palette.segmentTrack
@@ -609,9 +736,12 @@ private fun ExitIpLatencyCard(
                 Row(verticalAlignment = Alignment.Bottom) {
                     Text(
                         text = latencyMs?.toString() ?: "--",
+                        style = MiuixTheme.textStyles.title2.copy(
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum",
+                        ),
                         color = palette.textPrimary,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
                     )
                     if (latencyMs != null) {
                         Spacer(modifier = Modifier.width(3.dp))
@@ -624,23 +754,35 @@ private fun ExitIpLatencyCard(
                     }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(badgeBg)
-                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = when {
-                            latencyMs == null -> "--"
-                            latencyMs < 150 -> "流畅"
-                            latencyMs < 400 -> "一般"
-                            else -> "偏高"
-                        },
-                        color = badgeFg,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(badgeBg)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = when {
+                                latencyMs == null -> "--"
+                                latencyMs < 150 -> "流畅"
+                                latencyMs < 400 -> "一般"
+                                else -> "偏高"
+                            },
+                            color = badgeFg,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    if (isRunning) {
+                        Text(
+                            text = "测速",
+                            color = palette.textMuted,
+                            fontSize = 10.sp,
+                        )
+                    }
                 }
             }
         }
@@ -655,6 +797,9 @@ private fun RealtimeSpeedCard(
     currentDownloadBps: Long,
     currentUploadBps: Long,
     peakBps: Long,
+    connectionCount: Int,
+    totalTrafficBytes: Long,
+    onOpenConnections: () -> Unit,
 ) {
     DashboardCard(palette = palette) {
         Column {
@@ -671,8 +816,11 @@ private fun RealtimeSpeedCard(
                 )
                 Text(
                     text = if (isRunning && peakBps > 0) "峰值 ${formatRate(peakBps)}" else "--",
+                    style = MiuixTheme.textStyles.footnote1.copy(
+                        fontSize = 11.sp,
+                        fontFeatureSettings = "tnum",
+                    ),
                     color = palette.textMuted,
-                    fontSize = 11.sp,
                 )
             }
             Spacer(modifier = Modifier.height(10.dp))
@@ -705,9 +853,90 @@ private fun RealtimeSpeedCard(
                 emptyTextColor = palette.textMuted,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(112.dp),
+                    .height(108.dp),
             )
+            Spacer(modifier = Modifier.height(12.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(palette.divider),
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            // Surge 6 3-column live summary strip (strictly real connectionSnapshot data)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenConnections)
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LiveSummaryCell(
+                    label = "请求",
+                    value = if (isRunning) connectionCount.toString() else "--",
+                    palette = palette,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .width(0.5.dp)
+                        .height(22.dp)
+                        .background(palette.divider),
+                )
+                LiveSummaryCell(
+                    label = "流量",
+                    value = if (isRunning && totalTrafficBytes > 0L) formatTotalBytes(totalTrafficBytes) else "--",
+                    palette = palette,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .width(0.5.dp)
+                        .height(22.dp)
+                        .background(palette.divider),
+                )
+                LiveSummaryCell(
+                    label = "连接",
+                    value = if (isRunning) "$connectionCount 活跃" else "--",
+                    palette = palette,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun LiveSummaryCell(
+    label: String,
+    value: String,
+    palette: DashboardPalette,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = label,
+            color = palette.textMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = value,
+            style = MiuixTheme.textStyles.body1.copy(
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = palette.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -728,7 +957,16 @@ private fun SpeedStatPill(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(text = label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-        Text(text = value, color = fg, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(
+            text = value,
+            style = MiuixTheme.textStyles.footnote1.copy(
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = fg,
+            maxLines = 1,
+        )
     }
 }
 
@@ -747,7 +985,6 @@ private fun EgernDualCurveChart(
             val w = size.width
             val h = size.height
             val dashEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
-            // Subtle horizontal guide lines
             for (frac in listOf(0.25f, 0.5f, 0.75f)) {
                 drawLine(
                     color = gridColor,
@@ -841,8 +1078,11 @@ private fun TrafficShareCard(
                 )
                 Text(
                     text = if (share.hasData) formatTotalBytes(share.totalBytes) else "--",
+                    style = MiuixTheme.textStyles.footnote1.copy(
+                        fontSize = 11.sp,
+                        fontFeatureSettings = "tnum",
+                    ),
                     color = palette.textMuted,
-                    fontSize = 11.sp,
                 )
             }
             Spacer(modifier = Modifier.height(10.dp))
@@ -859,8 +1099,8 @@ private fun TrafficShareCard(
                 )
                 if (!share.hasData) return@Canvas
                 var x = 0f
-                val proxyW = (size.width * share.proxyRatio.toFloat()).coerceAtLeast(0f)
-                val directW = (size.width * share.directRatio.toFloat()).coerceAtLeast(0f)
+                val proxyW = (size.width * share.proxyRatio.toFloat()).coerceIn(0f, size.width)
+                val directW = (size.width * share.directRatio.toFloat()).coerceIn(0f, (size.width - x - proxyW).coerceAtLeast(0f))
                 val rejectW = (size.width * share.rejectRatio.toFloat()).coerceAtLeast(0f)
                 if (proxyW > 0f) {
                     drawRect(palette.blue, Offset(x, 0f), Size(proxyW, size.height))
@@ -871,7 +1111,10 @@ private fun TrafficShareCard(
                     x += directW
                 }
                 if (rejectW > 0f) {
-                    drawRect(palette.pink, Offset(x, 0f), Size((size.width - x).coerceAtLeast(rejectW), size.height))
+                    val clampedW = rejectW.coerceIn(0f, (size.width - x).coerceAtLeast(0f))
+                    if (clampedW > 0f) {
+                        drawRect(palette.pink, Offset(x, 0f), Size(clampedW, size.height))
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))
@@ -911,15 +1154,23 @@ private fun ShareLegendItem(
 ) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
-        Text(text = "$label $pctText", color = textColor, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Text(
+            text = "$label $pctText",
+            style = MiuixTheme.textStyles.footnote1.copy(
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                fontFeatureSettings = "tnum",
+            ),
+            color = textColor,
+        )
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PolicyGroupShortcutsCard(
     palette: DashboardPalette,
     shortcuts: List<DashboardPolicyShortcut>,
+    onGroupClick: (String) -> Unit,
     onOpenProxyTab: () -> Unit,
 ) {
     DashboardCard(palette = palette) {
@@ -951,68 +1202,359 @@ private fun PolicyGroupShortcutsCard(
                     fontSize = 13.sp,
                 )
             } else {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    shortcuts.forEach { group ->
-                        val delayLabel = group.delayMs?.let { "${it} ms" } ?: "--"
-                        val delayBg = when {
-                            group.delayMs == null -> palette.segmentTrack
-                            group.delayMs < 150 -> palette.greenSoftBg
-                            group.delayMs < 400 -> palette.amberSoftBg
-                            else -> palette.pinkSoftBg
-                        }
-                        val delayFg = when {
-                            group.delayMs == null -> palette.textMuted
-                            group.delayMs < 150 -> palette.greenSoftFg
-                            group.delayMs < 400 -> palette.amberSoftFg
-                            else -> palette.pinkSoftFg
-                        }
-                        Column(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(palette.segmentTrack.copy(alpha = 0.65f))
-                                .clickable(onClick = onOpenProxyTab)
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                // Balanced 2-column Surge 6 grid
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    shortcuts.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            pair.forEach { group ->
+                                PolicyShortcutCell(
+                                    palette = palette,
+                                    group = group,
+                                    onClick = { onGroupClick(group.name) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (pair.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PolicyShortcutCell(
+    palette: DashboardPalette,
+    group: DashboardPolicyShortcut,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val delayLabel = group.delayMs?.let { "${it}ms" } ?: "--"
+    val delayBg = when {
+        group.delayMs == null -> palette.segmentTrack
+        group.delayMs < 150 -> palette.greenSoftBg
+        group.delayMs < 400 -> palette.amberSoftBg
+        else -> palette.pinkSoftBg
+    }
+    val delayFg = when {
+        group.delayMs == null -> palette.textMuted
+        group.delayMs < 150 -> palette.greenSoftFg
+        group.delayMs < 400 -> palette.amberSoftFg
+        else -> palette.pinkSoftFg
+    }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.segmentTrack.copy(alpha = 0.65f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = group.name,
+                color = palette.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 6.dp),
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(delayBg)
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+            ) {
+                Text(
+                    text = delayLabel,
+                    style = MiuixTheme.textStyles.footnote1.copy(
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = delayFg,
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = group.selected.ifBlank { "--" },
+            color = palette.textSecondary,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun QuickNodeSelectDialog(
+    palette: DashboardPalette,
+    group: ProxyGroupInfo,
+    onSelect: (String) -> Unit,
+    onOpenFullProxy: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val shape = RoundedCornerShape(22.dp)
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(palette.card)
+                .border(1.dp, palette.cardBorder, shape)
+                .padding(16.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = group.name,
+                        color = palette.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${group.type} · ${group.proxies.size} 个节点",
+                        color = palette.textMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Text(
+                    text = "在代理页查看",
+                    color = palette.blueSoftFg,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.clickable(onClick = onOpenFullProxy),
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(group.proxies.chunked(2)) { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        pair.forEach { proxy ->
+                            val isSelected = proxy.name == group.now
+                            val delay = proxy.delay
+                            val delayLabel = when {
+                                delay == null || delay == 0 -> "--"
+                                delay < 0 -> "失效"
+                                else -> "${delay}ms"
+                            }
+                            val delayColor = when {
+                                delay == null || delay == 0 -> palette.textMuted
+                                delay < 0 -> palette.pinkSoftFg
+                                delay < 150 -> palette.greenSoftFg
+                                delay < 400 -> palette.amberSoftFg
+                                else -> palette.pinkSoftFg
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isSelected) palette.blueSoftBg else palette.segmentTrack.copy(alpha = 0.65f))
+                                    .clickable { onSelect(proxy.name) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
                             ) {
                                 Text(
-                                    text = group.name,
-                                    color = palette.textPrimary,
+                                    text = proxy.name,
+                                    color = if (isSelected) palette.blueSoftFg else palette.textPrimary,
                                     fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(delayBg)
-                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        text = delayLabel,
-                                        color = delayFg,
+                                        text = proxy.type,
+                                        color = palette.textMuted,
                                         fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        text = delayLabel,
+                                        style = MiuixTheme.textStyles.footnote1.copy(
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = delayColor,
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.height(2.dp))
+                        }
+                        if (pair.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.segmentTrack)
+                    .clickable(onClick = onDismiss)
+                    .padding(vertical = 9.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = "关闭", color = palette.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomizeDashboardDialog(
+    palette: DashboardPalette,
+    order: List<String>,
+    hidden: Set<String>,
+    onDismiss: () -> Unit,
+    onSave: (List<String>, Set<String>) -> Unit,
+) {
+    var draftOrder by remember(order) { mutableStateOf(order) }
+    var draftHidden by remember(hidden) { mutableStateOf(hidden) }
+    val shape = RoundedCornerShape(22.dp)
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(palette.card)
+                .border(1.dp, palette.cardBorder, shape)
+                .padding(16.dp),
+        ) {
+            Text(
+                text = "自定义首页",
+                color = palette.textPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "切换卡片显示或调整顺序",
+                color = palette.textMuted,
+                fontSize = 12.sp,
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                draftOrder.forEachIndexed { index, id ->
+                    val isVisible = id !in draftHidden
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.segmentTrack.copy(alpha = 0.6f))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = cardLabel(id),
+                            color = if (isVisible) palette.textPrimary else palette.textMuted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "↑",
+                            color = if (index > 0) palette.textSecondary else palette.textMuted.copy(alpha = 0.3f),
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .clickable(enabled = index > 0) {
+                                    val mutable = draftOrder.toMutableList()
+                                    val item = mutable.removeAt(index)
+                                    mutable.add(index - 1, item)
+                                    draftOrder = mutable
+                                }
+                                .padding(horizontal = 8.dp),
+                        )
+                        Text(
+                            text = "↓",
+                            color = if (index < draftOrder.lastIndex) palette.textSecondary else palette.textMuted.copy(alpha = 0.3f),
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .clickable(enabled = index < draftOrder.lastIndex) {
+                                    val mutable = draftOrder.toMutableList()
+                                    val item = mutable.removeAt(index)
+                                    mutable.add(index + 1, item)
+                                    draftOrder = mutable
+                                }
+                                .padding(horizontal = 8.dp),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isVisible) palette.blueSoftBg else palette.segmentTrack)
+                                .clickable {
+                                    draftHidden = if (isVisible) draftHidden + id else draftHidden - id
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
                             Text(
-                                text = group.selected.ifBlank { "--" },
-                                color = palette.textSecondary,
+                                text = if (isVisible) "显示" else "隐藏",
+                                color = if (isVisible) palette.blueSoftFg else palette.textMuted,
                                 fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
                     }
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.segmentTrack)
+                        .clickable(onClick = onDismiss)
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = "取消", color = palette.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.amber)
+                        .clickable { onSave(draftOrder, draftHidden) }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = "保存", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

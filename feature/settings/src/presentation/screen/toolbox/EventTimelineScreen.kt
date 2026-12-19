@@ -1,7 +1,10 @@
 package com.suanran.dreambox.feature.settings.presentation.screen.toolbox
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -9,6 +12,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -18,6 +23,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -32,6 +38,7 @@ import com.suanran.dreambox.presentation.component.navigation.TopBar
 import com.suanran.dreambox.presentation.navigation.Navigator
 import com.suanran.dreambox.presentation.theme.AppTheme
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -42,14 +49,20 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+private val timelineCategories = listOf(
+    "all" to "全部",
+    "start_stop" to "启停",
+    "node" to "节点",
+    "config" to "配置",
+    "network" to "网络",
+    "isolation" to "熔断",
+    "rule" to "规则",
+    "other" to "其他",
+)
+
 /**
- * 事件时间线（1.251，真实现）：启停、切节点、切配置、隔离熔断、网络切换、
- * 临时规则按时间记成一条线，出问题不用翻原始日志猜。
- *
- * 记点位置：SessionRuntime（启停/隔离熔断）、ClashGateway（用户点选切节点）、
- * ServiceNetworkObserver（网络/DNS 切换）、临时规则页（增删规则）。
- * 切配置会走一次启动，记为「启动代理 + 配置名」。订阅更新失败暂未接入：
- * 订阅更新没有统一入口，本版不编造记录。
+ * 事件时间线（1.251，真实现；1.283 新增日期分组与分类筛选）：
+ * 启停、切节点、切配置、隔离熔断、网络切换、临时规则按时间记成一条线。
  */
 @Composable
 fun EventTimelineScreen(navigator: Navigator) {
@@ -59,10 +72,23 @@ fun EventTimelineScreen(navigator: Navigator) {
     val scope = rememberCoroutineScope()
 
     var events by remember { mutableStateOf<List<ToolboxEvents.Event>>(emptyList()) }
+    var selectedCategory by remember { mutableStateOf("all") }
     var tick by remember { mutableStateOf(0) }
 
     LaunchedEffect(tick) {
         events = withContext(Dispatchers.IO) { ToolboxEvents.list(context) }
+    }
+
+    val filteredEvents = remember(events, selectedCategory) {
+        when (selectedCategory) {
+            "all" -> events
+            "other" -> events.filter { it.kind !in setOf("start_stop", "node", "config", "network", "isolation", "rule") }
+            else -> events.filter { it.kind == selectedCategory }
+        }
+    }
+
+    val groupedByDate = remember(filteredEvents) {
+        filteredEvents.groupBy { dateGroupLabel(it.timeMillis) }.entries.toList()
     }
 
     Scaffold(
@@ -80,13 +106,13 @@ fun EventTimelineScreen(navigator: Navigator) {
             innerPadding = combinePaddingValues(innerPadding, mainLikePadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item {
+            item(key = "timeline_header") {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "最近 ${events.size} 条，最多留 500 条" +
+                        text = "显示 ${filteredEvents.size} / ${events.size} 条" +
                             events.count { it.kind == "network" }.let { n -> if (n > 0) " · 网络切换 $n 次" else "" },
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -112,74 +138,144 @@ fun EventTimelineScreen(navigator: Navigator) {
                     )
                 }
             }
-            if (events.isEmpty()) {
-                item {
+            item(key = "timeline_chips") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    timelineCategories.forEach { (key, label) ->
+                        val active = selectedCategory == key
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    if (active) {
+                                        MiuixTheme.colorScheme.primary
+                                    } else {
+                                        MiuixTheme.colorScheme.surfaceContainer
+                                    },
+                                )
+                                .clickable { selectedCategory = key }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) {
+                                    MiuixTheme.colorScheme.onPrimary
+                                } else {
+                                    MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            if (filteredEvents.isEmpty()) {
+                item(key = "timeline_empty") {
                     Text(
-                        text = "暂无事件。启停、切节点、切配置、隔离熔断、网络切换发生后会记在这里。",
+                        text = if (events.isEmpty()) {
+                            "暂无事件。启停、切节点、切配置、隔离熔断、网络切换发生后会记在这里。"
+                        } else {
+                            "当前分类下暂无事件。"
+                        },
                         style = MiuixTheme.textStyles.body1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
             }
-            items(events.size) { index ->
-                val event = events[index]
-                BocchiCard {
-                    Column(
-                        modifier = Modifier.fillMaxWidth()
-                            .padding(horizontal = spacing.space16, vertical = spacing.space12),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = kindLabel(event.kind),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MiuixTheme.colorScheme.primary,
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = formatTime(event.timeMillis),
-                                fontSize = 12.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = event.title,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MiuixTheme.colorScheme.onSurface,
-                        )
-                        if (event.detail.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = event.detail,
-                                fontSize = 12.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            )
-                        }
-                        // 1.254：网络事件多一行“该状态持续多久”（到下一条更新的网络事件为止，
-                        // 没有下一条就是持续至今）——Surge Wi-Fi 时间轴“关了多久”的对等写法。
-                        if (event.kind == "network") {
-                            val newerNetwork = events.subList(0, index)
-                                .firstOrNull { it.kind == "network" }
-                            val durationText = if (newerNetwork != null) {
-                                "该状态持续 ${formatDuration(newerNetwork.timeMillis - event.timeMillis)}"
-                            } else {
-                                "该状态持续至今"
+            groupedByDate.forEach { (dayLabel, dayEvents) ->
+                item(key = "day_$dayLabel") {
+                    Text(
+                        text = dayLabel,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp),
+                    )
+                }
+                items(dayEvents.size) { idx ->
+                    val event = dayEvents[idx]
+                    val globalIndex = events.indexOf(event)
+                    BocchiCard {
+                        Column(
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(horizontal = spacing.space16, vertical = spacing.space12),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = kindLabel(event.kind),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = formatTime(event.timeMillis),
+                                    style = MiuixTheme.textStyles.footnote1.copy(
+                                        fontSize = 12.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
                             }
-                            Spacer(modifier = Modifier.height(2.dp))
+                            Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = durationText,
-                                fontSize = 12.sp,
-                                color = MiuixTheme.colorScheme.primary,
+                                text = event.title,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onSurface,
                             )
+                            if (event.detail.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = event.detail,
+                                    fontSize = 12.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
+                            }
+                            if (event.kind == "network" && globalIndex >= 0) {
+                                val newerNetwork = events.subList(0, globalIndex)
+                                    .firstOrNull { it.kind == "network" }
+                                val durationText = if (newerNetwork != null) {
+                                    "该状态持续 ${formatDuration(newerNetwork.timeMillis - event.timeMillis)}"
+                                } else {
+                                    "该状态持续至今"
+                                }
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = durationText,
+                                    fontSize = 12.sp,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+private fun dateGroupLabel(timeMillis: Long): String {
+    val target = Calendar.getInstance().apply { timeInMillis = timeMillis }
+    val today = Calendar.getInstance()
+    val sameYear = target.get(Calendar.YEAR) == today.get(Calendar.YEAR)
+    if (sameYear && target.get(Calendar.DAY_OF_YEAR) == today.get(Calendar.DAY_OF_YEAR)) {
+        return "今天"
+    }
+    today.add(Calendar.DAY_OF_YEAR, -1)
+    if (target.get(Calendar.YEAR) == today.get(Calendar.YEAR) &&
+        target.get(Calendar.DAY_OF_YEAR) == today.get(Calendar.DAY_OF_YEAR)
+    ) {
+        return "昨天"
+    }
+    return SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(timeMillis))
 }
 
 private fun kindLabel(kind: String): String = when (kind) {
@@ -195,7 +291,7 @@ private fun kindLabel(kind: String): String = when (kind) {
 }
 
 private fun formatTime(timeMillis: Long): String =
-    SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(timeMillis))
+    SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(timeMillis))
 
 /** 毫秒转“X天X小时 / X小时X分 / X分X秒 / X秒”，负数按 0 算。 */
 private fun formatDuration(millis: Long): String {

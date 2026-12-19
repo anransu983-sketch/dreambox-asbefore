@@ -59,6 +59,7 @@ data class ExitIpInfo(
     val ip: String,
     val regionLabel: String? = null,
     val countryCode: String? = null,
+    val isp: String? = null,
 )
 
 @Serializable

@@ -91,6 +91,7 @@ import com.suanran.dreambox.presentation.icon.flycat.ScrollText
 import com.suanran.dreambox.presentation.icon.flycat.Search
 import com.suanran.dreambox.presentation.icon.flycat.Settings2
 import com.suanran.dreambox.presentation.icon.flycat.WifiCog
+import com.suanran.dreambox.presentation.icon.flycat.chevron
 import com.suanran.dreambox.presentation.navigation.Route
 import com.suanran.dreambox.presentation.theme.AppTheme
 import com.tencent.mmkv.MMKV
@@ -309,40 +310,85 @@ fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
     val visibleModules =
         modules.distinctBy { it.key }.filter { it.key !in hiddenKeys && it.key !in movedToTools }
 
-    // 按参考图分节：应用设置 / 网络与高级 / 系统与关于，条目仍是真实路由，不凑数。
+    val dark = bocchiDark()
+    val cardBg = if (dark) MiuixTheme.colorScheme.surface else Color.White
+    val cardBorder = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFFEAEAEF)
+    val dividerColor = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFFECECF1)
+    val cardShape = RoundedCornerShape(20.dp)
+
+    // Surge 6 式分节：应用设置 / 网络与高级 / 系统与关于，每节收进一张内嵌白卡片。
     val sections = listOf(
         "应用设置" to listOf("app"),
         "网络与高级" to listOf("network"),
         "系统与关于" to listOf("log", "about"),
     )
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(
+        modifier = Modifier.padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
         sections.forEach { (title, keys) ->
             val sectionModules = visibleModules.filter { it.key in keys }
             if (sectionModules.isNotEmpty()) {
-                Text(
-                    text = title,
-                    style = MiuixTheme.textStyles.title4,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                )
-                sectionModules.forEach { module ->
-                    AnimeModuleCard(
-                        module = module,
-                        isDragging = false,
-                        onClick = { module.route?.let { onOpen(it) } },
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = title,
+                        style = MiuixTheme.textStyles.title4,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 4.dp),
                     )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(cardShape)
+                            .background(cardBg)
+                            .border(1.dp, cardBorder, cardShape),
+                    ) {
+                        sectionModules.forEachIndexed { index, module ->
+                            GroupedModuleRow(
+                                module = module,
+                                onClick = { module.route?.let { onOpen(it) } },
+                            )
+                            if (index < sectionModules.lastIndex) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 62.dp)
+                                        .height(0.5.dp)
+                                        .background(dividerColor),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
         // 分节表之外的模块（以后新增的）照常显示，不丢入口。
-        visibleModules.filter { module -> sections.none { module.key in it.second } }
-            .forEach { module ->
-                AnimeModuleCard(
-                    module = module,
-                    isDragging = false,
-                    onClick = { module.route?.let { onOpen(it) } },
-                )
+        val extraModules = visibleModules.filter { module -> sections.none { module.key in it.second } }
+        if (extraModules.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(cardShape)
+                    .background(cardBg)
+                    .border(1.dp, cardBorder, cardShape),
+            ) {
+                extraModules.forEachIndexed { index, module ->
+                    GroupedModuleRow(
+                        module = module,
+                        onClick = { module.route?.let { onOpen(it) } },
+                    )
+                    if (index < extraModules.lastIndex) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 62.dp)
+                                .height(0.5.dp)
+                                .background(dividerColor),
+                        )
+                    }
+                }
             }
+        }
     }
 }
 
@@ -773,6 +819,48 @@ private val animeOnGlass = Color(0xFF4A1E2C)
 
 /** 波奇酱磁吸模块卡片：白色 + 粉/蓝细描边，小字号。 */
 @Composable
+private fun GroupedModuleRow(
+    module: SettingsModule,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ModuleIcon(icon = module.icon, key = module.key)
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = module.title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MiuixTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = if (module.badge != null) "${module.summary} · ${module.badge}" else module.summary,
+                fontSize = 12.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(modifier = Modifier.width(6.dp))
+        Icon(
+            imageVector = FlyCat.chevron,
+            contentDescription = null,
+            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.7f),
+            modifier = Modifier.size(16.dp),
+        )
+    }
+}
+
+@Composable
 private fun AnimeModuleCard(
     module: SettingsModule,
     isDragging: Boolean,
@@ -814,17 +902,11 @@ private fun AnimeModuleCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Text(
-                text = "✦",
-                fontSize = 12.sp,
-                color = BocchiPink.copy(alpha = 0.6f),
-            )
-            Spacer(modifier = Modifier.width(4.dp))
             Icon(
-                imageVector = Icons.Filled.ChevronRight,
+                imageVector = FlyCat.chevron,
                 contentDescription = null,
-                tint = bocchiSummaryColor(),
-                modifier = Modifier.size(18.dp),
+                tint = bocchiSummaryColor().copy(alpha = 0.75f),
+                modifier = Modifier.size(16.dp),
             )
         }
     }

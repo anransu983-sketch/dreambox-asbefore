@@ -313,7 +313,7 @@ class HomeViewModel(
 
     private fun fetchExitIpInfo(): ExitIpInfo? {
         return runCatching {
-            val conn = java.net.URL("https://ip-api.com/json/?fields=status,query,country,countryCode,regionName")
+            val conn = java.net.URL("https://ip-api.com/json/?fields=status,query,country,countryCode,regionName,isp,as")
                 .openConnection() as java.net.HttpURLConnection
             conn.connectTimeout = 4_000
             conn.readTimeout = 4_000
@@ -327,8 +327,16 @@ class HomeViewModel(
                 val country = obj.optString("country").trim()
                 val region = obj.optString("regionName").trim()
                 val code = obj.optString("countryCode").trim().ifBlank { null }
+                val ispRaw = obj.optString("isp").trim()
+                val asRaw = obj.optString("as").trim()
+                val ispLabel = listOf(ispRaw, asRaw.substringBefore(" ").takeIf { it.startsWith("AS") })
+                    .filterNotNull()
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .joinToString(" · ")
+                    .ifBlank { null }
                 val label = listOf(country, region).filter { it.isNotBlank() }.distinct().joinToString(" · ").ifBlank { null }
-                ExitIpInfo(ip = ip, regionLabel = label, countryCode = code)
+                ExitIpInfo(ip = ip, regionLabel = label, countryCode = code, isp = ispLabel)
             } finally {
                 conn.disconnect()
             }
@@ -339,6 +347,44 @@ class HomeViewModel(
         exitIpJob?.cancel()
         _exitIpInfo.value = null
         _exitIpLoading.value = false
+    }
+
+    fun testPrimaryNodeDelay() {
+        if (controlState.value != HomeProxyControlState.Running) return
+        viewModelScope.launch {
+            runCatching {
+                val primaryGroup = proxyGroups.value.firstOrNull {
+                    it.name.equals("Proxy", ignoreCase = true)
+                } ?: proxyGroups.value.firstOrNull {
+                    it.type.equals("Selector", ignoreCase = true)
+                } ?: return@runCatching
+                val selected = primaryGroup.now.takeIf { it.isNotBlank() }
+                if (selected != null) {
+                    proxyFacade.healthCheckProxy(primaryGroup.name, selected)
+                } else {
+                    proxyFacade.healthCheck(primaryGroup.name)
+                }
+                proxyFacade.refreshProxyGroup(primaryGroup.name)
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                Timber.w(error, "Failed to test primary node delay")
+            }
+        }
+    }
+
+    fun selectProxyNode(groupName: String, proxyName: String) {
+        if (controlState.value != HomeProxyControlState.Running) return
+        viewModelScope.launch {
+            runCatching {
+                val ok = proxyFacade.selectProxy(groupName, proxyName)
+                if (ok) {
+                    proxyFacade.refreshProxyGroup(groupName)
+                }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                Timber.w(error, "Failed to select node $proxyName in $groupName")
+            }
+        }
     }
 
     fun refreshRunMode() {

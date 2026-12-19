@@ -1303,12 +1303,6 @@ private fun ProxyStatusBar(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).padding(start = UiDp.dp8),
         )
-        Text(
-            text = "✦",
-            style = MiuixTheme.textStyles.footnote1.copy(fontSize = 10.sp),
-            color = BocchiStar,
-            modifier = Modifier.padding(end = UiDp.dp6),
-        )
         Switch(
             checked = isRunning,
             onCheckedChange = onToggle,

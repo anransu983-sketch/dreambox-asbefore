@@ -158,6 +158,7 @@ fun HomePager(
         onToggleConnection = onToggleConnection,
         onOpenProxyTab = { mainPagerState.animateToPage(1) },
         onOpenTraffic = { openSecondary(Route.TrafficStatistics) },
+        onOpenConnections = { openSecondary(Route.Connection) },
         onOpenDashboardPanel = onOpenDashboard,
     )
 }
@@ -181,6 +182,7 @@ private fun HomeDashboardHost(
     onToggleConnection: () -> Unit,
     onOpenProxyTab: () -> Unit,
     onOpenTraffic: () -> Unit,
+    onOpenConnections: () -> Unit,
     onOpenDashboardPanel: (() -> Unit)?,
 ) {
     val activeNodeName by homeViewModel.selectedServerName.collectAsStateWithLifecycle()
@@ -224,6 +226,9 @@ private fun HomeDashboardHost(
         )
     }
 
+    val connectionCount = connectionSnapshot.connections.size
+    val totalTrafficBytes = (connectionSnapshot.downloadTotal + connectionSnapshot.uploadTotal).coerceAtLeast(0L)
+
     DashboardHomeScreen(
         mainInnerPadding = mainInnerPadding,
         controlState = controlState,
@@ -234,9 +239,15 @@ private fun HomeDashboardHost(
         exitIpInfo = exitIpInfo,
         exitIpLoading = exitIpLoading,
         aggregate = aggregate,
+        connectionCount = connectionCount,
+        totalTrafficBytes = totalTrafficBytes,
+        proxyGroups = proxyGroups,
         onToggleConnection = onToggleConnection,
         onSelectTunnelMode = { mode -> homeViewModel.switchTunnelMode(mode) },
         onRefreshExitIp = { homeViewModel.refreshExitIp() },
+        onTestPrimaryDelay = { homeViewModel.testPrimaryNodeDelay() },
+        onSelectNode = { groupName, nodeName -> homeViewModel.selectProxyNode(groupName, nodeName) },
+        onOpenConnections = onOpenConnections,
         onOpenProxyTab = onOpenProxyTab,
         onOpenTraffic = onOpenTraffic,
         onOpenDashboardPanel = onOpenDashboardPanel,

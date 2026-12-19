@@ -33,7 +33,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.TargetedFlingBehavior
 import androidx.compose.foundation.gestures.animateScrollBy
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -92,6 +92,7 @@ import com.suanran.dreambox.presentation.icon.FlyCat
 import com.suanran.dreambox.presentation.icon.flycat.Activity
 import com.suanran.dreambox.presentation.icon.flycat.ArrowDownUp
 import com.suanran.dreambox.presentation.icon.flycat.House
+import com.suanran.dreambox.presentation.icon.flycat.LayoutPanelLeft
 import com.suanran.dreambox.presentation.icon.flycat.List
 import com.suanran.dreambox.presentation.icon.flycat.Settings2
 import com.suanran.dreambox.presentation.navigation.Navigator
@@ -424,7 +425,7 @@ private fun LegacyBottomNavigationBar(
 ) {
     val opacity = AppTheme.opacity
     val density = LocalDensity.current
-    val isLightTheme = !isSystemInDarkTheme()
+    val isLightTheme = MiuixTheme.colorScheme.background.luminance() >= 0.5f
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
     val surfaceWidthPx = remember { mutableIntStateOf(0) }
     val safeIndicatorProgress = indicatorProgress.coerceIn(0f, (tabsCount - 1).toFloat())
@@ -575,9 +576,8 @@ private fun RowScope.LegacyBottomNavigationTabItem(
 enum class BottomBarDestination(val icon: ImageVector) {
     Home(FlyCat.House),
     Proxy(FlyCat.ArrowDownUp),
-    // TODO: Settings2/List 是占位图标，等图标流水线出 Wrench / Grid2x2(或 MoreHorizontal) 再换。
-    Tools(FlyCat.Settings2),
-    More(FlyCat.List);
+    Tools(FlyCat.LayoutPanelLeft),
+    More(FlyCat.Settings2);
 
     val label: String
         get() =
