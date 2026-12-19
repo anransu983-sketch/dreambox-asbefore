@@ -1,11 +1,11 @@
 === What went wrong ===
 * What went wrong:
-Execution failed for task ':ui:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
+Execution failed for task ':feature:profiles:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
 > A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
-   > Kotlin compiler: DELEGATE_SPECIAL_FUNCTION_MISSING
+   > Kotlin compiler: UNRESOLVED_REFERENCE
        Kotlin compiler error
-         Type 'State<Color>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
-         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/ui/src/presentation/component/card/ProfileCard.kt:102
+         Unresolved reference 'Arrangement'.
+         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:239
 
 * Try:
 > Run with --stacktrace option to get the stack trace.
@@ -19,15 +19,32 @@ You can use '--warning-mode all' to show the individual deprecation warnings and
 
 For more on this, please refer to https://docs.gradle.org/9.8.0/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
 
-BUILD FAILED in 52s
-463 actionable tasks: 240 executed, 223 from cache
+BUILD FAILED in 1m 17s
+479 actionable tasks: 253 executed, 226 from cache
 Configuration cache entry stored.
 
 === e: / FAILED lines ===
-> Task :ui:compileReleaseKotlin FAILED
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/ui/src/presentation/component/card/ProfileCard.kt:102:20 Type 'State<Color>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/ui/src/presentation/component/card/ProfileCard.kt:107:21 Type 'State<Dp>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/ui/src/presentation/component/card/ProfileCard.kt:117:36 Cannot infer type for type parameter 'K'. Specify it explicitly.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/ui/src/presentation/component/card/ProfileCard.kt:117:36 Cannot infer type for type parameter 'V'. Specify it explicitly.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/ui/src/presentation/component/card/ProfileCard.kt:117:36 This declaration needs opt-in. Its usage must be marked with '@kotlin.ExperimentalStdlibApi' or '@OptIn(kotlin.ExperimentalStdlibApi::class)'
-BUILD FAILED in 52s
+> Task :feature:profiles:compileReleaseKotlin FAILED
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:239:49 Unresolved reference 'Arrangement'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:346:52 Unresolved reference 'luminance' on receiver of type 'Color'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:355:31 Unresolved reference 'Arrangement'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:359:37 Unresolved reference 'Arrangement'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:367:41 Unresolved reference 'Arrangement'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:399:22 Unresolved reference 'clip' on receiver of type 'Modifier'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:413:22 Unresolved reference 'clip' on receiver of type 'Modifier'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:534:18 Unresolved reference 'clip' on receiver of type 'Modifier'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:537:9 Unresolved reference 'Spacer'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:541:41 Unresolved reference 'Arrangement'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:572:30 Unresolved reference 'clip'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:589:13 Unresolved reference 'Spacer'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:601:17 Unresolved reference 'Spacer'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:606:26 Unresolved reference 'clip' on receiver of type 'Modifier'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:614:34 Unresolved reference 'clip' on receiver of type 'Modifier'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:624:18 Unresolved reference 'clip' on receiver of type 'Modifier'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:635:9 Unresolved reference 'Spacer'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:667:14 Unresolved reference 'clip' on receiver of type 'Modifier'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:677:18 Unresolved reference 'clip' on receiver of type 'Modifier'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:707:18 Unresolved reference 'clip' on receiver of type 'Modifier'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:1062:37 Unresolved reference 'Arrangement'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:1065:94 Unresolved reference 'Arrangement'.
+BUILD FAILED in 1m 17s
