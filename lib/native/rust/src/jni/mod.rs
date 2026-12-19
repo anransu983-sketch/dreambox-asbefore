@@ -1986,6 +1986,48 @@ pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeMitmSt
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeDashboardAggregate<'local>(
+    mut env: EnvUnowned<'local>,
+    _bridge: JObject<'local>,
+    request_json: JString<'local>,
+) -> jstring {
+    env.with_env(|env| {
+        let result = (|| -> Result<String, String> {
+            let text = read_jstring(env, &request_json)?;
+            catch_compiler_panic(|| crate::dashboard::aggregate_dashboard_json(&text))
+        })();
+        let response = result.unwrap_or_else(error_json);
+        Ok::<_, jni::errors::Error>(new_java_string(env, response))
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeDashboardPushSpeed<'local>(
+    mut env: EnvUnowned<'local>,
+    _bridge: JObject<'local>,
+    download_bps: jlong,
+    upload_bps: jlong,
+) -> jstring {
+    env.with_env(|env| {
+        let response = crate::dashboard::push_speed_json(
+            download_bps.max(0) as u64,
+            upload_bps.max(0) as u64,
+        );
+        Ok::<_, jni::errors::Error>(new_java_string(env, response))
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_suanran_dreambox_core_bridge_Bridge_nativeDashboardResetSpeed<'local>(
+    _env: EnvUnowned<'local>,
+    _bridge: JObject<'local>,
+) {
+    crate::dashboard::reset_speed_buffer();
+}
+
 fn panel_error_json(error: String) -> String {
     serde_json::json!({
         "ok": false,

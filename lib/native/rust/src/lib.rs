@@ -4,6 +4,7 @@
 
 pub mod cli;
 pub mod compiler;
+pub mod dashboard;
 pub mod engine;
 pub mod io;
 #[cfg(any(target_os = "linux", target_os = "android"))]

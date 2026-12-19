@@ -58,6 +58,16 @@ object Bridge {
 
     external fun nativeMitmStatus(): String
 
+    /** Aggregate Home dashboard state (speed ring buffer, traffic share, latency filter, shortcuts) in Rust. */
+    external fun nativeDashboardAggregate(requestJson: String): String
+
+    /** Push one real download/upload bps sample into the Rust speed ring buffer and return buffer JSON. */
+    external fun nativeDashboardPushSpeed(downloadBps: Long, uploadBps: Long): String
+
+    /** Clear the Rust speed ring buffer when disconnected. */
+    external fun nativeDashboardResetSpeed()
+
+
     external fun nativeCompileAndLoadConfigSummary(
         completable: CompletableDeferred<Unit>,
         requestJson: String,

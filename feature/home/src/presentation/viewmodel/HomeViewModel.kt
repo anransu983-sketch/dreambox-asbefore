@@ -162,6 +162,16 @@ class HomeViewModel(
             )
 
     val tunnelMode: StateFlow<TunnelState.Mode?> = proxyFacade.tunnelMode
+    val proxyGroups = proxyFacade.proxyGroups
+    val connectionSnapshot = proxyFacade.connectionSnapshot
+
+    private val _exitIpInfo = MutableStateFlow<ExitIpInfo?>(null)
+    val exitIpInfo: StateFlow<ExitIpInfo?> = _exitIpInfo.asStateFlow()
+
+    private val _exitIpLoading = MutableStateFlow(false)
+    val exitIpLoading: StateFlow<Boolean> = _exitIpLoading.asStateFlow()
+
+    private var exitIpJob: Job? = null
     private var reconcileJob: Job? = null
     private var lastReconcileTime = 0L
 
@@ -258,6 +268,56 @@ class HomeViewModel(
                     }
                 }
         }
+    }
+
+    fun refreshExitIp() {
+        if (controlState.value != HomeProxyControlState.Running) {
+            _exitIpInfo.value = null
+            _exitIpLoading.value = false
+            return
+        }
+        if (exitIpJob?.isActive == true) return
+        exitIpJob = viewModelScope.launch {
+            _exitIpLoading.value = true
+            try {
+                val info = withContext(Dispatchers.IO) { fetchExitIpInfo() }
+                if (controlState.value == HomeProxyControlState.Running) {
+                    _exitIpInfo.value = info
+                }
+            } finally {
+                _exitIpLoading.value = false
+            }
+        }
+    }
+
+    private fun fetchExitIpInfo(): ExitIpInfo? {
+        return runCatching {
+            val conn = java.net.URL("https://ip-api.com/json/?fields=status,query,country,countryCode,regionName")
+                .openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 4_000
+            conn.readTimeout = 4_000
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching null
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val obj = org.json.JSONObject(body)
+                if (obj.optString("status") != "success") return@runCatching null
+                val ip = obj.optString("query").trim()
+                if (ip.isBlank()) return@runCatching null
+                val country = obj.optString("country").trim()
+                val region = obj.optString("regionName").trim()
+                val code = obj.optString("countryCode").trim().ifBlank { null }
+                val label = listOf(country, region).filter { it.isNotBlank() }.distinct().joinToString(" · ").ifBlank { null }
+                ExitIpInfo(ip = ip, regionLabel = label, countryCode = code)
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    fun clearExitIp() {
+        exitIpJob?.cancel()
+        _exitIpInfo.value = null
+        _exitIpLoading.value = false
     }
 
     fun refreshRunMode() {
