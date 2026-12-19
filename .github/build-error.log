@@ -1,11 +1,11 @@
 === What went wrong ===
 * What went wrong:
-Execution failed for task ':feature:settings:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
+Execution failed for task ':feature:profiles:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
 > A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
-   > Kotlin compiler: SYNTAX
+   > Kotlin compiler: DELEGATE_SPECIAL_FUNCTION_MISSING
        Kotlin compiler error
-         Syntax error: Expecting an expression.
-         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:114
+         Type 'State<List<Profile>>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
+         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:38
 
 * Try:
 > Run with --stacktrace option to get the stack trace.
@@ -19,16 +19,19 @@ You can use '--warning-mode all' to show the individual deprecation warnings and
 
 For more on this, please refer to https://docs.gradle.org/9.8.0/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
 
-BUILD FAILED in 1m 59s
-559 actionable tasks: 315 executed, 244 from cache
+BUILD FAILED in 2m 52s
+463 actionable tasks: 257 executed, 206 from cache
 Configuration cache entry stored.
 
 === e: / FAILED lines ===
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:114:36 Syntax error: Expecting an expression.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:114:36 Syntax error: Unexpected tokens (use ';' to separate expressions on the same line).
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:115:42 Unresolved reference 'host'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:116:40 Unresolved reference 'host'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/settings/src/presentation/module/ModuleOverrideBridge.kt:118:33 Unresolved reference 'host'.
-> Task :feature:settings:compileReleaseKotlin FAILED
-         Syntax error: Expecting an expression.
-BUILD FAILED in 1m 59s
+> Task :feature:profiles:compileReleaseKotlin FAILED
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:38:18 Type 'State<List<Profile>>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:39:19 Type 'State<Boolean>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:40:21 Type 'State<List<OverrideConfig>>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/MoreProfilesSection.kt:41:24 Type 'State<List<OverrideConfig>>' has no method 'getValue(Nothing?, KProperty0<*>)', so it cannot serve as a delegate.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:59:25 Unresolved reference 'material'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:60:25 Unresolved reference 'material'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:61:25 Unresolved reference 'material'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:394:47 Unresolved reference 'Icons'.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:403:47 Unresolved reference 'Icons'.
+BUILD FAILED in 2m 52s
