@@ -22,6 +22,7 @@
 package com.suanran.dreambox.feature.profiles.presentation.screen
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import com.suanran.dreambox.feature.profiles.presentation.viewmodel.ProfilesViewModel
 import kotlinx.coroutines.launch

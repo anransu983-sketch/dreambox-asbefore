@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
 import com.suanran.dreambox.core.model.profile.Profile
 import com.suanran.dreambox.feature.profiles.presentation.viewmodel.ProfilesViewModel
@@ -44,6 +45,7 @@ import com.suanran.dreambox.presentation.component.navigation.TopBar
 import com.suanran.dreambox.presentation.icon.FlyCat
 import com.suanran.dreambox.presentation.icon.flycat.BadgePlus
 import com.suanran.dreambox.presentation.icon.flycat.CircleFadingArrowUp
+import com.suanran.dreambox.presentation.icon.flycat.chevron
 import com.suanran.dreambox.presentation.navigation.Route
 import com.suanran.dreambox.presentation.theme.UiDp
 import kotlinx.coroutines.launch
@@ -56,9 +58,6 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 
 import android.provider.Settings
 import androidx.compose.animation.core.Animatable
@@ -391,8 +390,9 @@ internal fun ProfilesSummarySection(
                             enabled = index > 0,
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.KeyboardArrowUp,
+                                imageVector = FlyCat.chevron,
                                 contentDescription = null,
+                                modifier = Modifier.rotate(-90f),
                             )
                         }
                         IconButton(
@@ -400,8 +400,9 @@ internal fun ProfilesSummarySection(
                             enabled = index < profiles.lastIndex,
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.KeyboardArrowDown,
+                                imageVector = FlyCat.chevron,
                                 contentDescription = null,
+                                modifier = Modifier.rotate(90f),
                             )
                         }
                     }

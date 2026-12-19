@@ -32,8 +32,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +45,8 @@ import com.suanran.dreambox.presentation.component.misc.BocchiCard
 import com.suanran.dreambox.presentation.component.navigation.LocalDetailNavigator
 import com.suanran.dreambox.presentation.component.navigation.LocalNavigator
 import com.suanran.dreambox.presentation.component.navigation.TopBar
+import com.suanran.dreambox.presentation.icon.FlyCat
+import com.suanran.dreambox.presentation.icon.flycat.chevron
 import com.suanran.dreambox.presentation.navigation.Route
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -158,7 +158,7 @@ fun ToolsPager(mainInnerPadding: PaddingValues) {
                                     }
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Icon(
-                                        imageVector = Icons.Filled.ChevronRight,
+                                        imageVector = FlyCat.chevron,
                                         contentDescription = null,
                                         tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                         modifier = Modifier.size(18.dp),
