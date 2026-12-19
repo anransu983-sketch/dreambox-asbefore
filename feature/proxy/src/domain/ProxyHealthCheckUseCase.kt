@@ -203,6 +203,21 @@ class ProxyHealthCheckUseCase(
     }
 
     /**
+     * 单节点测速并返回延迟毫秒（<=0 或超时返回 0）。只测速、不切换
+     * 任何策略组选中项，链式组自检用。
+     */
+    suspend fun runProxyHealthCheckDelay(groupName: String, proxyName: String): Int {
+        proxyGroupRepository.markDelayTestActive(true)
+        try {
+            return withTimeoutOrNull(NODE_TEST_TIMEOUT_MS + 2_000L) {
+                proxyGroupRepository.healthCheckProxy(groupName, proxyName)
+            } ?: 0
+        } finally {
+            proxyGroupRepository.markDelayTestActive(false)
+        }
+    }
+
+    /**
      * Update sync priority for a source. Returns true if the state changed.
      */
     fun updateSyncPriority(isActive: Boolean, source: String): Boolean {

@@ -193,6 +193,18 @@ class ProxyViewModel(
     private val _chainScan = MutableStateFlow(ChainNodeCatalog.Scan())
     val chainScan: StateFlow<ChainNodeCatalog.Scan> = _chainScan.asStateFlow()
 
+    /** 链式组一键自检状态（1.277）：按链式组 id 存，逐段结果+结论。 */
+    data class ChainSelfCheckState(
+        val running: Boolean = false,
+        val segments: List<ChainGroupLogic.SegmentResult> = emptyList(),
+        val conclusion: String? = null,
+    )
+
+    private val _chainSelfChecks =
+        MutableStateFlow<Map<String, ChainSelfCheckState>>(emptyMap())
+    val chainSelfChecks: StateFlow<Map<String, ChainSelfCheckState>> =
+        _chainSelfChecks.asStateFlow()
+
     /** 触发时强停绑定应用（需 Shizuku，默认关）。 */
     private val _appBindingForceStopOnTrip = MutableStateFlow(false)
     val appBindingForceStopOnTrip: StateFlow<Boolean> =
@@ -1388,6 +1400,77 @@ class ProxyViewModel(
             }
             _chainGroups.value = updated
             networkSettingsController.requestRestartIfRunning()
+        }
+    }
+
+    /**
+     * 链式组一键自检：依次测入口直连、出口直连、链路三段延迟，
+     * 逐段显示并给结论。只调用单节点测速，不切换任何策略组选中项，
+     * 不查运行时规则（queryRules 类调用会断代理，禁止）。
+     */
+    fun runChainSelfCheck(chain: ChainGroup) {
+        if (_chainSelfChecks.value[chain.id]?.running == true) return
+        fun publish(state: ChainSelfCheckState) {
+            _chainSelfChecks.update { it + (chain.id to state) }
+        }
+        if (!connectionRepository.isRunning.value) {
+            publish(
+                ChainSelfCheckState(
+                    conclusion = "结论：代理没在运行，先连接再自检",
+                ),
+            )
+            return
+        }
+        val group = proxyGroups.value.firstOrNull { it.name == chain.name }
+        if (group == null) {
+            publish(
+                ChainSelfCheckState(
+                    conclusion = "结论：代理页还没有「${chain.name}」组" +
+                        "（刚创建等重载完成，或链式组已停用）",
+                ),
+            )
+            return
+        }
+        val members = group.proxies
+        fun findMember(prefix: String, exact: String, legacy: String): String? =
+            members.firstOrNull { it.name.startsWith(prefix) }?.name
+                ?: members.firstOrNull { it.name == exact || it.name == legacy }?.name
+        // 成员序由注入保证 [链路, 出口直连, 入口直连]，短名分类优先、顺序兜底。
+        val chainMember = findMember("链路·", chain.chainProxyName, "${chain.name}·链路")
+            ?: members.getOrNull(0)?.name?.takeIf { it != "REJECT" }
+        val exitMember = findMember("出口直连·", chain.exitName, "${chain.name}·出口直连")
+            ?: members.getOrNull(1)?.name
+        val entryMember = findMember("入口直连·", chain.entryName, "${chain.name}·入口直连")
+            ?: members.getOrNull(2)?.name
+        viewModelScope.launch {
+            publish(ChainSelfCheckState(running = true))
+            val results = mutableListOf<ChainGroupLogic.SegmentResult>()
+            suspend fun probe(label: String, member: String?) {
+                val result = if (member.isNullOrBlank() || member == "REJECT") {
+                    ChainGroupLogic.SegmentResult(label, member.orEmpty(), null, "组里没有这个成员（已失效或未注入）")
+                } else {
+                    val delayMs = runCatching {
+                        healthCheck.runProxyHealthCheckDelay(chain.name, member)
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                    }.getOrDefault(0)
+                    ChainGroupLogic.SegmentResult(label, member, delayMs)
+                }
+                results += result
+                publish(ChainSelfCheckState(running = true, segments = results.toList()))
+            }
+            probe("入口直连", entryMember)
+            probe("出口直连", exitMember)
+            probe("链路", chainMember)
+            publish(
+                ChainSelfCheckState(
+                    running = false,
+                    segments = results.toList(),
+                    conclusion = ChainGroupLogic.selfCheckConclusion(
+                        results[0], results[1], results[2],
+                    ),
+                ),
+            )
         }
     }
 

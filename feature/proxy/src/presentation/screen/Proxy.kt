@@ -210,6 +210,7 @@ fun ProxyPager(
     val appBindings by proxyViewModel.appBindings.collectAsStateWithLifecycle()
     val chainGroups by proxyViewModel.chainGroups.collectAsStateWithLifecycle()
     val chainScan by proxyViewModel.chainScan.collectAsStateWithLifecycle()
+    val chainSelfChecks by proxyViewModel.chainSelfChecks.collectAsStateWithLifecycle()
     val appBindingForceStopOnTrip by
         proxyViewModel.appBindingForceStopOnTrip.collectAsStateWithLifecycle()
     val appBindingFreezeOnTrip by
@@ -599,6 +600,8 @@ fun ProxyPager(
                             onCreateChainGroup = proxyViewModel::createChainGroup,
                             onDeleteChainGroup = proxyViewModel::deleteChainGroup,
                             onSetChainGroupEnabled = proxyViewModel::setChainGroupEnabled,
+                            chainSelfChecks = chainSelfChecks,
+                            onChainSelfCheck = proxyViewModel::runChainSelfCheck,
                             bindableApps = bindableApps,
                             bindableAppsLoading = bindableAppsLoading,
                             onEnsureBindableApps = proxyViewModel::ensureBindableAppsLoaded,
@@ -930,6 +933,8 @@ internal fun NodeListPage(
     ) -> String? = { _, _, _, _ -> null },
     onDeleteChainGroup: (String) -> Unit = {},
     onSetChainGroupEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    chainSelfChecks: Map<String, ProxyViewModel.ChainSelfCheckState> = emptyMap(),
+    onChainSelfCheck: (ChainGroup) -> Unit = {},
     bindableApps: List<ProxyViewModel.BindableApp> = emptyList(),
     bindableAppsLoading: Boolean = false,
     onEnsureBindableApps: () -> Unit = {},
@@ -1211,6 +1216,8 @@ internal fun NodeListPage(
         onCreate = onCreateChainGroup,
         onDelete = onDeleteChainGroup,
         onSetEnabled = onSetChainGroupEnabled,
+        selfChecks = chainSelfChecks,
+        onSelfCheck = onChainSelfCheck,
     )
     AppBindingsSheet(
         show = bindingsSheetVisible,

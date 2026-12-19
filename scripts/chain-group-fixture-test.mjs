@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // 链式组配置生成 fixture：从 ChainGroupOverride.kt 抽 JS 模板实跑，断言
 // 同配置克隆、跨配置克隆注入、跨配置同名、来源更新新凭据、来源消失
-// REJECT、环拦截、select 不漂移。用法：node scripts/chain-group-fixture-test.mjs
+// REJECT、环拦截、select 不漂移；1.277 另断言短名成员、预选排序与
+// 地址族警告的 Kotlin 源码口径（无 Kotlin 单测基建，源码断言+编译兜底）。
+// 用法：node scripts/chain-group-fixture-test.mjs
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,9 +25,12 @@ const sj = { name: "圣何塞 cn2", type: "vless", server: "sj.example", port: 4
   "reality-opts": { "public-key": "pk", "short-id": "ab" }, udp: true };
 const base = {
   name: "链式·🇭🇰 hk-v6快乐🐔→圣何塞 cn2",
-  proxyName: "链式·🇭🇰 hk-v6快乐🐔→圣何塞 cn2·链路",
-  entryDirectName: "链式·🇭🇰 hk-v6快乐🐔→圣何塞 cn2·入口直连",
-  exitDirectName: "链式·🇭🇰 hk-v6快乐🐔→圣何塞 cn2·出口直连",
+  proxyName: "链路·圣何塞 cn2",
+  entryDirectName: "入口直连·🇭🇰 hk-v6快乐🐔",
+  exitDirectName: "出口直连·圣何塞 cn2",
+  legacyNames: ["链式·🇭🇰 hk-v6快乐🐔→圣何塞 cn2·链路",
+    "链式·🇭🇰 hk-v6快乐🐔→圣何塞 cn2·入口直连",
+    "链式·🇭🇰 hk-v6快乐🐔→圣何塞 cn2·出口直连"],
   entryKey: "hk-uuid|" + hk.name, exitKey: "sj-uuid|" + sj.name,
 };
 const sameChain = { ...base,
@@ -104,8 +109,9 @@ const crossChain = { ...base,
 }
 // 8) 跨配置同名入口+出口（不同 key）可建
 {
-  const chain = { name: "链式·node1→node1", proxyName: "链式·node1→node1·链路",
-    entryDirectName: "链式·node1→node1·入口直连", exitDirectName: "链式·node1→node1·出口直连",
+  const chain = { name: "链式·node1→node1", proxyName: "链路·node1",
+    entryDirectName: "入口直连·node1", exitDirectName: "出口直连·node1",
+    legacyNames: ["链式·node1→node1·链路", "链式·node1→node1·入口直连", "链式·node1→node1·出口直连"],
     entryKey: "hk-uuid|node1", exitKey: "sj-uuid|node1",
     entry: { mode: "clone", name: "node1", def: { name: "node1", type: "vless", server: "hk.example", port: 443, uuid: "u-hk" } },
     exit: { mode: "clone", name: "node1", def: { name: "node1", type: "vless", server: "sj.example", port: 443, uuid: "u-sj" } } };
@@ -123,6 +129,40 @@ const crossChain = { ...base,
   check("重复注入链式节点唯一", twice.proxies.filter((p) => p.name === base.proxyName).length === 1);
   check("重复注入出口直连唯一", twice.proxies.filter((p) => p.name === base.exitDirectName).length === 1);
   check("重复注入组唯一", twice["proxy-groups"].filter((g) => g.name === base.name).length === 1);
+}
+// 10) 1.277 短名：三成员角色前缀互不相同，卡片截断也可区分
+{
+  const prefixes = [base.proxyName, base.exitDirectName, base.entryDirectName]
+    .map((n) => n.split("·")[0]);
+  check("短名三成员前缀互不相同", new Set(prefixes).size === 3);
+  check("短名不带组名长串", ![base.proxyName, base.exitDirectName, base.entryDirectName]
+    .some((n) => n.includes("→")));
+  // 升级残留：旧长名成员被摘除
+  const stale = { proxies: [structuredClone(hk),
+      { name: base.legacyNames[0], type: "vless", server: "old.example", port: 443 },
+      { name: base.legacyNames[2], type: "vless", server: "old.example", port: 443 }],
+    "proxy-groups": [] };
+  const out = buildMain([crossChain])(stale);
+  check("升级摘除旧长名成员", !out.proxies.some((p) => base.legacyNames.includes(p.name)));
+  check("升级后短名链路在", out.proxies.some((p) => p.name === base.proxyName));
+}
+// 11) Kotlin 源码口径断言：短名模板、预选排序、地址族警告、自检结论
+{
+  const store = readFileSync(join(root, "core/src/core/util/ChainGroupStore.kt"), "utf8");
+  check("短名模板链路", store.includes('val chainProxyName: String get() = "链路·$exitName"'));
+  check("短名模板入口直连", store.includes('val entryDirectName: String get() = "入口直连·$entryName"'));
+  check("短名模板出口直连", store.includes('val exitDirectName: String get() = "出口直连·$exitName"'));
+  check("预选 hk 档位优先于泛香港", store.indexOf("hk && !pureV6(c) -> 0") >= 0 &&
+    store.indexOf("hk && !pureV6(c) -> 0") < store.indexOf("hkWord && !pureV6(c) -> 1"));
+  check("预选纯v6标记降档", store.includes('"直连v6" in n') && store.includes("hkWord && pureV6(c) -> 3"));
+  check("预选出口圣何塞cn2最高档", store.includes('"圣何塞" in all || "cn2" in all -> 0'));
+  check("地址族 v6 入口+v4 出口警告", store.includes('serverFamily(entry.server) != "v6"') &&
+    store.includes('serverFamily(exit.server) != "v4"'));
+  check("自检结论入口拨不到出口", store.includes("入口服务器拨不到出口地址"));
+  const vm = readFileSync(join(root,
+    "feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt"), "utf8");
+  check("自检不查 queryRules", !/runChainSelfCheck[\s\S]{0,3000}queryRules/.test(vm));
+  check("自检不切换选择", !/runChainSelfCheck[\s\S]{0,3000}selectProxy\(/.test(vm));
 }
 console.log(failures === 0 ? "ALL PASS" : `${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

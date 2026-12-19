@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.suanran.dreambox.core.util.ChainGroup
 import com.suanran.dreambox.core.util.ChainGroupLogic
 import com.suanran.dreambox.core.util.ChainNodeCatalog
+import com.suanran.dreambox.feature.proxy.presentation.viewmodel.ProxyViewModel
 import com.suanran.dreambox.presentation.component.dialog.AppActionBottomSheet
 import com.suanran.dreambox.presentation.theme.LocalSpacing
 import top.yukonga.miuix.kmp.basic.Switch
@@ -52,6 +53,8 @@ internal fun ChainGroupsSheet(
     ) -> String?,
     onDelete: (String) -> Unit,
     onSetEnabled: (String, Boolean) -> Unit,
+    selfChecks: Map<String, ProxyViewModel.ChainSelfCheckState> = emptyMap(),
+    onSelfCheck: (ChainGroup) -> Unit = {},
 ) {
     val spacing = LocalSpacing.current
     val candidates = remember(scan, chains) {
@@ -106,6 +109,7 @@ internal fun ChainGroupsSheet(
     }
 
     val udpWarning = ChainGroupLogic.udpExitWarning(exit?.type.orEmpty())
+    val familyWarning = ChainGroupLogic.addressFamilyWarning(entry, exit)
     val liveError = remember(name, entry, exit, chains) {
         if (entry == null && exit == null) {
             null
@@ -185,6 +189,67 @@ internal fun ChainGroupsSheet(
                             },
                             modifier = Modifier.padding(top = spacing.space8),
                         )
+                        val entryCandidate = scan.candidates.firstOrNull {
+                            it.key == chain.entryKey
+                        }
+                        val exitCandidate = scan.candidates.firstOrNull {
+                            it.key == chain.exitKey
+                        }
+                        val chainFamilyWarning = ChainGroupLogic.addressFamilyWarning(
+                            entryCandidate, exitCandidate,
+                        )
+                        if (chain.enabled && chainFamilyWarning != null) {
+                            Text(
+                                text = chainFamilyWarning,
+                                style = MiuixTheme.textStyles.footnote1,
+                                color = MiuixTheme.colorScheme.error,
+                                modifier = Modifier.padding(top = spacing.space8),
+                            )
+                        }
+                        val selfCheck = selfChecks[chain.id]
+                        if (chain.enabled) {
+                            Text(
+                                text = if (selfCheck?.running == true) {
+                                    "自检中…（依次测入口直连/出口直连/链路，不改当前选择）"
+                                } else {
+                                    "一键自检（入口/出口/链路三段）"
+                                },
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .padding(top = spacing.space12)
+                                    .clickable(enabled = selfCheck?.running != true) {
+                                        onSelfCheck(chain)
+                                    },
+                            )
+                            selfCheck?.segments?.forEach { segment ->
+                                Text(
+                                    text = segment.display +
+                                        if (segment.proxyName.isNotBlank()) {
+                                            "（${segment.proxyName}）"
+                                        } else {
+                                            ""
+                                        },
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = if (segment.ok) {
+                                        MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                    } else {
+                                        MiuixTheme.colorScheme.error
+                                    },
+                                    modifier = Modifier.padding(top = spacing.space4),
+                                )
+                            }
+                            if (selfCheck?.conclusion != null) {
+                                Text(
+                                    text = selfCheck.conclusion,
+                                    style = MiuixTheme.textStyles.footnote1.copy(
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = MiuixTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(top = spacing.space8),
+                                )
+                            }
+                        }
                         Text(
                             text = "删除链式组",
                             style = MiuixTheme.textStyles.body2,
@@ -247,6 +312,14 @@ internal fun ChainGroupsSheet(
                         if (udpWarning != null) {
                             Text(
                                 text = udpWarning,
+                                style = MiuixTheme.textStyles.footnote1,
+                                color = MiuixTheme.colorScheme.error,
+                                modifier = Modifier.padding(top = spacing.space8),
+                            )
+                        }
+                        if (familyWarning != null) {
+                            Text(
+                                text = familyWarning,
                                 style = MiuixTheme.textStyles.footnote1,
                                 color = MiuixTheme.colorScheme.error,
                                 modifier = Modifier.padding(top = spacing.space8),

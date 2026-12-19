@@ -97,6 +97,9 @@ object ChainGroupOverride {
                             "proxyName" to JsonPrimitive(chain.chainProxyName),
                             "entryDirectName" to JsonPrimitive(chain.entryDirectName),
                             "exitDirectName" to JsonPrimitive(chain.exitDirectName),
+                            "legacyNames" to JsonArray(
+                                chain.legacyMemberNames.map { JsonPrimitive(it) },
+                            ),
                             "entryKey" to JsonPrimitive(chain.entryKey),
                             "exitKey" to JsonPrimitive(chain.exitKey),
                             "entry" to sideJson(
@@ -123,6 +126,8 @@ object ChainGroupOverride {
             |    stripNames[chains[i].proxyName] = true;
             |    stripNames[chains[i].entryDirectName] = true;
             |    stripNames[chains[i].exitDirectName] = true;
+            |    var legacy = chains[i].legacyNames || [];
+            |    for (var li = 0; li < legacy.length; li++) stripNames[legacy[li]] = true;
             |    chainGroupNames[chains[i].name] = true;
             |  }
             |  // 先摘掉上一轮可能残留的同名链式节点/组，避免重复注入。

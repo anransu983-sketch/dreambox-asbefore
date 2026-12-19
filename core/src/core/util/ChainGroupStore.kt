@@ -27,14 +27,22 @@ data class ChainGroup(
     val enabled: Boolean = true,
     val createdAt: Long = 0L,
 ) {
-    /** 克隆出的链式节点名（组内第一项）。 */
-    val chainProxyName: String get() = "$name·链路"
+    /**
+     * 克隆出的链式节点名（组内第一项）。1.277 短名优先：旧名是
+     * 「组名·链路」，组名本身带入口→出口长串，卡片宽度内三成员
+     * 全截断成同一前缀分不清（真机截图实证）。短名把角色放最前。
+     */
+    val chainProxyName: String get() = "链路·$exitName"
 
-    /** 跨配置克隆的入口直连节点内部名（组内第三项）。 */
-    val entryDirectName: String get() = "$name·入口直连"
+    /** 跨配置克隆的入口直连节点内部名（组内第三项），短名优先。 */
+    val entryDirectName: String get() = "入口直连·$entryName"
 
-    /** 跨配置克隆的出口直连节点内部名（组内第二项）。 */
-    val exitDirectName: String get() = "$name·出口直连"
+    /** 跨配置克隆的出口直连节点内部名（组内第二项），短名优先。 */
+    val exitDirectName: String get() = "出口直连·$exitName"
+
+    /** 1.276 及以前的长名成员名，注入时一并摘除防升级残留。 */
+    val legacyMemberNames: List<String>
+        get() = listOf("$name·链路", "$name·入口直连", "$name·出口直连")
 
     val entryKey: String get() = ChainGroupLogic.nodeKey(entryProfileUuid, entryName)
     val exitKey: String get() = ChainGroupLogic.nodeKey(exitProfileUuid, exitName)
@@ -64,6 +72,8 @@ object ChainGroupLogic {
         val profileUuid: String = "",
         val profileName: String = "",
         val hasDialerProxy: Boolean = false,
+        /** 节点 server 字段（地址族警告判定用，不展示凭据）。 */
+        val server: String = "",
     ) {
         val key: String get() = nodeKey(profileUuid, name)
         val display: String
@@ -90,33 +100,59 @@ object ChainGroupLogic {
     }
 
     /**
-     * 智能预选（跨全部配置找）：名字或配置名含香港/hk 的当入口，
-     * 含圣何塞/cn2 的当出口；同类多个时优先 VLESS（TCP 链最稳）。
+     * 智能预选（跨全部配置找）。排序规则（1.277，真机教训：泛「香港」
+     * 关键词把纯 v6 的「香港直连v6」挑成了入口，其服务器可能无 v4
+     * 出口、拨不到 v4 出口，链路测速超时）：
+     * 入口档位：①节点名含 hk（hk-v6快乐这类新香港机）②含香港/
+     * hongkong ③hk 但带纯 v6 标记（直连v6/纯v6/v6直连）④香港带
+     * 纯 v6 标记。同档优先 VLESS，其次非 UDP 类，再按目录顺序。
+     * 出口档位：①圣何塞/cn2 ②san jose ③美国/us。同档规则同上。
      * 找不到就退回前两个不同节点；不足两个返回 null。
      */
     fun smartPreselect(candidates: List<Candidate>): Pair<Candidate, Candidate>? {
         if (candidates.size < 2) return null
-        fun matches(c: Candidate, keys: List<String>): Boolean {
-            val n = (c.profileName + " " + c.name).lowercase()
-            return keys.any { it in n }
+        fun haystack(c: Candidate): String = (c.profileName + " " + c.name).lowercase()
+        fun pureV6(c: Candidate): Boolean {
+            val n = c.name.lowercase()
+            return "直连v6" in n || "纯v6" in n || "v6直连" in n || "ipv6only" in n
         }
-        fun preferTcp(list: List<Candidate>): Candidate? =
-            list.firstOrNull { it.type.equals("vless", ignoreCase = true) }
-                ?: list.firstOrNull { !isUdpExitType(it.type) }
-                ?: list.firstOrNull()
-        val entry = preferTcp(
-            candidates.filter { matches(it, listOf("香港", "hk", "hongkong", "hong kong")) },
-        )
-        val exit = preferTcp(
-            candidates.filter {
-                it.key != entry?.key &&
-                    matches(it, listOf("圣何塞", "cn2", "san jose", "sanjose"))
-            },
-        ) ?: preferTcp(
-            candidates.filter {
-                it.key != entry?.key && matches(it, listOf("美国", "us-", "usa"))
-            },
-        )
+        fun typeRank(c: Candidate): Int = when {
+            c.type.equals("vless", ignoreCase = true) -> 0
+            !isUdpExitType(c.type) -> 1
+            else -> 2
+        }
+        fun entryRank(c: Candidate): Int {
+            val name = c.name.lowercase()
+            val all = haystack(c)
+            val hk = "hk" in name || "hk" in c.profileName.lowercase()
+            val hkWord = "香港" in all || "hongkong" in all || "hong kong" in all
+            return when {
+                hk && !pureV6(c) -> 0
+                hkWord && !pureV6(c) -> 1
+                hk && pureV6(c) -> 2
+                hkWord && pureV6(c) -> 3
+                else -> 9
+            }
+        }
+        fun exitRank(c: Candidate): Int {
+            val all = haystack(c)
+            return when {
+                "圣何塞" in all || "cn2" in all -> 0
+                "san jose" in all || "sanjose" in all -> 1
+                "美国" in all || "us-" in all || "usa" in all -> 2
+                else -> 9
+            }
+        }
+        fun pick(rank: (Candidate) -> Int, excludeKey: String?): Candidate? =
+            candidates.withIndex()
+                .filter { it.value.key != excludeKey && rank(it.value) < 9 }
+                .minWithOrNull(
+                    compareBy<IndexedValue<Candidate>> { rank(it.value) }
+                        .thenBy { typeRank(it.value) }
+                        .thenBy { it.index },
+                )?.value
+        val entry = pick(::entryRank, null)
+        val exit = pick(::exitRank, entry?.key)
         val e = entry ?: candidates.firstOrNull { it.key != exit?.key } ?: return null
         val x = exit ?: candidates.firstOrNull { it.key != e.key } ?: return null
         if (e.key == x.key) return null
@@ -163,6 +199,77 @@ object ChainGroupLogic {
         } else {
             null
         }
+
+    /** server 地址族：v6 字面 / v4 字面 / 域名（或未知）。 */
+    fun serverFamily(server: String): String {
+        val s = server.trim().removeSurrounding("[", "]")
+        if (s.isBlank()) return "unknown"
+        if (':' in s) return "v6"
+        val parts = s.split(".")
+        if (parts.size == 4 && parts.all { part ->
+                part.isNotEmpty() && part.all { it.isDigit() } &&
+                    (part.toIntOrNull() ?: 999) in 0..255
+            }
+        ) {
+            return "v4"
+        }
+        return "domain"
+    }
+
+    /**
+     * 地址族警告（不拦截）：入口 server 是 IPv6 字面地址、出口 server
+     * 是 IPv4 字面地址时，入口服务器可能没有 IPv4 出口、拨不到出口
+     * （真机证据：圣何塞入口链 4837 204ms 通、香港直连v6 入口超时，机制本身正常，问题在纯 v6 入口服务器的 v4 出口；只警告不硬拦）。
+     */
+    fun addressFamilyWarning(entry: Candidate?, exit: Candidate?): String? {
+        if (entry == null || exit == null) return null
+        if (serverFamily(entry.server) != "v6") return null
+        if (serverFamily(exit.server) != "v4") return null
+        return "入口「${entry.name}」是 IPv6 地址、出口「${exit.name}」是 IPv4 地址：" +
+            "入口服务器若无 IPv4 出口将拨不到 IPv4 出口节点、链路会超时；" +
+            "双栈入口（如 hk-v6快乐所在机器）不受影响。能建，超时就换双栈入口"
+    }
+
+    /** 自检一段的结果：delayMs 为 null 或 <=0 表示超时/失败。 */
+    data class SegmentResult(
+        val label: String,
+        val proxyName: String,
+        val delayMs: Int?,
+        val error: String? = null,
+    ) {
+        val ok: Boolean get() = (delayMs ?: 0) in 1..10000
+        val display: String
+            get() = when {
+                error != null -> "$label：$error"
+                ok -> "$label：${delayMs}ms"
+                else -> "$label：超时"
+            }
+    }
+
+    /**
+     * 自检结论：由入口直连/出口直连/链路三段结果指出哪一段断。
+     * 入口通+出口通+链路超时 → 入口服务器拨不到出口地址（地址族等）。
+     */
+    fun selfCheckConclusion(
+        entry: SegmentResult,
+        exit: SegmentResult,
+        chain: SegmentResult,
+    ): String = when {
+        chain.ok && entry.ok && exit.ok ->
+            "结论：三段全通，链路 ${chain.delayMs}ms，可以用"
+        chain.ok ->
+            "结论：链路通（${chain.delayMs}ms），以链路为准；直连段异常不影响链式使用"
+        !entry.ok && exit.ok ->
+            "结论：入口段断——手机连不上入口节点，先换入口或查入口节点本身"
+        entry.ok && !exit.ok ->
+            "结论：出口段断——手机直连出口都不通，先查出口节点/订阅，链式救不了"
+        entry.ok && exit.ok && !chain.ok ->
+            "结论：入口、出口单独都通，链路超时——入口服务器拨不到出口地址" +
+                "（入口若无 IPv4 出口就拨不到 IPv4 出口节点；双栈入口如 hk-v6快乐" +
+                "所在机器不受影响）。换双栈入口再试"
+        else ->
+            "结论：入口和出口都测不通，先确认代理在运行、两个节点单独能用，再查链式"
+    }
 
     /**
      * 失效判定：按来源配置逐项查，给出具体原因（哪个配置哪个节点没了），
@@ -265,6 +372,7 @@ object ChainNodeCatalog {
                     profileUuid = profile.uuid,
                     profileName = profile.name,
                     hasDialerProxy = dialer.isNotEmpty(),
+                    server = (proxy["server"] as? String)?.trim().orEmpty(),
                 )
             }
         }
