@@ -372,41 +372,26 @@ internal fun ProfilesSummarySection(
             )
         } else {
             profiles.forEachIndexed { index, profile ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    ProfileCard(
-                        profile = profile,
-                        workDir = importedDir,
-                        isDownloading = isDownloading,
-                        modifier = Modifier.weight(1f),
-                        onExport = onShareProfile,
-                        onUpdate = onUpdateProfile,
-                        onDelete = onDeleteProfile,
-                        onEdit = onEditProfile,
-                        onToggleEnabled = onToggleProfile,
-                    )
-                    Column {
-                        IconButton(
-                            onClick = { onReorderProfiles(index, index - 1) },
-                            enabled = index > 0,
-                        ) {
-                            Icon(
-                                imageVector = FlyCat.chevron,
-                                contentDescription = null,
-                                modifier = Modifier.rotate(-90f),
-                            )
-                        }
-                        IconButton(
-                            onClick = { onReorderProfiles(index, index + 1) },
-                            enabled = index < profiles.lastIndex,
-                        ) {
-                            Icon(
-                                imageVector = FlyCat.chevron,
-                                contentDescription = null,
-                                modifier = Modifier.rotate(90f),
-                            )
-                        }
-                    }
-                }
+                ProfileCard(
+                    profile = profile,
+                    workDir = importedDir,
+                    isDownloading = isDownloading,
+                    onExport = onShareProfile,
+                    onUpdate = onUpdateProfile,
+                    onDelete = onDeleteProfile,
+                    onEdit = onEditProfile,
+                    onToggleEnabled = onToggleProfile,
+                    onMoveUp = if (index > 0) {
+                        { onReorderProfiles(index, index - 1) }
+                    } else {
+                        null
+                    },
+                    onMoveDown = if (index < profiles.lastIndex) {
+                        { onReorderProfiles(index, index + 1) }
+                    } else {
+                        null
+                    },
+                )
             }
         }
     }

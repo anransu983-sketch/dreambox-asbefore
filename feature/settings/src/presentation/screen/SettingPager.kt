@@ -304,7 +304,10 @@ fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
     val mmkv: MMKV = koinInject(named("settings"))
     val modules = defaultModules()
     val hiddenKeys = loadHiddenModules(mmkv)
-    val visibleModules = modules.distinctBy { it.key }.filter { it.key !in hiddenKeys }
+    // 覆写/Meta/实验室已收进底栏「工具」页，「更多」里不再重复出现。
+    val movedToTools = setOf("override", "meta", "lab")
+    val visibleModules =
+        modules.distinctBy { it.key }.filter { it.key !in hiddenKeys && it.key !in movedToTools }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         visibleModules.forEach { module ->

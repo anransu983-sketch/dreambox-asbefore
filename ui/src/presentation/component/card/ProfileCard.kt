@@ -56,6 +56,8 @@ import com.suanran.dreambox.presentation.icon.flycat.CircleFadingArrowUp
 import com.suanran.dreambox.presentation.icon.flycat.Delete
 import com.suanran.dreambox.presentation.icon.flycat.Edit
 import com.suanran.dreambox.presentation.icon.flycat.Share
+import com.suanran.dreambox.presentation.icon.flycat.chevron
+import androidx.compose.ui.draw.rotate
 import com.suanran.dreambox.presentation.theme.AppTheme
 import com.suanran.dreambox.core.util.format.ByteFormatter
 import com.suanran.dreambox.presentation.util.enabled
@@ -93,6 +95,8 @@ fun ProfileCard(
     onEdit: (Profile) -> Unit,
     onToggleEnabled: (Profile) -> Unit,
     onOverrideSettings: ((Profile) -> Unit)? = null,
+    onMoveUp: (() -> Unit)? = null,
+    onMoveDown: (() -> Unit)? = null,
     @SuppressLint("ModifierParameter") modifier: Modifier = Modifier,
 ) {
     val spacing = AppTheme.spacing
@@ -149,6 +153,38 @@ fun ProfileCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+
+            // 排序箭头收进卡内标题行，不再悬在卡片外面。
+            if (onMoveUp != null || onMoveDown != null) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(
+                        onClick = { onMoveUp?.invoke() },
+                        enabled = onMoveUp != null,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = FlyCat.chevron,
+                            contentDescription = null,
+                            tint = actionIconTint,
+                            modifier = Modifier.size(18.dp).rotate(-90f)
+                                .alpha(if (onMoveUp != null) 1f else 0.25f),
+                        )
+                    }
+                    IconButton(
+                        onClick = { onMoveDown?.invoke() },
+                        enabled = onMoveDown != null,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = FlyCat.chevron,
+                            contentDescription = null,
+                            tint = actionIconTint,
+                            modifier = Modifier.size(18.dp).rotate(90f)
+                                .alpha(if (onMoveDown != null) 1f else 0.25f),
+                        )
+                    }
+                }
             }
 
             Switch(
