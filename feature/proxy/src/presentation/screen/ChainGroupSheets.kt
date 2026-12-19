@@ -21,9 +21,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.util.ChainGroup
 import com.suanran.dreambox.core.util.ChainGroupLogic
+import com.suanran.dreambox.core.util.ChainNodeCatalog
 import com.suanran.dreambox.presentation.component.dialog.AppActionBottomSheet
 import com.suanran.dreambox.presentation.theme.LocalSpacing
 import top.yukonga.miuix.kmp.basic.Switch
@@ -32,75 +32,85 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
  * 链式组管理抽屉：已有链式组（状态/停用/删除）+ 一键创建卡片。
- * 创建走磁吸卡片：名字直接在卡片里输入，入口/出口点选，
- * 智能预选香港/hk 当入口、圣何塞/cn2 当出口，用户可改。
+ * 1.276 入口/出口跨全部已导入配置枚举、按配置名分组显示
+ * （香港与圣何塞本就是两个独立配置），智能预选香港/hk 入口、
+ * 圣何塞/cn2 出口，用户可改。创建走磁吸卡片，名字卡内输入。
  */
 @Composable
 internal fun ChainGroupsSheet(
     show: Boolean,
     chains: List<ChainGroup>,
-    leafNodes: List<Proxy>,
+    scan: ChainNodeCatalog.Scan,
+    onRefresh: () -> Unit,
     takenNames: Set<String>,
     onDismiss: () -> Unit,
     onCreate: (
         desiredName: String,
-        entryName: String,
-        exitName: String,
-        candidates: List<ChainGroupLogic.Candidate>,
+        entry: ChainGroupLogic.Candidate,
+        exit: ChainGroupLogic.Candidate,
         takenNames: Set<String>,
     ) -> String?,
     onDelete: (String) -> Unit,
     onSetEnabled: (String, Boolean) -> Unit,
 ) {
     val spacing = LocalSpacing.current
-    val candidates = remember(leafNodes, chains) {
-        val chainNames = chains.flatMap { listOf(it.name, it.chainProxyName) }.toSet()
-        leafNodes
-            .filter { it.name !in chainNames && it.name !in ChainGroupLogic.RESERVED_NODE_NAMES }
-            .map { ChainGroupLogic.Candidate(it.name, it.type) }
+    val candidates = remember(scan, chains) {
+        val chainNames = chains.flatMap {
+            listOf(it.name, it.chainProxyName, it.entryDirectName, it.exitDirectName)
+        }.toSet()
+        scan.candidates.filter { it.name !in chainNames }
     }
-    val presentNames = remember(leafNodes) { leafNodes.map { it.name }.toSet() }
 
-    var entryName by remember { mutableStateOf("") }
-    var exitName by remember { mutableStateOf("") }
+    var entryKey by remember { mutableStateOf("") }
+    var exitKey by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var nameTouched by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf<String?>(null) } // "entry" / "exit" / null
     var createError by remember { mutableStateOf<String?>(null) }
 
+    val entry = candidates.firstOrNull { it.key == entryKey }
+    val exit = candidates.firstOrNull { it.key == exitKey }
+
+    LaunchedEffect(show) {
+        if (show) onRefresh()
+    }
     LaunchedEffect(show, candidates) {
         if (!show) return@LaunchedEffect
         createError = null
         picking = null
-        val preselect = ChainGroupLogic.smartPreselect(candidates)
-        if (preselect != null &&
-            (entryName !in candidates.map { it.name } || exitName !in candidates.map { it.name })
-        ) {
-            entryName = preselect.first
-            exitName = preselect.second
-            if (!nameTouched) name = ChainGroupLogic.defaultName(entryName, exitName)
+        val keys = candidates.map { it.key }.toSet()
+        if (entryKey !in keys || exitKey !in keys) {
+            val preselect = ChainGroupLogic.smartPreselect(candidates)
+            if (preselect != null) {
+                entryKey = preselect.first.key
+                exitKey = preselect.second.key
+                if (!nameTouched) {
+                    name = ChainGroupLogic.defaultName(preselect.first.name, preselect.second.name)
+                }
+            }
         }
     }
 
-    fun pickNode(nodeName: String) {
+    fun pickNode(candidate: ChainGroupLogic.Candidate) {
         when (picking) {
-            "entry" -> entryName = nodeName
-            "exit" -> exitName = nodeName
+            "entry" -> entryKey = candidate.key
+            "exit" -> exitKey = candidate.key
         }
         picking = null
         createError = null
-        if (!nameTouched && entryName.isNotBlank() && exitName.isNotBlank()) {
-            name = ChainGroupLogic.defaultName(entryName, exitName)
+        if (!nameTouched) {
+            val e = candidates.firstOrNull { it.key == entryKey }
+            val x = candidates.firstOrNull { it.key == exitKey }
+            if (e != null && x != null) name = ChainGroupLogic.defaultName(e.name, x.name)
         }
     }
 
-    val exitType = candidates.firstOrNull { it.name == exitName }?.type.orEmpty()
-    val udpWarning = ChainGroupLogic.udpExitWarning(exitType)
-    val liveError = remember(name, entryName, exitName, candidates, chains) {
-        if (entryName.isBlank() && exitName.isBlank()) {
+    val udpWarning = ChainGroupLogic.udpExitWarning(exit?.type.orEmpty())
+    val liveError = remember(name, entry, exit, chains) {
+        if (entry == null && exit == null) {
             null
         } else {
-            ChainGroupLogic.validate(name, entryName, exitName, candidates, chains)
+            ChainGroupLogic.validate(name, entry, exit, chains)
         }
     }
 
@@ -117,7 +127,7 @@ internal fun ChainGroupsSheet(
         ) {
             Text(
                 text = "手机先连入口节点，再经入口拨号到出口节点出网（港进美出）。" +
-                    "组内手动选择、断了显示断，不会自动切到别的节点。",
+                    "入口和出口可以来自不同配置。组内手动选择、断了显示断，不会自动切到别的节点。",
                 style = MiuixTheme.textStyles.footnote1,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 modifier = Modifier.padding(bottom = spacing.space12),
@@ -141,7 +151,8 @@ internal fun ChainGroupsSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "入口 ${chain.entryName} → 出口 ${chain.exitName}",
+                                    text = "入口 ${sideLabel(chain.entryProfileName, chain.entryName)}" +
+                                        " → 出口 ${sideLabel(chain.exitProfileName, chain.exitName)}",
                                     style = MiuixTheme.textStyles.footnote1,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                     maxLines = 2,
@@ -154,7 +165,9 @@ internal fun ChainGroupsSheet(
                             )
                         }
                         val invalid = if (chain.enabled) {
-                            ChainGroupLogic.invalidReason(chain, presentNames)
+                            ChainGroupLogic.invalidReason(
+                                chain, scan.candidates, scan.profileNames, scan.profileErrors,
+                            )
                         } else {
                             null
                         }
@@ -197,7 +210,7 @@ internal fun ChainGroupsSheet(
                     )
                     if (candidates.size < 2) {
                         Text(
-                            text = "当前配置真实节点不足两个，先导入含入口和出口节点的配置。",
+                            text = "全部配置里真实节点不足两个，先导入含入口和出口节点的配置。",
                             style = MiuixTheme.textStyles.footnote1,
                             color = MiuixTheme.colorScheme.error,
                         )
@@ -215,21 +228,21 @@ internal fun ChainGroupsSheet(
                         )
                         NodePickRow(
                             label = "入口节点（离你近）",
-                            value = entryName,
+                            value = entry?.display.orEmpty(),
                             expanded = picking == "entry",
                             onClick = { picking = if (picking == "entry") null else "entry" },
                         )
                         if (picking == "entry") {
-                            NodePickList(candidates, entryName) { pickNode(it) }
+                            NodePickList(candidates, entryKey) { pickNode(it) }
                         }
                         NodePickRow(
                             label = "出口节点（网站看到的 IP）",
-                            value = exitName,
+                            value = exit?.display.orEmpty(),
                             expanded = picking == "exit",
                             onClick = { picking = if (picking == "exit") null else "exit" },
                         )
                         if (picking == "exit") {
-                            NodePickList(candidates, exitName) { pickNode(it) }
+                            NodePickList(candidates, exitKey) { pickNode(it) }
                         }
                         if (udpWarning != null) {
                             Text(
@@ -250,13 +263,13 @@ internal fun ChainGroupsSheet(
                         }
                         top.yukonga.miuix.kmp.basic.Button(
                             onClick = {
-                                val error = onCreate(
-                                    name,
-                                    entryName,
-                                    exitName,
-                                    candidates,
-                                    takenNames,
-                                )
+                                val e = entry
+                                val x = exit
+                                val error = if (e == null || x == null) {
+                                    "先选入口节点和出口节点"
+                                } else {
+                                    onCreate(name, e, x, takenNames)
+                                }
                                 if (error != null) {
                                     createError = error
                                 } else {
@@ -274,6 +287,9 @@ internal fun ChainGroupsSheet(
         }
     }
 }
+
+private fun sideLabel(profileName: String, nodeName: String): String =
+    if (profileName.isBlank()) nodeName else "$profileName · $nodeName"
 
 @Composable
 private fun NodePickRow(
@@ -311,40 +327,57 @@ private fun NodePickRow(
     }
 }
 
+/** 按配置名分组的节点列表：配置名作小标题，行内 节点名+协议。 */
 @Composable
 private fun NodePickList(
     candidates: List<ChainGroupLogic.Candidate>,
-    selected: String,
-    onPick: (String) -> Unit,
+    selectedKey: String,
+    onPick: (ChainGroupLogic.Candidate) -> Unit,
 ) {
     val spacing = LocalSpacing.current
-    LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
-        items(candidates, key = { it.name }) { candidate ->
-            Row(
-                modifier = Modifier.fillMaxWidth()
-                    .clickable { onPick(candidate.name) }
-                    .padding(vertical = spacing.space8, horizontal = spacing.space8),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+    val grouped = remember(candidates) {
+        candidates.groupBy { it.profileName.ifBlank { "当前配置" } }
+    }
+    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+        grouped.forEach { (profileName, nodes) ->
+            item(key = "header-$profileName") {
                 Text(
-                    text = candidate.name,
-                    style = MiuixTheme.textStyles.body2,
-                    color = MiuixTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = candidate.type,
-                    style = MiuixTheme.textStyles.footnote1,
+                    text = profileName,
+                    style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.Bold),
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(
+                        top = spacing.space12, bottom = spacing.space4,
+                        start = spacing.space8,
+                    ),
                 )
-                if (candidate.name == selected) {
+            }
+            items(nodes, key = { it.key }) { candidate ->
+                Row(
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable { onPick(candidate) }
+                        .padding(vertical = spacing.space8, horizontal = spacing.space8),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        text = "  ✓",
+                        text = candidate.name,
                         style = MiuixTheme.textStyles.body2,
-                        color = MiuixTheme.colorScheme.primary,
+                        color = MiuixTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    Text(
+                        text = candidate.type,
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                    if (candidate.key == selectedKey) {
+                        Text(
+                            text = "  ✓",
+                            style = MiuixTheme.textStyles.body2,
+                            color = MiuixTheme.colorScheme.primary,
+                        )
+                    }
                 }
             }
         }

@@ -46,6 +46,7 @@ import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.core.util.ChainGroup
 import com.suanran.dreambox.core.util.ChainGroupLogic
 import com.suanran.dreambox.core.util.ChainGroupStore
+import com.suanran.dreambox.core.util.ChainNodeCatalog
 import com.suanran.dreambox.core.util.EnvironmentProbe
 import com.suanran.dreambox.core.util.NodeVisibility
 import com.suanran.dreambox.core.util.NodeVisibilityStore
@@ -187,6 +188,10 @@ class ProxyViewModel(
     /** 链式组定义（全局存储，见 ChainGroupStore）：入口→出口 dialer-proxy，手动 select 不漂移。 */
     private val _chainGroups = MutableStateFlow<List<ChainGroup>>(emptyList())
     val chainGroups: StateFlow<List<ChainGroup>> = _chainGroups.asStateFlow()
+
+    /** 跨全部配置的真实节点目录（链式组入口/出口选择器用，1.276）。 */
+    private val _chainScan = MutableStateFlow(ChainNodeCatalog.Scan())
+    val chainScan: StateFlow<ChainNodeCatalog.Scan> = _chainScan.asStateFlow()
 
     /** 触发时强停绑定应用（需 Shizuku，默认关）。 */
     private val _appBindingForceStopOnTrip = MutableStateFlow(false)
@@ -1293,8 +1298,21 @@ class ProxyViewModel(
     fun bindingBypassWarning(packageName: String): String? = null
 
     private suspend fun reloadChainGroups() {
-        _chainGroups.value =
-            withContext(Dispatchers.IO) { ChainGroupStore.load(appContext.filesDir) }
+        val profiles = runCatching { profileRepository.queryAllProfiles() }
+            .getOrDefault(emptyList())
+        val (chains, scan) = withContext(Dispatchers.IO) {
+            ChainGroupStore.load(appContext.filesDir) to ChainNodeCatalog.scan(
+                appContext.filesDir,
+                profiles.map { ChainNodeCatalog.ProfileRef(it.uuid.toString(), it.name) },
+            )
+        }
+        _chainGroups.value = chains
+        _chainScan.value = scan
+    }
+
+    /** 打开链式组抽屉时刷新：订阅刚更新/配置刚导入也要立刻可选。 */
+    fun refreshChainGroups() {
+        viewModelScope.launch { reloadChainGroups() }
     }
 
     /**
@@ -1303,21 +1321,26 @@ class ProxyViewModel(
      */
     fun createChainGroup(
         desiredName: String,
-        entryName: String,
-        exitName: String,
-        candidates: List<ChainGroupLogic.Candidate>,
+        entry: ChainGroupLogic.Candidate,
+        exit: ChainGroupLogic.Candidate,
         takenNames: Set<String>,
     ): String? {
         val existing = _chainGroups.value
-        ChainGroupLogic.validate(desiredName, entryName, exitName, candidates, existing)
+        ChainGroupLogic.validate(desiredName, entry, exit, existing)
             ?.let { return it }
-        val taken = takenNames + existing.flatMap { listOf(it.name, it.chainProxyName) }
+        val taken = takenNames + existing.flatMap {
+            listOf(it.name, it.chainProxyName, it.entryDirectName, it.exitDirectName)
+        }
         val name = ChainGroupLogic.uniqueName(desiredName, taken)
         val chain = ChainGroup(
             id = "chain-" + System.currentTimeMillis().toString(36),
             name = name,
-            entryName = entryName,
-            exitName = exitName,
+            entryName = entry.name,
+            exitName = exit.name,
+            entryProfileUuid = entry.profileUuid,
+            entryProfileName = entry.profileName,
+            exitProfileUuid = exit.profileUuid,
+            exitProfileName = exit.profileName,
             enabled = true,
             createdAt = System.currentTimeMillis(),
         )

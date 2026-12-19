@@ -99,6 +99,9 @@ object YamlCodec {
                 }
         }
 
+    /** YAML 解析出的任意值转 JsonElement（链式组跨配置克隆节点定义注入用）。 */
+    fun jsonElementOf(value: Any?): JsonElement = toJsonElement(value)
+
     private fun toJsonElement(value: Any?): JsonElement =
         when (value) {
             null -> JsonNull

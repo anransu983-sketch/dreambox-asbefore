@@ -96,6 +96,7 @@ import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.core.util.ChainGroup
 import com.suanran.dreambox.core.util.ChainGroupLogic
+import com.suanran.dreambox.core.util.ChainNodeCatalog
 import com.suanran.dreambox.core.model.proxy.ProxyDisplayMode
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
 import com.suanran.dreambox.core.model.proxy.ProxySortMode
@@ -208,6 +209,7 @@ fun ProxyPager(
     val nodeVisibility by proxyViewModel.nodeVisibility.collectAsStateWithLifecycle()
     val appBindings by proxyViewModel.appBindings.collectAsStateWithLifecycle()
     val chainGroups by proxyViewModel.chainGroups.collectAsStateWithLifecycle()
+    val chainScan by proxyViewModel.chainScan.collectAsStateWithLifecycle()
     val appBindingForceStopOnTrip by
         proxyViewModel.appBindingForceStopOnTrip.collectAsStateWithLifecycle()
     val appBindingFreezeOnTrip by
@@ -592,6 +594,8 @@ fun ProxyPager(
                             onRestoreNode = proxyViewModel::restoreNode,
                             appBindings = appBindings,
                             chainGroups = chainGroups,
+                            chainScan = chainScan,
+                            onRefreshChainGroups = proxyViewModel::refreshChainGroups,
                             onCreateChainGroup = proxyViewModel::createChainGroup,
                             onDeleteChainGroup = proxyViewModel::deleteChainGroup,
                             onSetChainGroupEnabled = proxyViewModel::setChainGroupEnabled,
@@ -916,13 +920,14 @@ internal fun NodeListPage(
     onRestoreNode: (String) -> Unit = {},
     appBindings: List<AppBinding> = emptyList(),
     chainGroups: List<ChainGroup> = emptyList(),
+    chainScan: ChainNodeCatalog.Scan = ChainNodeCatalog.Scan(),
+    onRefreshChainGroups: () -> Unit = {},
     onCreateChainGroup: (
         String,
-        String,
-        String,
-        List<ChainGroupLogic.Candidate>,
+        ChainGroupLogic.Candidate,
+        ChainGroupLogic.Candidate,
         Set<String>,
-    ) -> String? = { _, _, _, _, _ -> null },
+    ) -> String? = { _, _, _, _ -> null },
     onDeleteChainGroup: (String) -> Unit = {},
     onSetChainGroupEnabled: (String, Boolean) -> Unit = { _, _ -> },
     bindableApps: List<ProxyViewModel.BindableApp> = emptyList(),
@@ -1197,7 +1202,8 @@ internal fun NodeListPage(
     ChainGroupsSheet(
         show = chainGroupsSheetVisible,
         chains = chainGroups,
-        leafNodes = leafNodes,
+        scan = chainScan,
+        onRefresh = onRefreshChainGroups,
         takenNames = remember(allGroups, leafNodes) {
             allGroups.map { it.name }.toSet() + leafNodes.map { it.name }.toSet()
         },
