@@ -14,8 +14,9 @@ const end = kt.indexOf('""".trimMargin()');
 if (start < 0 || end < 0) throw new Error("JS 模板定位失败");
 const template = kt.slice(start + 'return """'.length, end).split("\n")
   .map((l) => l.replace(/^\s*\|/, "")).join("\n");
-const buildMain = (chains) =>
-  new Function(`${template.replace("$chainsJson", JSON.stringify(chains))}; return main;`)();
+const buildMain = (chains, disabled = []) =>
+  new Function(`${template.replace("$chainsJson", JSON.stringify(chains))
+    .replace("$disabledJson", JSON.stringify(disabled))}; return main;`)();
 let failures = 0;
 const check = (label, cond) => { console.log(`${cond ? "PASS" : "FAIL"} ${label}`); if (!cond) failures++; };
 
@@ -163,6 +164,40 @@ const crossChain = { ...base,
     "feature/proxy/src/presentation/viewmodel/ProxyViewModel.kt"), "utf8");
   check("自检不查 queryRules", !/runChainSelfCheck[\s\S]{0,3000}queryRules/.test(vm));
   check("自检不切换选择", !/runChainSelfCheck[\s\S]{0,3000}selectProxy\(/.test(vm));
+}
+// 12) 链式组追加进现有 select 组（1.276 真机缺陷：Proxy 里没有链式）
+{
+  const profile = () => ({ proxies: [structuredClone(hk)],
+    "proxy-groups": [
+      { name: "Proxy", type: "select", proxies: [hk.name, "Auto"], now: hk.name },
+      { name: "AI 增强", type: "select", proxies: ["Proxy"], now: "Proxy" },
+      { name: "漏网之鱼", type: "select", proxies: ["Proxy"], now: "Proxy" },
+      { name: "Auto", type: "url-test", proxies: [hk.name] },
+      { name: "GLOBAL", type: "select", proxies: ["DIRECT", "Proxy"], now: "DIRECT" },
+      { name: "dreambox-mitm-out", type: "select", proxies: [hk.name] },
+    ] });
+  const out = buildMain([crossChain])(profile());
+  const byName = (n) => out["proxy-groups"].find((g) => g.name === n);
+  check("Proxy 组含链式组", byName("Proxy")?.proxies?.includes(base.name));
+  check("AI增强组含链式组", byName("AI 增强")?.proxies?.includes(base.name));
+  check("漏网之鱼组含链式组", byName("漏网之鱼")?.proxies?.includes(base.name));
+  check("url-test 组不追加", !byName("Auto")?.proxies?.includes(base.name));
+  check("GLOBAL 不追加", !byName("GLOBAL")?.proxies?.includes(base.name));
+  check("内部组不追加", !byName("dreambox-mitm-out")?.proxies?.includes(base.name));
+  check("原选中项不变", byName("Proxy")?.now === hk.name && byName("AI 增强")?.now === "Proxy");
+  const twice = buildMain([crossChain])(structuredClone(out));
+  check("重复注入 Proxy 不重复添加",
+    twice["proxy-groups"].find((g) => g.name === "Proxy")
+      ?.proxies?.filter((m) => m === base.name).length === 1);
+  // 停用：disabledNames 传入后组与引用移除
+  const off = buildMain([], [base.name])(structuredClone(out));
+  check("停用后链式组移除", !off["proxy-groups"].some((g) => g.name === base.name));
+  check("停用后 Proxy 引用移除",
+    !off["proxy-groups"].find((g) => g.name === "Proxy")?.proxies?.includes(base.name));
+  // 删除：新 profile 重新编译不再追加（源 profile 无链式引用）
+  const fresh = buildMain([])(profile());
+  check("删除后重新编译 Proxy 无链式",
+    !fresh["proxy-groups"].find((g) => g.name === "Proxy")?.proxies?.includes(base.name));
 }
 console.log(failures === 0 ? "ALL PASS" : `${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

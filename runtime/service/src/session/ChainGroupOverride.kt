@@ -40,11 +40,13 @@ object ChainGroupOverride {
     const val FILE_NAME = "__chain_groups__.js"
 
     fun materialize(filesDir: File, profileDir: File): OverrideSpec? {
-        val chains = ChainGroupStore.load(filesDir).filter { it.enabled }
-        if (chains.isEmpty()) return null
+        val all = ChainGroupStore.load(filesDir)
+        val chains = all.filter { it.enabled }
+        val disabledNames = all.filter { !it.enabled }.map { it.name }
+        if (chains.isEmpty() && disabledNames.isEmpty()) return null
         profileDir.mkdirs()
         val file = File(profileDir, FILE_NAME)
-        file.writeText(buildScript(filesDir, profileDir.name, chains))
+        file.writeText(buildScript(filesDir, profileDir.name, chains, disabledNames))
         return OverrideSpec(path = file.absolutePath, ext = "js")
     }
 
@@ -87,7 +89,12 @@ object ChainGroupOverride {
         }
     }
 
-    fun buildScript(filesDir: File, activeProfileUuid: String, chains: List<ChainGroup>): String {
+    fun buildScript(
+        filesDir: File,
+        activeProfileUuid: String,
+        chains: List<ChainGroup>,
+        disabledNames: List<String> = emptyList(),
+    ): String {
         val chainsJson =
             JsonArray(
                 chains.map { chain ->
@@ -114,10 +121,11 @@ object ChainGroupOverride {
                     )
                 },
             ).toString()
+        val disabledJson = JsonArray(disabledNames.map { JsonPrimitive(it) }).toString()
         return """
             |function main(profile) {
             |  var chains = $chainsJson;
-            |  if (!chains.length) return profile;
+            |  var disabledChainNames = $disabledJson;
             |  var proxies = Array.isArray(profile.proxies) ? profile.proxies : [];
             |  var groups = Array.isArray(profile["proxy-groups"]) ? profile["proxy-groups"] : [];
             |  var stripNames = {};
@@ -137,6 +145,22 @@ object ChainGroupOverride {
             |  groups = groups.filter(function (g) {
             |    return !(g && typeof g.name === "string" && chainGroupNames[g.name]);
             |  });
+            |  // 停用的链式组：组本身与各组里的引用一并移除。
+            |  if (disabledChainNames.length) {
+            |    var disabledSet = {};
+            |    for (var di = 0; di < disabledChainNames.length; di++) {
+            |      disabledSet[disabledChainNames[di]] = true;
+            |    }
+            |    groups = groups.filter(function (g) {
+            |      return !(g && typeof g.name === "string" && disabledSet[g.name]);
+            |    });
+            |    for (var dg = 0; dg < groups.length; dg++) {
+            |      var dgrp = groups[dg];
+            |      if (dgrp && Array.isArray(dgrp.proxies)) {
+            |        dgrp.proxies = dgrp.proxies.filter(function (m) { return !disabledSet[m]; });
+            |      }
+            |    }
+            |  }
             |  var proxyByName = {};
             |  var taken = {};
             |  for (var j = 0; j < proxies.length; j++) {
@@ -198,6 +222,22 @@ object ChainGroupOverride {
             |    if (exit && members.indexOf(exit.directName) < 0) members.push(exit.directName);
             |    if (entry && members.indexOf(entry.directName) < 0) members.push(entry.directName);
             |    groups.push({ name: chain.name, type: "select", proxies: members });
+            |  }
+            |  // 链式组追加进现有 select 策略组（Proxy/AI增强/漏网之鱼等），
+            |  // 用户才能把主流量切到链式（1.276 真机缺陷：链式组是孤立
+            |  // SELECTOR，Proxy 里选不到）。排除 GLOBAL、非 select 组、
+            |  // 链式组自身与内部组；去重幂等；不碰各组 now/fixed 选中项。
+            |  for (var ag = 0; ag < groups.length; ag++) {
+            |    var grp = groups[ag];
+            |    if (!grp || typeof grp.name !== "string") continue;
+            |    if (chainGroupNames[grp.name]) continue;
+            |    if (grp.name === "GLOBAL" || grp.name === "dreambox-mitm-out") continue;
+            |    if (grp.name.indexOf("__appbind_") === 0) continue;
+            |    if (String(grp.type || "").toLowerCase() !== "select") continue;
+            |    if (!Array.isArray(grp.proxies)) grp.proxies = [];
+            |    for (var ac = 0; ac < chains.length; ac++) {
+            |      if (grp.proxies.indexOf(chains[ac].name) < 0) grp.proxies.push(chains[ac].name);
+            |    }
             |  }
             |  profile.proxies = proxies;
             |  profile["proxy-groups"] = groups;
