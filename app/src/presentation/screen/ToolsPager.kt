@@ -55,7 +55,7 @@ import com.suanran.dreambox.presentation.icon.FlyCat
 import com.suanran.dreambox.presentation.icon.flycat.chevron
 import com.suanran.dreambox.presentation.icon.flycat.GitMerge
 import com.suanran.dreambox.presentation.icon.flycat.Folders
-import com.suanran.dreambox.presentation.icon.flycat.Clock
+import com.suanran.dreambox.presentation.icon.flycat.clock
 import com.suanran.dreambox.presentation.icon.flycat.LayoutPanelLeft
 import com.suanran.dreambox.presentation.icon.flycat.Meta
 import com.suanran.dreambox.presentation.icon.flycat.PackageCheck
@@ -107,7 +107,7 @@ fun ToolsPager(mainInnerPadding: PaddingValues) {
             entries = listOf(
                 ToolEntry("覆写", "对配置里的规则、代理组、DNS 等做二次编辑", Route.Override, FlyCat.GitMerge, Color(0xFF5E5CE6)),
                 ToolEntry("Providers", "规则集 / 节点 Provider 的来源与更新状态", Route.Providers, FlyCat.Folders, Color(0xFF0A84FF)),
-                ToolEntry("临时规则", "域名/IP/应用临时直连、代理或拒绝，过期自动失效，重启清掉", Route.ToolboxTempRules, FlyCat.Clock, Color(0xFFFF9F0A)),
+                ToolEntry("临时规则", "域名/IP/应用临时直连、代理或拒绝，过期自动失效，重启清掉", Route.ToolboxTempRules, FlyCat.clock, Color(0xFFFF9F0A)),
             ),
         ),
         ToolSection(
