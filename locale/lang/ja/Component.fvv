@@ -114,8 +114,8 @@ Component = {
     BottomBar = {
         Home = "ホーム"
         Proxy = "プロキシ"
-        Config = "設定"
-        Setting = "設定"
+        Tools = "ツール"
+        More = "その他"
     }
 
     Editor = {

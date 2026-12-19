@@ -24,6 +24,7 @@ package com.suanran.dreambox.feature.profiles.presentation.screen
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
@@ -53,6 +54,11 @@ import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 
 import android.provider.Settings
 import androidx.compose.animation.core.Animatable
@@ -312,6 +318,99 @@ private fun ProfilesList(
     }
 }
 
+/**
+ * 配置的"更多"内嵌版：没有自己的 Scaffold/顶栏/懒加载列表，给"更多"页第一节直接塞进它的
+ * ScreenLazyColumn 当一个 item 用。配置通常只有个位数份（4 份常态），没有虚拟化滚动的必要；
+ * 拖拽排序和外层列表的滑动手势会打架，所以这里换成每张卡片侧边的上移/下移箭头。
+ */
+@Composable
+internal fun ProfilesSummarySection(
+    profiles: List<Profile>,
+    isDownloading: Boolean,
+    onUpdateAll: (() -> Unit)? = null,
+    onAddProfile: () -> Unit,
+    onReorderProfiles: (Int, Int) -> Unit,
+    onShareProfile: (Profile) -> Unit,
+    onUpdateProfile: (Profile) -> Unit,
+    onDeleteProfile: (Profile) -> Unit,
+    onEditProfile: (Profile) -> Unit,
+    onToggleProfile: (Profile) -> Unit,
+) {
+    val importedDir = LocalContext.current.filesDir.resolve("imported")
+
+    Column(verticalArrangement = Arrangement.spacedBy(UiDp.dp8)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = UiDp.dp4),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = FlyTxt.ProfilesPage.Title,
+                style = MiuixTheme.textStyles.title4,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(UiDp.dp4)) {
+                if (onUpdateAll != null) {
+                    IconButton(onClick = onUpdateAll) {
+                        Icon(
+                            imageVector = FlyCat.CircleFadingArrowUp,
+                            contentDescription = FlyTxt.ProfilesPage.Action.UpdateAll,
+                        )
+                    }
+                }
+                IconButton(onClick = onAddProfile) {
+                    Icon(
+                        imageVector = FlyCat.BadgePlus,
+                        contentDescription = FlyTxt.ProfilesPage.Action.AddProfile,
+                    )
+                }
+            }
+        }
+
+        if (profiles.isEmpty()) {
+            CenteredText(
+                firstLine = FlyTxt.ProfilesPage.Empty.NoProfiles,
+                secondLine = FlyTxt.ProfilesPage.Empty.Hint,
+            )
+        } else {
+            profiles.forEachIndexed { index, profile ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ProfileCard(
+                        profile = profile,
+                        workDir = importedDir,
+                        isDownloading = isDownloading,
+                        modifier = Modifier.weight(1f),
+                        onExport = onShareProfile,
+                        onUpdate = onUpdateProfile,
+                        onDelete = onDeleteProfile,
+                        onEdit = onEditProfile,
+                        onToggleEnabled = onToggleProfile,
+                    )
+                    Column {
+                        IconButton(
+                            onClick = { onReorderProfiles(index, index - 1) },
+                            enabled = index > 0,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.KeyboardArrowUp,
+                                contentDescription = null,
+                            )
+                        }
+                        IconButton(
+                            onClick = { onReorderProfiles(index, index + 1) },
+                            enabled = index < profiles.lastIndex,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.KeyboardArrowDown,
+                                contentDescription = null,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private const val SKY_PROFILES_PAGE = false
 
 private const val SKY_PROFILES_URI = "file:///android_asset/sky_profiles_workshop.webp"
@@ -341,7 +440,7 @@ private fun SkyProfileScene(
 ) {
     val pager = LocalMainPagerState.current
     val navigator = LocalNavigator.current
-    val active = pager.selectedPage == BottomBarDestination.Config.ordinal
+    val active = pager.selectedPage == BottomBarDestination.More.ordinal
     SkyStatusBarIcons(active)
     val handlePageChange = LocalHandlePageChange.current
     val ctx = LocalContext.current

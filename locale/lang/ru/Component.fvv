@@ -114,8 +114,8 @@ Component = {
     BottomBar = {
         Home = "Главная"
         Proxy = "Прокси"
-        Config = "Профили"
-        Setting = "Настройки"
+        Tools = "Инструменты"
+        More = "Ещё"
     }
 
     Editor = {

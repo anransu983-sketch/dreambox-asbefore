@@ -114,8 +114,8 @@ Component = {
     BottomBar = {
         Home = "首页"
         Proxy = "代理"
-        Config = "配置"
-        Setting = "设置"
+        Tools = "工具"
+        More = "更多"
     }
 
     Editor = {

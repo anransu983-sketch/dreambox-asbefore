@@ -91,9 +91,9 @@ import com.suanran.dreambox.locale.FlyTxt
 import com.suanran.dreambox.presentation.icon.FlyCat
 import com.suanran.dreambox.presentation.icon.flycat.Activity
 import com.suanran.dreambox.presentation.icon.flycat.ArrowDownUp
-import com.suanran.dreambox.presentation.icon.flycat.Bolt
 import com.suanran.dreambox.presentation.icon.flycat.House
-import com.suanran.dreambox.presentation.icon.flycat.PackageCheck
+import com.suanran.dreambox.presentation.icon.flycat.List
+import com.suanran.dreambox.presentation.icon.flycat.Settings2
 import com.suanran.dreambox.presentation.navigation.Navigator
 import com.suanran.dreambox.presentation.theme.AnimationSpecs
 import com.suanran.dreambox.presentation.theme.AppTheme
@@ -271,11 +271,9 @@ private fun FloatingBottomBarContent(isVisible: Boolean = true) {
                 )
             }
         }
-    // Home is the full-bleed sky-island scene: its places replace the bar there.
+    // 天空之城降级为外观皮肤后，首页恢复成普通仪表盘页面，底栏不再对它特判隐藏。
     val bottomBarVisible =
-        isVisible &&
-            page != BottomBarDestination.Home.ordinal &&
-            (bottomBarScrollBehavior?.isBottomBarVisible ?: true)
+        isVisible && (bottomBarScrollBehavior?.isBottomBarVisible ?: true)
     val density = LocalDensity.current
     val opacity = AppTheme.opacity
     val exitOffsetPx =
@@ -577,15 +575,16 @@ private fun RowScope.LegacyBottomNavigationTabItem(
 enum class BottomBarDestination(val icon: ImageVector) {
     Home(FlyCat.House),
     Proxy(FlyCat.ArrowDownUp),
-    Config(FlyCat.PackageCheck),
-    Setting(FlyCat.Bolt);
+    // TODO: Settings2/List 是占位图标，等图标流水线出 Wrench / Grid2x2(或 MoreHorizontal) 再换。
+    Tools(FlyCat.Settings2),
+    More(FlyCat.List);
 
     val label: String
         get() =
             when (this) {
                 Home -> FlyTxt.Component.BottomBar.Home
                 Proxy -> FlyTxt.Component.BottomBar.Proxy
-                Config -> FlyTxt.Component.BottomBar.Config
-                Setting -> FlyTxt.Component.BottomBar.Setting
+                Tools -> FlyTxt.Component.BottomBar.Tools
+                More -> FlyTxt.Component.BottomBar.More
             }
 }

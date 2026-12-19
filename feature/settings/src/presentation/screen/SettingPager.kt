@@ -293,7 +293,32 @@ fun SettingPager(mainInnerPadding: PaddingValues) {
     }
 }
 
-private const val SKY_SETTINGS_PAGE = true
+/**
+ * "更多"页里的设置模块一节：没有自己的 Scaffold/顶栏/懒加载列表，给外层 ScreenLazyColumn
+ * 当一个 item 用（跟 ProfilesSummarySection 同样的理由：模块就七八个，没必要再套一层 Lazy）。
+ * 列表内容和排序逻辑照抄 SettingPager，等工具页把该搬的条目（覆写/Meta 功能等）搬过去之后
+ * 这里再删对应的 SettingsModule 项。
+ */
+@Composable
+fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
+    val mmkv: MMKV = koinInject(named("settings"))
+    val modules = defaultModules()
+    val hiddenKeys = loadHiddenModules(mmkv)
+    val visibleModules = modules.distinctBy { it.key }.filter { it.key !in hiddenKeys }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        visibleModules.forEach { module ->
+            AnimeModuleCard(
+                module = module,
+                isDragging = false,
+                onClick = { module.route?.let { onOpen(it) } },
+            )
+        }
+    }
+}
+
+// 天空之城降级为皮肤，设置/更多恢复常规列表；旧场景分支留着没删，之后要做"飞艇皮肤"选项时还能接回来。
+private const val SKY_SETTINGS_PAGE = false
 
 /**
  * 设置页 · 天空版：飞艇整屏画，七个入口的字直接画在画里（气球=应用、左灯=实验室、
@@ -307,7 +332,7 @@ private fun SkySettingScene(
     onOpen: (Route) -> Unit,
 ) {
     val pager = LocalMainPagerState.current
-    val active = pager.selectedPage == BottomBarDestination.Setting.ordinal
+    val active = pager.selectedPage == BottomBarDestination.More.ordinal
     SkyStatusBarIcons(active)
     val handlePageChange = LocalHandlePageChange.current
     val proxyControl: ProxyControlContract = koinInject()

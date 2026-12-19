@@ -74,10 +74,8 @@ import com.suanran.dreambox.WebViewActivity
 import com.suanran.dreambox.core.contract.SubStoreSettings
 import com.suanran.dreambox.feature.home.presentation.screen.HomePager
 import com.suanran.dreambox.feature.home.presentation.viewmodel.HomeViewModel
-import com.suanran.dreambox.feature.profiles.presentation.screen.ProfilesPager
 import com.suanran.dreambox.feature.proxy.presentation.screen.ProxyPager
 import com.suanran.dreambox.feature.proxy.presentation.screen.ProxyShellNodeDetail
-import com.suanran.dreambox.feature.settings.presentation.screen.SettingPager
 import com.suanran.dreambox.feature.settings.presentation.viewmodel.AppSettingsViewModel
 import com.suanran.dreambox.presentation.component.layout.DualPaneLayout
 import com.suanran.dreambox.presentation.component.navigation.BottomBarContent
@@ -142,18 +140,9 @@ fun MainScreen(
     val bottomBarScrollBehavior = rememberBottomBarScrollBehavior(autoHideEnabled = mainScreenSettings.bottomBarAutoHide)
     val pagerFlingBehavior = rememberMainPagerFlingBehavior(mainPagerState.pagerState)
     var settledMainPage by remember { mutableIntStateOf(initialMainPage) }
-    // Floating nav bar (with the proxy FAB) shows on every page except the sky-island home, which has its own chrome.
-    val bottomBarVisible by
-        remember(settledMainPage, mainPagerState.selectedPage) {
-            derivedStateOf {
-                when {
-                    mainPagerState.selectedPage == 0 -> false
-                    mainPagerState.selectedPage == 3 && !windowLayoutMode.usesSplitShell -> false
-                    settledMainPage != 0 -> true
-                    else -> false
-                }
-            }
-        }
+    // 天空之城降级为皮肤后，首页和更多（原设置的飞艇场景）都恢复成普通页面，不再需要
+    // 特判隐藏悬浮底栏——四个页面现在一致显示底栏。
+    val bottomBarVisible = true
     val bottomBarBackground =
         MiuixTheme.colorScheme.run {
             surface.takeIf { background.luminance() < 0.5f } ?: background
@@ -217,8 +206,9 @@ fun MainScreen(
                 when (uri.lastPathSegment) {
                     "home" -> handlePageChange(0)
                     "proxy" -> handlePageChange(1)
-                    "profiles" -> handlePageChange(2)
-                    "settings" -> handlePageChange(3)
+                    "tools" -> handlePageChange(2)
+                    // 配置挪进"更多"首节，不再是独立页；旧的 profiles 深链和 settings 一样落到更多。
+                    "profiles", "settings", "more" -> handlePageChange(3)
                 }
             "screen" -> {
                 val route: Route? =
@@ -315,8 +305,8 @@ fun MainScreen(
                 if (reserveBottomBar) {
                     BottomEdgeScrim(
                         color = bottomBarScrimColor,
-                        // 首页（天空场景）没有底栏，这层给底栏垫底的渐变也必须关，否则浅色主题下屏幕底部糊出一大片白
-                        visible = bottomBarVisible && mainPagerState.selectedPage != 0 && bottomBarScrollBehavior.isBottomBarVisible,
+                        // 四个页面现在都有底栏，不用再按首页特判关掉这层垫底渐变。
+                        visible = bottomBarVisible && bottomBarScrollBehavior.isBottomBarVisible,
                         height = visibleBottomBarReservedHeight + UiDp.dp28,
                     )
                     Column(
@@ -478,7 +468,7 @@ internal fun MainRootPageContent(
                 isActive = selectedPage == 1,
             )
         }
-        2 -> ProfilesPager(mainInnerPadding)
-        3 -> SettingPager(mainInnerPadding)
+        2 -> ToolsPager(mainInnerPadding)
+        3 -> MorePager(mainInnerPadding)
     }
 }
