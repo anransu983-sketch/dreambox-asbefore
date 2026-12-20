@@ -60,7 +60,7 @@ fun MorePager(mainInnerPadding: PaddingValues) {
         }
     }
     val isDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
-    val canvasBg = if (isDark) MiuixTheme.colorScheme.background else Color(0xFFF5F5F7)
+    val canvasBg = if (isDark) MiuixTheme.colorScheme.background else Color(0xFFF2F2F7)
 
     Scaffold(
         topBar = { TopBar(title = FlyTxt.Component.BottomBar.More, scrollBehavior = scrollBehavior) },
@@ -69,7 +69,7 @@ fun MorePager(mainInnerPadding: PaddingValues) {
             modifier = Modifier.fillMaxSize().background(canvasBg),
             scrollBehavior = scrollBehavior,
             innerPadding = combinePaddingValues(innerPadding, mainInnerPadding),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             item(key = "more_profiles") { MoreProfilesSection() }
             item(key = "more_settings") { MoreSettingsModulesSection(onOpen = openSecondary) }

@@ -21,10 +21,6 @@
 
 package com.suanran.dreambox.feature.profiles.presentation.screen
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.border
@@ -55,6 +51,11 @@ import com.suanran.dreambox.presentation.component.misc.CenteredText
 import com.suanran.dreambox.presentation.component.navigation.LocalNavigator
 import com.suanran.dreambox.presentation.component.navigation.TopBar
 import com.suanran.dreambox.presentation.icon.FlyCat
+import com.suanran.dreambox.presentation.icon.flycat.Check
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.luminance
 import com.suanran.dreambox.presentation.icon.flycat.BadgePlus
 import com.suanran.dreambox.presentation.icon.flycat.CircleFadingArrowUp
 import com.suanran.dreambox.presentation.icon.flycat.chevron
@@ -349,48 +350,57 @@ internal fun ProfilesSummarySection(
 ) {
     val isDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
     val cardBg = if (isDark) MiuixTheme.colorScheme.surface else Color.White
-    val cardBorder = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFEAEAEF)
-    val dividerColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFECECF1)
-    val cardShape = RoundedCornerShape(20.dp)
+    val dividerColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFE5E5EA)
+    val sectionLabelColor = if (isDark) MiuixTheme.colorScheme.onSurfaceVariantSummary else Color(0xFF6D6D72)
+    val accentBlue = if (isDark) Color(0xFF0A84FF) else Color(0xFF007AFF)
+    val cardShape = RoundedCornerShape(14.dp)
     var menuProfileIndex by remember { mutableStateOf<Int?>(null) }
 
     Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = FlyTxt.ProfilesPage.Title,
-                style = MiuixTheme.textStyles.title4,
-                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Normal,
+                color = sectionLabelColor,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 if (onUpdateAll != null) {
-                    IconButton(
-                        onClick = onUpdateAll,
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Icon(
-                            imageVector = FlyCat.CircleFadingArrowUp,
-                            contentDescription = FlyTxt.ProfilesPage.Action.UpdateAll,
-                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
+                    Text(
+                        text = "全部更新",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = accentBlue,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = !isDownloading, onClick = onUpdateAll)
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
                 }
-                IconButton(
-                    onClick = onAddProfile,
-                    modifier = Modifier.size(34.dp),
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onAddProfile),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = FlyCat.BadgePlus,
                         contentDescription = FlyTxt.ProfilesPage.Action.AddProfile,
-                        tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        modifier = Modifier.size(20.dp),
+                        tint = accentBlue,
+                        modifier = Modifier.size(19.dp),
                     )
                 }
             }
@@ -402,7 +412,6 @@ internal fun ProfilesSummarySection(
                     .fillMaxWidth()
                     .clip(cardShape)
                     .background(cardBg)
-                    .border(1.dp, cardBorder, cardShape)
                     .padding(vertical = 24.dp),
             ) {
                 CenteredText(
@@ -415,22 +424,22 @@ internal fun ProfilesSummarySection(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(cardShape)
-                    .background(cardBg)
-                    .border(1.dp, cardBorder, cardShape),
+                    .background(cardBg),
             ) {
                 profiles.forEachIndexed { index, profile ->
                     CompactProfileRow(
                         profile = profile,
                         isDark = isDark,
                         isDownloading = isDownloading,
-                        onToggle = { onToggleProfile(profile) },
+                        accentColor = accentBlue,
+                        onSelect = { onToggleProfile(profile) },
                         onOpenMenu = { menuProfileIndex = index },
                     )
                     if (index < profiles.lastIndex) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 32.dp)
+                                .padding(start = 46.dp)
                                 .height(0.5.dp)
                                 .background(dividerColor),
                         )
@@ -483,13 +492,13 @@ private fun CompactProfileRow(
     profile: Profile,
     isDark: Boolean,
     isDownloading: Boolean,
-    onToggle: () -> Unit,
+    accentColor: Color,
+    onSelect: () -> Unit,
     onOpenMenu: () -> Unit,
 ) {
-    val activeDotColor = Color(0xFFF59E0B)
-    val inactiveDotColor = if (isDark) Color.White.copy(alpha = 0.22f) else Color(0xFFD1D1D6)
-    val mutedColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
-    val trackEmpty = if (isDark) Color.White.copy(alpha = 0.09f) else Color(0xFFEEEEF3)
+    val mutedColor = if (isDark) MiuixTheme.colorScheme.onSurfaceVariantSummary else Color(0xFF8E8E93)
+    val ringColor = if (isDark) Color.White.copy(alpha = 0.25f) else Color(0xFFC7C7CC)
+    val trackEmpty = if (isDark) Color.White.copy(alpha = 0.09f) else Color(0xFFE5E5EA)
 
     val totalBytesValue = profile.totalBytes
     val usedBytesValue = profile.usedBytes
@@ -500,10 +509,10 @@ private fun CompactProfileRow(
         0
     }
     val barColor = when {
-        percent >= 85 -> Color(0xFFEF4444)
-        percent >= 60 -> Color(0xFFF59E0B)
-        profile.enabled -> Color(0xFFF59E0B)
-        else -> Color(0xFF3B82F6)
+        percent >= 85 -> Color(0xFFFF3B30)
+        percent >= 60 -> Color(0xFFFF9500)
+        profile.enabled -> accentColor
+        else -> if (isDark) Color.White.copy(alpha = 0.35f) else Color(0xFF8E8E93)
     }
 
     val expireAt = profile.expireAt
@@ -516,171 +525,141 @@ private fun CompactProfileRow(
         }
     }
 
-    val subtitleParts = buildList {
-        add(profile.getDisplayProvider())
-        if (hasTotal) {
-            add("${ByteFormatter.format(usedBytesValue)} / ${ByteFormatter.format(totalBytesValue!!)}")
-        } else if (usedBytesValue > 0) {
-            add(ByteFormatter.format(usedBytesValue))
-        }
+    val isRemote = profile.shouldShowUpdateButton()
+    val metaText = when {
+        hasTotal -> "${ByteFormatter.format(usedBytesValue)} / ${ByteFormatter.format(totalBytesValue!!)}"
+        usedBytesValue > 0 -> ByteFormatter.format(usedBytesValue)
+        isRemote -> "远程订阅"
+        else -> "本地配置"
     }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onOpenMenu)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .clickable(enabled = !isDownloading, onClick = onSelect)
+            .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // Surge / Egern style circular radio checkmark (replaces 5 bulky pill switches)
         Box(
             modifier = Modifier
-                .size(8.dp)
+                .size(20.dp)
                 .clip(CircleShape)
-                .background(if (profile.enabled) activeDotColor else inactiveDotColor),
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                .then(
+                    if (profile.enabled) {
+                        Modifier.background(accentColor)
+                    } else {
+                        Modifier.border(1.5.dp, ringColor, CircleShape)
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (profile.enabled) {
+                Icon(
+                    imageVector = FlyCat.Check,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = profile.name,
-                    fontSize = 14.sp,
-                    fontWeight = if (profile.enabled) FontWeight.Bold else FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    fontWeight = if (profile.enabled) FontWeight.SemiBold else FontWeight.Normal,
                     color = MiuixTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (daysLeft != null) {
-                    val isUrgent = daysLeft <= 14
-                    val pillBg = when {
-                        isUrgent && isDark -> Color(0xFFEF4444).copy(alpha = 0.2f)
-                        isUrgent -> Color(0xFFFEE2E2)
-                        isDark -> Color.White.copy(alpha = 0.08f)
-                        else -> Color(0xFFEEEEF3)
-                    }
-                    val pillFg = when {
-                        isUrgent && isDark -> Color(0xFFFCA5A5)
-                        isUrgent -> Color(0xFFDC2626)
-                        else -> mutedColor
-                    }
-                    val label = when {
+                if (daysLeft != null && daysLeft <= 14) {
+                    val urgentLabel = when {
                         daysLeft > 0 -> "剩${daysLeft}天"
                         daysLeft == 0 -> "今天到期"
                         else -> "已过期"
                     }
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(pillBg)
-                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (isDark) Color(0xFFFF453A).copy(alpha = 0.2f) else Color(0xFFFFE5E5))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
                     ) {
                         Text(
-                            text = label,
+                            text = urgentLabel,
                             style = MiuixTheme.textStyles.footnote1.copy(
                                 fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontWeight = FontWeight.Medium,
                                 fontFeatureSettings = "tnum",
                             ),
-                            color = pillFg,
+                            color = if (isDark) Color(0xFFFF6961) else Color(0xFFFF3B30),
                             maxLines = 1,
                         )
                     }
                 }
             }
             Spacer(modifier = Modifier.height(2.dp))
+            val fullSubtitle = if (daysLeft != null && daysLeft > 14) {
+                "$metaText · 剩${daysLeft}天"
+            } else {
+                metaText
+            }
             Text(
-                text = subtitleParts.joinToString(" · "),
+                text = fullSubtitle,
                 style = MiuixTheme.textStyles.footnote1.copy(
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                     fontFeatureSettings = "tnum",
                 ),
                 color = mutedColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (hasTotal) {
+            if (hasTotal && percent > 0) {
                 Spacer(modifier = Modifier.height(5.dp))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(3.dp)
+                        .height(2.dp)
                         .clip(RoundedCornerShape(50))
                         .background(trackEmpty),
                 ) {
-                    if (percent > 0) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(percent / 100f)
-                                .height(3.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(barColor),
-                        )
-                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth((percent / 100f).coerceIn(0.02f, 1f))
+                            .height(2.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(barColor),
+                    )
                 }
             }
         }
+        // Crisp pixel-centered 3-dot overflow button
         Box(
             modifier = Modifier
-                .size(30.dp)
+                .size(34.dp)
                 .clip(CircleShape)
                 .clickable(onClick = onOpenMenu),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = "⋯",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                color = mutedColor,
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                repeat(3) {
+                    Box(
+                        modifier = Modifier
+                            .size(3.dp)
+                            .clip(CircleShape)
+                            .background(mutedColor),
+                    )
+                }
+            }
         }
-        Spacer(modifier = Modifier.width(4.dp))
-        CompactAmberSwitch(
-            checked = profile.enabled,
-            enabled = !isDownloading,
-            isDark = isDark,
-            onClick = onToggle,
-        )
-    }
-}
-
-@Composable
-private fun CompactAmberSwitch(
-    checked: Boolean,
-    enabled: Boolean,
-    isDark: Boolean,
-    onClick: () -> Unit,
-) {
-    val trackOff = if (isDark) Color.White.copy(alpha = 0.14f) else Color(0xFFE5E5EA)
-    val trackColor by animateColorAsState(
-        targetValue = if (checked) Color(0xFFF59E0B) else trackOff,
-        animationSpec = tween(200),
-        label = "compactProfileSwitchTrack",
-    )
-    val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 22.dp else 2.dp,
-        animationSpec = tween(200),
-        label = "compactProfileSwitchThumb",
-    )
-    Box(
-        modifier = Modifier
-            .width(48.dp)
-            .height(28.dp)
-            .clip(CircleShape)
-            .background(trackColor.copy(alpha = if (enabled) 1f else 0.55f))
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Box(
-            modifier = Modifier
-                .offset(x = thumbOffset)
-                .size(24.dp)
-                .shadow(2.dp, CircleShape)
-                .clip(CircleShape)
-                .background(Color.White),
-        )
     }
 }
 

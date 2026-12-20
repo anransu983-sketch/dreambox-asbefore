@@ -312,12 +312,10 @@ fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
 
     val dark = bocchiDark()
     val cardBg = if (dark) MiuixTheme.colorScheme.surface else Color.White
-    val cardBorder = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFFEAEAEF)
-    val dividerColor = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFFECECF1)
-    val cardShape = RoundedCornerShape(20.dp)
+    val dividerColor = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFFE5E5EA)
+    val sectionLabelColor = if (dark) MiuixTheme.colorScheme.onSurfaceVariantSummary else Color(0xFF6D6D72)
+    val cardShape = RoundedCornerShape(14.dp)
 
-    // Surge 6 式合并分组：应用 / 网络 / 日志 / 关于全部收进一张内嵌白卡片，
-    // 告别之前两个孤零零的单行卡片。
     val orderedKeys = listOf("app", "network", "log", "about")
     val orderedModules = orderedKeys.mapNotNull { key -> visibleModules.firstOrNull { it.key == key } } +
         visibleModules.filter { it.key !in orderedKeys }
@@ -325,20 +323,20 @@ fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
     if (orderedModules.isNotEmpty()) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
                 text = "设置",
-                style = MiuixTheme.textStyles.title4,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 4.dp),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Normal,
+                color = sectionLabelColor,
+                modifier = Modifier.padding(start = 14.dp),
             )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(cardShape)
-                    .background(cardBg)
-                    .border(1.dp, cardBorder, cardShape),
+                    .background(cardBg),
             ) {
                 orderedModules.forEachIndexed { index, module ->
                     GroupedModuleRow(
@@ -349,7 +347,7 @@ fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 62.dp)
+                                .padding(start = 54.dp)
                                 .height(0.5.dp)
                                 .background(dividerColor),
                         )
@@ -791,42 +789,50 @@ private fun GroupedModuleRow(
     module: SettingsModule,
     onClick: () -> Unit,
 ) {
+    val chevronColor = if (bocchiDark()) {
+        MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.5f)
+    } else {
+        Color(0xFFC7C7CC)
+    }
+    val trailingColor = if (bocchiDark()) {
+        MiuixTheme.colorScheme.onSurfaceVariantSummary
+    } else {
+        Color(0xFF8E8E93)
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(start = 14.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ModuleIcon(icon = module.icon, key = module.key)
         Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
+        Text(
+            text = module.title,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Normal,
+            color = MiuixTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (!module.badge.isNullOrBlank()) {
             Text(
-                text = module.title,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MiuixTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = if (module.badge != null) "${module.summary} · ${module.badge}" else module.summary,
+                text = module.badge,
                 style = MiuixTheme.textStyles.footnote1.copy(
-                    fontSize = 12.sp,
+                    fontSize = 14.sp,
                     fontFeatureSettings = "tnum",
                 ),
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                color = trailingColor,
+                modifier = Modifier.padding(end = 6.dp),
             )
         }
-        Spacer(modifier = Modifier.width(6.dp))
         Icon(
             imageVector = FlyCat.chevron,
             contentDescription = null,
-            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.7f),
-            modifier = Modifier.size(16.dp),
+            tint = chevronColor,
+            modifier = Modifier.size(15.dp),
         )
     }
 }
@@ -937,26 +943,26 @@ private fun MaterialModuleCard(
 
 @Composable
 private fun ModuleIcon(icon: ImageVector, key: String) {
-    // Surge 6 / ToolsPager 同款实心圆角方块图标，告别发灰浅色圆底。
+    // iOS / Surge / Egern 28dp 圆角方块图标（7dp 圆角 + 16dp 白色图标）
     val bg = when (key) {
-        "app" -> Color(0xFFFF375F)
-        "network" -> Color(0xFF30D158)
-        "log" -> Color(0xFF0A84FF)
-        "about" -> Color(0xFF5E5CE6)
-        "override" -> Color(0xFF5E5CE6)
-        "meta" -> Color(0xFF64D2FF)
-        "lab" -> Color(0xFFFF9F0A)
+        "app" -> Color(0xFFFF2D55)
+        "network" -> Color(0xFF34C759)
+        "log" -> Color(0xFF007AFF)
+        "about" -> Color(0xFF5856D6)
+        "override" -> Color(0xFF5856D6)
+        "meta" -> Color(0xFF5AC8FA)
+        "lab" -> Color(0xFFFF9500)
         else -> when (abs(key.hashCode()) % 4) {
-            0 -> Color(0xFFFF375F)
-            1 -> Color(0xFF30D158)
-            2 -> Color(0xFF0A84FF)
-            else -> Color(0xFF5E5CE6)
+            0 -> Color(0xFFFF2D55)
+            1 -> Color(0xFF34C759)
+            2 -> Color(0xFF007AFF)
+            else -> Color(0xFF5856D6)
         }
     }
     Box(
         modifier = Modifier
-            .size(36.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .size(28.dp)
+            .clip(RoundedCornerShape(7.dp))
             .background(bg),
         contentAlignment = Alignment.Center,
     ) {
@@ -965,14 +971,14 @@ private fun ModuleIcon(icon: ImageVector, key: String) {
             Image(
                 bitmap = customModuleIcon,
                 contentDescription = null,
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(28.dp),
             )
         } else {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = Color.White,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(16.dp),
             )
         }
     }
