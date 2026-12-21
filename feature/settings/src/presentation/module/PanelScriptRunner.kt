@@ -104,7 +104,8 @@ class PanelScriptRunner(context: Context) {
                 val out = ByteArrayOutputStream()
                 val buffer = ByteArray(64 * 1024)
                 var total = 0L
-                response.body.byteStream().use { input ->
+                (response.body ?: throw IllegalStateException("脚本下载响应体为空"))
+                    .byteStream().use { input ->
                     while (true) {
                         val read = input.read(buffer)
                         if (read < 0) break

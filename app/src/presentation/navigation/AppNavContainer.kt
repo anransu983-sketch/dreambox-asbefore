@@ -50,7 +50,7 @@ import com.arkivanov.decompose.extensions.compose.stack.animation.slide
 import com.arkivanov.decompose.extensions.compose.stack.animation.stackAnimation
 import com.arkivanov.decompose.extensions.compose.subscribeAsState
 import com.arkivanov.decompose.router.stack.childStack
-import com.arkivanov.essenty.backhandler.BackHandler
+import com.arkivanov.essenty.backhandler.BackHandler as EssentyBackHandler
 import com.suanran.dreambox.R
 import com.suanran.dreambox.core.contract.AppSettingsReader
 import com.suanran.dreambox.feature.about.presentation.screen.AboutScreen
@@ -168,7 +168,7 @@ internal fun <C : Any, T : Any> flyStackAnimation(): StackAnimation<C, T> = stac
 
 @OptIn(ExperimentalDecomposeApi::class)
 private fun <T : Any> yumeAnimation(
-    backHandler: BackHandler,
+    backHandler: EssentyBackHandler,
     onBack: () -> Unit,
 ): StackAnimation<Any, T> =
     predictiveBackAnimation(
