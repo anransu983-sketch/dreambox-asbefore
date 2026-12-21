@@ -54,8 +54,8 @@ object PackTrust {
                     "deleteDeployKey",
                 ),
             ),
-            dexSha256 = "", // CI 实算回填，禁手填
-            zipSha256 = "", // CI 实算回填，禁手填
+            dexSha256 = "7f4bdb2abc9da7a456fd041a1387717c2b1f1d2af351157d9957404ab956b849", // CI 实算回填，禁手填
+            zipSha256 = "d3f0bdcca2bcbd55f2e8a766b621e3ff0e5071a6a59aa11242b8a9acaa5060ce", // CI 实算回填，禁手填
         ),
         PackTrustEntry(
             id = "iptest",
