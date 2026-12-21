@@ -1,11 +1,11 @@
 === What went wrong ===
 * What went wrong:
-Execution failed for task ':feature:profiles:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
+Execution failed for task ':core:compileReleaseKotlin' (registered by plugin 'com.android.internal.library').
 > A failure occurred while executing org.jetbrains.kotlin.compilerRunner.btapi.BuildToolsApiCompilationWork
-   > Kotlin compiler: UNRESOLVED_REFERENCE
+   > Kotlin compiler: INVISIBLE_REFERENCE
        Kotlin compiler error
-         Unresolved reference 'Arrangement'.
-         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:239
+         Cannot access 'fun <T> CancellableContinuation<T>.invokeOnCancellation(handler: CancelHandler): Unit': it is internal in file.
+         Location: /home/runner/work/dreambox-asbefore/dreambox-asbefore/core/src/core/Clash.kt:55
 
 * Try:
 > Run with --stacktrace option to get the stack trace.
@@ -19,32 +19,16 @@ You can use '--warning-mode all' to show the individual deprecation warnings and
 
 For more on this, please refer to https://docs.gradle.org/9.8.0/userguide/command_line_interface.html#sec:command_line_warnings in the Gradle documentation.
 
-BUILD FAILED in 1m 17s
-479 actionable tasks: 253 executed, 226 from cache
+BUILD FAILED in 1m 35s
+385 actionable tasks: 199 executed, 186 from cache
 Configuration cache entry stored.
 
 === e: / FAILED lines ===
-> Task :feature:profiles:compileReleaseKotlin FAILED
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:239:49 Unresolved reference 'Arrangement'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:346:52 Unresolved reference 'luminance' on receiver of type 'Color'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:355:31 Unresolved reference 'Arrangement'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:359:37 Unresolved reference 'Arrangement'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:367:41 Unresolved reference 'Arrangement'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:399:22 Unresolved reference 'clip' on receiver of type 'Modifier'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:413:22 Unresolved reference 'clip' on receiver of type 'Modifier'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:534:18 Unresolved reference 'clip' on receiver of type 'Modifier'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:537:9 Unresolved reference 'Spacer'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:541:41 Unresolved reference 'Arrangement'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:572:30 Unresolved reference 'clip'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:589:13 Unresolved reference 'Spacer'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:601:17 Unresolved reference 'Spacer'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:606:26 Unresolved reference 'clip' on receiver of type 'Modifier'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:614:34 Unresolved reference 'clip' on receiver of type 'Modifier'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:624:18 Unresolved reference 'clip' on receiver of type 'Modifier'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:635:9 Unresolved reference 'Spacer'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:667:14 Unresolved reference 'clip' on receiver of type 'Modifier'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:677:18 Unresolved reference 'clip' on receiver of type 'Modifier'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:707:18 Unresolved reference 'clip' on receiver of type 'Modifier'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:1062:37 Unresolved reference 'Arrangement'.
-e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/feature/profiles/src/presentation/screen/ProfilesPageContent.kt:1065:94 Unresolved reference 'Arrangement'.
-BUILD FAILED in 1m 17s
+> Task :core:compileReleaseKotlin FAILED
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/core/src/core/Clash.kt:55:27 Cannot access 'fun <T> CancellableContinuation<T>.invokeOnCancellation(handler: CancelHandler): Unit': it is internal in file.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/core/src/core/Clash.kt:236:18 Cannot infer type for type parameter 'T'. Specify it explicitly.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/core/src/core/Clash.kt:236:18 Candidate 'fun <T> CancellableContinuation<T>.invokeOnCancellation(handler: CancelHandler): Unit' is inapplicable because of a receiver type mismatch.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/core/src/core/Clash.kt:236:41 Cannot infer type for value parameter 'cause'. Specify it explicitly.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/core/src/core/Global.kt:51:44 'fun plus(other: CoroutineDispatcher): CoroutineDispatcher' is deprecated. Operator '+' on two CoroutineDispatcher objects is meaningless. CoroutineDispatcher is a coroutine context element and `+` is a set-sum operator for coroutine contexts. The dispatcher to the right of `+` just replaces the dispatcher to the left.
+e: file:///home/runner/work/dreambox-asbefore/dreambox-asbefore/core/src/core/Global.kt:53:31 Unresolved reference 'SupervisorJob'.
+BUILD FAILED in 1m 35s
