@@ -89,8 +89,8 @@ object PackTrust {
                 // 即使在 pack.json 里声明 hostBackup 也拿不到。
                 "HostBackup" to setOf("export", "import"),
             ),
-            dexSha256 = "", // CI 实算回填，禁手填
-            zipSha256 = "", // CI 实算回填，禁手填
+            dexSha256 = "c3fe193033a07971a9e1aa5149964849039bbe32dd570a85ab0bc7e7aae8bc8f", // CI 实算回填，禁手填
+            zipSha256 = "56081a51645fc78c53777cdc78bb2452e1f18328b4cc15d39df58c7b20051490", // CI 实算回填，禁手填
         ),
         PackTrustEntry(
             id = "sshtty",
