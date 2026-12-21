@@ -204,7 +204,7 @@ internal object BackupArchiveSecurity {
     /**
      * B-05：带限额解压（替代 core BackupArchiveManager.readArchive 的无限额实现；
      * core 不在本组可改区，故在数据层实现同结构解压）。
-     * 只允许 manifest.json / payload.json / files/**，未知顶层条目直接拒绝，
+     * 只允许 manifest.json / payload.json / files/ 下条目，未知顶层条目直接拒绝，
      * 避免恢复时落入未预期的文件。zip-slip 沿用 canonical 前缀校验。
      */
     fun extractLimited(zipFile: File, targetDir: File): BackupArchiveManager.ExtractedBackup {
