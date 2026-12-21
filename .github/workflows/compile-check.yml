@@ -1,14 +1,10 @@
 name: Compile Check
-on:
+"on":
   push:
     branches: [fullfix-1.286]
-  workflow_dispatch:
 jobs:
   compile:
-    name: Kotlin compile check
     runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
       - uses: actions/checkout@v7
         with:
@@ -17,13 +13,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "26"
-      - uses: fwilhe2/setup-kotlin@main
       - uses: gradle/actions/setup-gradle@v5
       - uses: android-actions/setup-android@v4
         with:
           packages: ""
-      - name: Compile all Kotlin (continue on error)
-        run: ./gradlew :app:compileReleaseKotlin --continue --console=plain 2>&1 | tee /tmp/compile.log; exit ${PIPESTATUS[0]}
-      - name: Error summary
-        if: failure()
-        run: grep -E '^e: ' /tmp/compile.log | head -100 || true
+      - name: Compile all Kotlin
+        run: ./gradlew :app:compileReleaseKotlin --continue --console=plain
