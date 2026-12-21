@@ -285,6 +285,8 @@ class OverrideCrudUseCase(
                         connection.disconnect()
                     }
                 }
+                @Suppress("UNREACHABLE_CODE")
+                error("unreachable")
             }
         }
 
