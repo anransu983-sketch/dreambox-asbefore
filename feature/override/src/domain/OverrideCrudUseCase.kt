@@ -223,7 +223,7 @@ class OverrideCrudUseCase(
         // ED-07: all network/file IO on Dispatchers.IO, never the caller's
         // (main) thread.
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatching<OverrideConfig> {
                 var url = URL(rawUrl.trim())
                 var redirects = 0
                 while (true) {
