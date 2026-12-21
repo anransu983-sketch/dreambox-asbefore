@@ -35,7 +35,9 @@ jobs:
         with:
           retention-days: 3
           name: sshtty-pack
-          path: packs/sshtty/sshtty-pack-v*.zip
+          path: |
+            packs/sshtty/sshtty-pack-v*.zip
+            packs/sshtty/sshtty-pack-v*.zip.sha256
 
       - name: Publish pack to packs release
         env:
@@ -43,4 +45,19 @@ jobs:
         run: |
           gh release view packs >/dev/null 2>&1 || \
             gh release create packs --title "功能包" --notes "梦盒功能包下载（App 内功能包页使用）"
-          gh release upload packs packs/sshtty/sshtty-pack-v*.zip --clobber
+          gh release upload packs packs/sshtty/sshtty-pack-v*.zip packs/sshtty/sshtty-pack-v*.zip.sha256 --clobber
+
+      # C-02：哈希由 CI 对实际产物实算后回填宿主信任表并提交，禁手填。
+      - name: Backfill pack trust hashes
+        run: |
+          ZIP="$(ls packs/sshtty/sshtty-pack-v*.zip | head -1)"
+          python3 packs/update-trust-hash.py sshtty "$ZIP"
+          if git diff --quiet -- core/src/core/pack/PackTrust.kt; then
+            echo "trust hashes unchanged"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add core/src/core/pack/PackTrust.kt
+            git commit -m "chore(packs): backfill sshtty trust hashes [skip ci]"
+            git push
+          fi
