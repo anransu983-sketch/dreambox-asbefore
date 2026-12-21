@@ -205,14 +205,9 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
             }
             // IPv4-mapped ::ffff:a.b.c.d and NAT64 64:ff9b::a.b.c.d embed
             // an IPv4 address; judge the embedded one.
-            let embedded = if seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff {
-                Some(Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                ))
-            } else if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+            let embedded = if (seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+            {
                 Some(Ipv4Addr::new(
                     (seg[6] >> 8) as u8,
                     seg[6] as u8,
@@ -278,10 +273,8 @@ fn strip_sensitive_headers(headers: &mut BTreeMap<String, String>) {
 fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
     let lower = bare_host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
-        if !cfg!(test) {
-            return Err(format!("fetch to local host {bare_host} is blocked"));
-        }
+    if (lower == "localhost" || lower.ends_with(".localhost")) && !cfg!(test) {
+        return Err(format!("fetch to local host {bare_host} is blocked"));
     }
     let addresses = (bare_host, port)
         .to_socket_addrs()

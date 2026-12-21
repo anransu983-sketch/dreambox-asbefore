@@ -567,8 +567,8 @@ fn validate_script_url(url: &str, owner: &str) -> Result<(), String> {
 ///   - { url: https://..., policy: REJECT }        -> provider + RULE-SET
 ///   - { name: x, url: ..., policy: ... }          -> same
 ///   - { policy: REJECT, rules: [DOMAIN,...] }     -> inline rules
-/// Anything else (including a bare URL/name with no policy we can honour)
-/// is reported unsupported instead of being silently dropped (B-03).
+///   Anything else (including a bare URL/name with no policy we can honour)
+///   is reported unsupported instead of being silently dropped (B-03).
 fn import_egern_rule_sets(
     obj: &JsonMap<String, JsonValue>,
     module: &mut JsonMap<String, JsonValue>,
