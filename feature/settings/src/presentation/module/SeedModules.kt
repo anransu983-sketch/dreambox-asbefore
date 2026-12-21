@@ -177,7 +177,8 @@ object SeedModules {
         val root = JSONObject()
         root.put("version", 1)
         val arr = JSONArray()
-        ALL.forEach { arr.put(it.toJson(encryptArgumentValues = false)) // 对外索引不加密：密文绑本机密钥 }
+        // 对外索引不加密：密文绑本机密钥
+        ALL.forEach { arr.put(it.toJson(encryptArgumentValues = false)) }
         root.put("modules", arr)
         return root.toString(2)
     }

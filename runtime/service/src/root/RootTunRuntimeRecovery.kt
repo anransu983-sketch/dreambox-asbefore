@@ -26,7 +26,6 @@ import android.content.Intent
 import android.os.DeadObjectException
 import android.os.IInterface
 import android.os.RemoteException
-import android.os.ServiceSpecificException
 import android.os.TransactionTooLargeException
 import com.suanran.dreambox.core.appContextOrSelf
 import com.suanran.dreambox.core.model.tunnel.RunMode
@@ -67,7 +66,8 @@ object RootTunRuntimeRecovery : RootTunRuntimeRecoveryContract {
         if (causes.any { it is DeadObjectException }) return true
         if (
             causes.any {
-                it is ServiceSpecificException || it is TransactionTooLargeException
+                it.javaClass.name == "android.os.ServiceSpecificException" ||
+                    it is TransactionTooLargeException
             }
         ) {
             return false

@@ -409,7 +409,7 @@ private fun diagnose(domain: String, deadlineMs: Long): List<String> {
             try {
                 plain.connect(InetSocketAddress(first, 443), 5_000)
                 plain.soTimeout = 5_000
-                val factory = SSLSocketFactory.getDefault()
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
                 tls = factory.createSocket(plain, domain, 443, true) as SSLSocket
                 tls.soTimeout = 5_000
                 tls.sslParameters = tls.sslParameters.apply {

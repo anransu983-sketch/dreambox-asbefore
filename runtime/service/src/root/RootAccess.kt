@@ -27,6 +27,7 @@ import com.suanran.dreambox.runtime.api.root.RootAccessStatus
 import com.suanran.dreambox.runtime.api.root.RootAccessSupportContract
 import com.suanran.dreambox.runtime.api.root.RootPackageQueryContract
 import com.topjohnwu.superuser.Shell
+import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -68,7 +69,7 @@ object RootPackageShell : RootPackageQueryContract {
      * 不无限阻塞调用方（bind 的 requireRootTunAccess、包解析等）。
      */
     private fun <T> runShellWithTimeout(label: String, timeoutMs: Long, block: () -> T): T? {
-        val task = FutureTask(block)
+        val task = FutureTask(Callable { block() })
         Thread(task, "root-access-$label").apply {
             isDaemon = true
             start()

@@ -237,7 +237,11 @@ class ModuleStore(context: Context) {
             val request = Request.Builder().url(MODULES_INDEX_URL).build()
             http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
-                val body = readBodyLimited(response.body, MAX_INDEX_BYTES, "模块索引")
+                val body = readBodyLimited(
+                    response.body ?: throw IllegalStateException("响应体为空"),
+                    MAX_INDEX_BYTES,
+                    "模块索引",
+                )
                 ModuleDef.parseIndex(body) to true
             }
         }.onFailure { Log.w(TAG, "远程模块索引拉取失败，回落种子：${it.message}") }
@@ -292,7 +296,11 @@ class ModuleStore(context: Context) {
         val request = Request.Builder().url(url).build()
         val text = http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IllegalStateException("下载失败（HTTP ${response.code}）")
-            readBodyLimited(response.body, MAX_MODULE_BYTES, "模块文件")
+            readBodyLimited(
+                response.body ?: throw IllegalStateException("响应体为空"),
+                MAX_MODULE_BYTES,
+                "模块文件",
+            )
         }
         val def = if (text.trimStart().startsWith("{")) {
             ModuleDef.parseText(text)

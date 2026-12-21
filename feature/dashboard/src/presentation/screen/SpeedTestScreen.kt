@@ -289,7 +289,7 @@ private suspend fun <T> withRegisteredConnection(
     block: () -> T,
 ): T {
     registerConnection(conn)
-    val handle = currentCoroutineContext()[Job]?.invokeOnCancellation { conn.disconnect() }
+    val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause -> if (cause != null) conn.disconnect() }
     try {
         return block()
     } finally {

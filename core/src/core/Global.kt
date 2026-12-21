@@ -24,6 +24,7 @@ package com.suanran.dreambox.core
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import java.io.File
 import kotlin.coroutines.CoroutineContext
@@ -50,7 +51,7 @@ object Global : CoroutineScope {
     override val coroutineContext: CoroutineContext
         get() = Dispatchers.Main.immediate + currentJob()
 
-    private fun currentJob(): SupervisorJob {
+    private fun currentJob(): Job {
         val current = job
         if (current.isActive) return current
         return synchronized(jobLock) {

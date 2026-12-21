@@ -77,7 +77,8 @@ sealed class ThemeParseError(message: String) : Exception(message) {
     class MissingId : ThemeParseError("missing_id")
     class InvalidId(val id: String) : ThemeParseError("invalid_id:$id")
     class MissingName : ThemeParseError("missing_name")
-    class InvalidThemeMode(val value: String) : ThemeParseError("invalid_mode:$value")    class InvalidSeedColor(val value: String) : ThemeParseError("invalid_color:$value")
+    class InvalidThemeMode(val value: String) : ThemeParseError("invalid_mode:$value")
+    class InvalidSeedColor(val value: String) : ThemeParseError("invalid_color:$value")
     class BuiltinConflict(val id: String) : ThemeParseError("builtin_conflict:$id")
 }
 

@@ -1,0 +1,21 @@
+name: Compile Check
+"on":
+  push:
+    branches: [fullfix-1.286]
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "26"
+      - uses: gradle/actions/setup-gradle@v5
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: ""
+      - name: Compile all Kotlin
+        run: ./gradlew :app:compileReleaseKotlin --continue --console=plain

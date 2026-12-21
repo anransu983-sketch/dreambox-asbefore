@@ -125,7 +125,7 @@ fun LogScreen(navigator: Navigator) {
     val logDirChangeChannel = remember { Channel<Unit>(Channel.CONFLATED) }
     DisposableEffect(viewModel.logDir) {
         val observer = object : FileObserver(
-            viewModel.logDir,
+            viewModel.logDir.absolutePath,
             CREATE or DELETE or MOVED_TO or MOVED_FROM or MODIFY or CLOSE_WRITE
         ) {
             override fun onEvent(event: Int, path: String?) {
@@ -313,7 +313,7 @@ fun LogDetailScreen(
     DisposableEffect(isCurrentFileRecording, fileName) {
         if (!isCurrentFileRecording) return@DisposableEffect onDispose {}
         val observer = object : FileObserver(
-            viewModel.logDir,
+            viewModel.logDir.absolutePath,
             MODIFY or CLOSE_WRITE or CREATE or DELETE or MOVED_TO or MOVED_FROM,
         ) {
             override fun onEvent(event: Int, path: String?) {

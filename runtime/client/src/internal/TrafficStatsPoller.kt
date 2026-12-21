@@ -506,7 +506,7 @@ internal class TrafficStatsPoller(
             val mergedConnections = synchronized(liveConnectionsLock) {
                 val recentJoins = liveConnections.filter { (id, _) ->
                     (liveConnectionSeenAtMs[id] ?: 0L) >= queryStartedAtMs &&
-                        id !in recentlyClosedIds
+                        !recentlyClosedIds.containsKey(id)
                 }
                 liveConnections.clear()
                 liveConnectionSeenAtMs.clear()

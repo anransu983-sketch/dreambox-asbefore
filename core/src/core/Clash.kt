@@ -52,7 +52,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.invokeOnCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.serialization.SerializationException
@@ -233,7 +232,7 @@ object Clash : ClashEngine {
             }
         }
         deferred.invokeOnCompletion { watchdog.cancel() }
-        deferred.invokeOnCancellation { cause ->
+        deferred.invokeOnCompletion { cause ->
             if (cause is CancellationException) {
                 Timber.w("%s cancelled by caller; native work cannot be cancelled and runs to its own timeout", operation)
             }

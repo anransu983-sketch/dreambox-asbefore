@@ -637,7 +637,7 @@ class HttpClashManager(
                         // timeout: this is an unbounded stream (explicit, so a
                         // future API-profile request timeout cannot kill it).
                         socketTimeoutMillis = LOG_SOCKET_TIMEOUT_MS
-                        requestTimeoutMillis = HttpTimeout.INFINITE_TIMEOUT_MS
+                        requestTimeoutMillis = Long.MAX_VALUE
                     }
                 }.execute { response ->
                     if (!response.status.isSuccess()) {
@@ -773,7 +773,7 @@ class HttpClashManager(
     private data class RawProxiesResponse(val proxies: Map<String, RawProxy> = emptyMap())
 
     @Serializable
-    private data class RawGroupResponse(val proxies: List<RawProxy> = emptyMap())
+    private data class RawGroupResponse(val proxies: List<RawProxy> = emptyList())
 
     @Serializable
     private data class RawProxy(

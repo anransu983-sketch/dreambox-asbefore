@@ -151,6 +151,8 @@ private fun OverrideEditorRoute(navigator: Navigator, configId: String) {
     }
 
     when (val current = session) {
+        null -> Box(modifier = Modifier.fillMaxSize())
+
         EditorSession.Loading -> Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,

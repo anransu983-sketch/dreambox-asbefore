@@ -33,7 +33,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -81,7 +80,7 @@ class RulesViewModel(
         // HOME-31: 不无条件 queryRules。只跟随运行状态：未运行不查、显示未运行；
         // 转为运行时才查一次。开关成功后不再校准重查。
         viewModelScope.launch {
-            ruleToggle.isProxyRunning.distinctUntilChanged().collect { running ->
+            ruleToggle.isProxyRunning.collect { running ->
                 if (running) {
                     refresh()
                 } else {

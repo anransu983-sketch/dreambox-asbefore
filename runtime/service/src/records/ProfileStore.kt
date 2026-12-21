@@ -77,7 +77,7 @@ object ProfileStore : ProfileStoreReader {
      * (kept across later saves, so the data stays recoverable) and log loudly
      * before the caller falls back to an empty list.
      */
-    private fun backupCorruptPayload(key: String, raw: String, error: Exception) {
+    private fun backupCorruptPayload(key: String, raw: String, error: Throwable) {
         Timber.e(
             error,
             "ProfileStore: corrupt payload for key=%s (%d chars), backing up raw value",
