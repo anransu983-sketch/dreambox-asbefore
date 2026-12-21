@@ -1,5 +1,7 @@
 name: Compile Check
 on:
+  push:
+    branches: [fullfix-1.286]
   workflow_dispatch:
 jobs:
   compile:
