@@ -6,6 +6,9 @@ ProfilesPage = {
         UpdateAll = "すべて更新"
         AddProfile = "プロファイルを追加"
         PasteFromClipboard = "クリップボードから貼り付け"
+        UpdateAllInProgress = "すべて更新中"
+        Updating = "更新中…"
+        UpdateAllShort = "すべて更新"
     }
 
     Empty = {
@@ -48,6 +51,8 @@ ProfilesPage = {
         RecognizeSuccess = "認識に成功しました"
         RecognizeFailed = "QR コードを認識できませんでした"
         RecognizeError = "認識に失敗しました: %s"
+        Unavailable = "スキャナーを利用できません。カメラが使用中の可能性があります"
+        Retry = "再試行"
     }
 
     Message = {
@@ -55,6 +60,19 @@ ProfilesPage = {
         NodesAdded = "%d 個のノードを追加しました"
         NodesAddedWithFailed = "%d 個のノードを追加、%d 行の解析に失敗"
         ClipboardEmpty = "クリップボードが空です"
+        ProfileGone = "このプロファイルは存在しません"
+        MoreActions = "その他の操作：%s"
+        AutoUpdateEveryMinutes = "%d分ごとに自動更新"
+        AutoUpdateEverySeconds = "%d秒ごとに自動更新"
+        Expired = "期限切れ"
+        ExpiresInHours = "残り%d時間"
+        ExpiresInDays = "残り%d日"
+        ExpiredOn = "期限切れ（%s）"
+        ExpiresOn = "%s に期限切れ"
+        OverrideBindingLoading = "オーバーライドの紐付けを読み込み中…"
+        OverrideBindingLoadingWait = "オーバーライドの紐付けを読み込み中です。少し待ってから保存してください"
+        ProfileNameEmpty = "プロファイル名を入力してください"
+        SubscriptionUrlEmpty = "サブスクリプションURLを入力してください"
     }
 
     Validation = {
@@ -63,6 +81,7 @@ ProfilesPage = {
         YamlOnly = ".yaml または .yml 形式のみ対応"
         EnterLinks = "ノードリンクを入力してください"
         NoValidNode = "有効なノードリンクがありません"
+        ConfigFileOnly = ".yaml、.yml、.json 形式の設定ファイルのみ対応しています"
     }
 
     Progress = {
@@ -144,5 +163,13 @@ ProfilesPage = {
         GeneratedSecretKey = "Age 秘密鍵を生成しました: %s"
         CopiedSecretKey = "Age 秘密鍵をコピーしました: %s"
         GenerateFailed = "生成に失敗しました"
+        DerivedPublicKey = "age 公開鍵を導出しました"
+        PublicKeyEmptyDeriveFirst = "公開鍵が空です。先に導出してください"
+        SecretKeyEmpty = "秘密鍵が空です"
+        PublicKeyEmptyNotCopied = "公開鍵が空のためコピーしませんでした"
+        CopiedPublicKeyPlain = "age 公開鍵をコピーしました"
+        GeneratedSecretKeyNotCopied = "age 秘密鍵を生成しました（自動コピーなし）"
+        SecretKeyEmptyNotCopied = "秘密鍵が空のためコピーしませんでした"
+        CopiedSecretKeyPlain = "age 秘密鍵をコピーしました"
     }
 }

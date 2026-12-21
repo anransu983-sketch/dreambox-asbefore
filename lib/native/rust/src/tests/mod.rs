@@ -1282,12 +1282,17 @@ fn module_mitm_routing_override_lands() {
             "    type: \"http\"\n",
             "    server: \"127.0.0.1\"\n",
             "    port: 18099\n",
+            "    username: \"mitmtest\"\n",
+            "    password: \"testpass\"\n",
             "listeners-start:\n",
             "  - name: \"dreambox-mitm-up\"\n",
             "    type: \"socks\"\n",
             "    port: 18098\n",
             "    listen: \"127.0.0.1\"\n",
             "    udp: false\n",
+            "    users:\n",
+            "      - username: \"mitmtest\"\n",
+            "        password: \"testpass\"\n",
             "proxy-groups-merge:\n",
             "  - name: \"dreambox-mitm-out\"\n",
             "    type: \"select\"\n",
@@ -1316,11 +1321,18 @@ fn module_mitm_routing_override_lands() {
     let result = engine::apply_overrides(root, &overrides, false).expect("apply mitm override");
     let proxies = result.root["proxies"].as_array().expect("proxies");
     assert!(proxies.iter().any(|p| p["name"] == "dreambox-mitm"), "mitm proxy missing: {proxies:?}");
+    // Loopback auth fields must survive the merge untouched.
+    let mitm_proxy = proxies.iter().find(|p| p["name"] == "dreambox-mitm").unwrap();
+    assert_eq!(mitm_proxy["username"], "mitmtest");
+    assert_eq!(mitm_proxy["password"], "testpass");
     assert_eq!(result.root["sniffer"]["enable"], true, "sniffer not enabled: {}", result.root["sniffer"]);
     let groups = result.root["proxy-groups"].as_array().expect("proxy-groups");
     assert!(groups.iter().any(|g| g["name"] == "dreambox-mitm-out"), "mitm-out group missing: {groups:?}");
     let listeners = result.root["listeners"].as_array().expect("listeners");
     assert!(listeners.iter().any(|l| l["name"] == "dreambox-mitm-up"), "mitm listener missing: {listeners:?}");
+    let mitm_listener = listeners.iter().find(|l| l["name"] == "dreambox-mitm-up").unwrap();
+    assert_eq!(mitm_listener["users"][0]["username"], "mitmtest");
+    assert_eq!(mitm_listener["users"][0]["password"], "testpass");
     assert_eq!(
         rule_texts(&result.root),
         vec![

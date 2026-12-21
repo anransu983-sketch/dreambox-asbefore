@@ -10,4 +10,23 @@ Editor = {
         MissingValue = "値がありません"
         DuplicateKey = "重複するキー"
     }
+    Diagnostic = {
+        YamlSyntaxError = "YAML 構文エラー"
+        YamlEmpty = "YAML の内容が空です"
+        InvalidYaml = "無効な YAML"
+        InvalidYamlAt = "%d 行 %d 列の YAML が無効です"
+        JavaScriptSyntaxCheck = "JavaScript 構文チェック"
+        JavaScriptEmpty = "JavaScript の内容が空です"
+        JavaScriptProblemAt = "%s（%d 行 %d 列、括弧/引用符の対応チェックのみで完全な解析ではありません）"
+        JsonEmpty = "JSON の内容が空です"
+        InvalidJson = "無効な JSON"
+        UnexpectedToken = "予期しないトークン"
+        AtLineColumn = "%s（%d 行、%d 列）"
+        UnterminatedString = "終了していない文字列"
+        UnterminatedRegex = "終了していない正規表現"
+        UnterminatedTemplate = "終了していないテンプレート文字列"
+        UnterminatedBlockComment = "終了していないブロックコメント"
+        Unclosed = "閉じられていない '%s'"
+        Unmatched = "対応しない '%s'"
+    }
 }

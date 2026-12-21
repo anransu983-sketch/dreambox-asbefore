@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,6 +19,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import com.suanran.dreambox.core.util.ToolboxPrefs
 import com.suanran.dreambox.presentation.component.layout.ScreenLazyColumn
@@ -47,6 +51,27 @@ fun FloatWindowScreen(navigator: Navigator) {
     val spacing = AppTheme.spacing
     val context = LocalContext.current
     var enabled by remember { mutableStateOf(ToolboxPrefs.isFloatWindowEnabled(context)) }
+    var message by remember { mutableStateOf("") }
+    // TB-A18：去系统设置授权后回来，要刷新状态并给提示，不能开关假装没事。
+    var pendingPermission by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                enabled = ToolboxPrefs.isFloatWindowEnabled(context)
+                if (pendingPermission) {
+                    pendingPermission = false
+                    message = if (Settings.canDrawOverlays(context)) {
+                        "已授权悬浮窗权限，再打开上面的开关即可"
+                    } else {
+                        "仍未授权悬浮窗权限，浮窗未开启"
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     fun serviceIntent() = Intent().setClassName(
         context.packageName,
@@ -96,24 +121,47 @@ fun FloatWindowScreen(navigator: Navigator) {
                             onCheckedChange = { want ->
                                 if (want) {
                                     if (!Settings.canDrawOverlays(context)) {
+                                        pendingPermission = true
+                                        message = "需要先在系统设置里授权悬浮窗权限，授权后回来再打开开关"
                                         val permIntent = Intent(
                                             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                             Uri.parse("package:" + context.packageName),
                                         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        context.startActivity(permIntent)
+                                        runCatching { context.startActivity(permIntent) }
+                                            .onFailure { message = "打不开系统悬浮窗设置页，请手动去设置里授权" }
                                     } else {
-                                        ToolboxPrefs.setFloatWindowEnabled(context, true)
-                                        enabled = true
-                                        androidx.core.content.ContextCompat.startForegroundService(
-                                            context, serviceIntent(),
-                                        )
+                                        // TB-A18：先启动、成功才写偏好；启动被拒回滚开关，不崩。
+                                        val started = runCatching {
+                                            androidx.core.content.ContextCompat.startForegroundService(
+                                                context, serviceIntent(),
+                                            )
+                                        }
+                                        if (started.isSuccess) {
+                                            ToolboxPrefs.setFloatWindowEnabled(context, true)
+                                            enabled = true
+                                            message = ""
+                                        } else {
+                                            ToolboxPrefs.setFloatWindowEnabled(context, false)
+                                            enabled = false
+                                            message = "浮窗服务启动失败，开关已回滚（可能被系统后台限制）"
+                                        }
                                     }
                                 } else {
                                     ToolboxPrefs.setFloatWindowEnabled(context, false)
                                     enabled = false
-                                    context.stopService(serviceIntent())
+                                    runCatching { context.stopService(serviceIntent()) }
                                 }
                             },
+                        )
+                    }
+                }
+            }
+            if (message.isNotBlank()) {
+                item {
+                    BocchiCard {
+                        Text(
+                            text = message,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space14),
                         )
                     }
                 }

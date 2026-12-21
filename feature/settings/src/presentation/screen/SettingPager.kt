@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -136,6 +137,9 @@ import com.suanran.dreambox.presentation.component.sky.rememberSkyCaption
 import com.suanran.dreambox.presentation.component.sky.rememberSkyClock
 import com.suanran.dreambox.presentation.component.sky.skyCenteredAt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import android.provider.Settings
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
@@ -238,7 +242,7 @@ fun SettingPager(mainInnerPadding: PaddingValues) {
     // 主页模块固定默认顺序（拖动排序已删，2026-11-02 用户拍板）；隐藏照常。
     val modules = defaultModules()
     // 隐藏集合只在「模块」页里管理（主页卡片上的 ⋮ 隐藏已删，2026-11-03 用户拍板）；这里每次组合现读现过滤。
-    val hiddenKeys = loadHiddenModules(mmkv)
+    val hiddenKeys by SettingsModuleVisibility.hiddenFlow(mmkv).collectAsStateWithLifecycle()
 
     val listState = rememberLazyListState()
     val visibleModules = modules.distinctBy { it.key }.filter { it.key !in hiddenKeys }
@@ -304,40 +308,66 @@ fun SettingPager(mainInnerPadding: PaddingValues) {
 fun MoreSettingsModulesSection(onOpen: (Route) -> Unit) {
     val mmkv: MMKV = koinInject(named("settings"))
     val modules = defaultModules()
-    val hiddenKeys = loadHiddenModules(mmkv)
+    // PM-19：隐藏集走可观察 StateFlow，双栏下在详情里改隐藏，左侧更多页即时重组。
+    val hiddenKeys by SettingsModuleVisibility.hiddenFlow(mmkv).collectAsStateWithLifecycle()
     // 覆写/Meta/实验室已收进底栏「工具」页，「更多」里不再重复出现。
     val movedToTools = setOf("override", "meta", "lab")
     val visibleModules =
         modules.distinctBy { it.key }.filter { it.key !in hiddenKeys && it.key !in movedToTools }
 
-    val dark = bocchiDark()
-    val cardBg = if (dark) MiuixTheme.colorScheme.surface else Color.White
-    val dividerColor = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFFE5E5EA)
-    val sectionLabelColor = if (dark) MiuixTheme.colorScheme.onSurfaceVariantSummary else Color(0xFF6D6D72)
+    // PM-18：与配置节统一口径，颜色全走 colorScheme 角色，不再浅色硬编码。
+    val cardBg = MiuixTheme.colorScheme.surface
+    val dividerColor = MiuixTheme.colorScheme.outline.copy(alpha = 0.35f)
+    val sectionLabelColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
     val cardShape = RoundedCornerShape(14.dp)
 
     val orderedKeys = listOf("app", "network", "log", "about")
     val orderedModules = orderedKeys.mapNotNull { key -> visibleModules.firstOrNull { it.key == key } } +
         visibleModules.filter { it.key !in orderedKeys }
 
-    if (orderedModules.isNotEmpty()) {
+    // PM-19：全隐藏时整节不消失，保留去「模块」页恢复的入口。
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = FlyTxt.Settings.Title,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Normal,
+            color = sectionLabelColor,
+            modifier = Modifier.padding(start = 14.dp),
+        )
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(cardBg),
         ) {
-            Text(
-                text = "设置",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Normal,
-                color = sectionLabelColor,
-                modifier = Modifier.padding(start = 14.dp),
-            )
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(cardShape)
-                    .background(cardBg),
-            ) {
+            if (orderedModules.isEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpen(Route.Modules) }
+                        .padding(start = 14.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = FlyTxt.Settings.MoreSection.AllHidden,
+                        fontSize = 15.sp,
+                        color = MiuixTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = FlyTxt.Settings.MoreSection.RestoreEntry,
+                        fontSize = 15.sp,
+                        color = MiuixTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else {
                 orderedModules.forEachIndexed { index, module ->
                     GroupedModuleRow(
                         module = module,
@@ -789,16 +819,9 @@ private fun GroupedModuleRow(
     module: SettingsModule,
     onClick: () -> Unit,
 ) {
-    val chevronColor = if (bocchiDark()) {
-        MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.5f)
-    } else {
-        Color(0xFFC7C7CC)
-    }
-    val trailingColor = if (bocchiDark()) {
-        MiuixTheme.colorScheme.onSurfaceVariantSummary
-    } else {
-        Color(0xFF8E8E93)
-    }
+    // PM-18：统一 colorScheme 口径，不再按深浅硬编码灰阶。
+    val chevronColor = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.5f)
+    val trailingColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -825,7 +848,9 @@ private fun GroupedModuleRow(
                     fontFeatureSettings = "tnum",
                 ),
                 color = trailingColor,
-                modifier = Modifier.padding(end = 6.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(end = 6.dp).widthIn(max = 120.dp),
             )
         }
         Icon(
@@ -1006,8 +1031,37 @@ private fun saveModuleOrder(mmkv: MMKV, modules: List<SettingsModule>) {
 
 private const val MMKV_KEY_MODULE_HIDDEN = "settings_module_hidden"
 
-/** 加载被隐藏的模块 key 集合。 */
-private fun loadHiddenModules(mmkv: MMKV): Set<String> {
-    return mmkv.decodeString(MMKV_KEY_MODULE_HIDDEN, "").orEmpty()
-        .split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+/**
+ * PM-19：设置主页模块隐藏集的单一可观察来源。
+ * 旧实现组合期直读 MMKV 无订阅，平板双栏在右侧详情改隐藏、左侧更多页不刷新；
+ * 且 ModulesScreen 与 SettingPager 各维护一份读写。现统一经此 StateFlow：
+ * 读方 collect、写方 save() 同步落盘并发射，同进程所有页面即时重组。
+ */
+internal object SettingsModuleVisibility {
+    private val _hidden = MutableStateFlow<Set<String>>(emptySet())
+    private var loaded = false
+
+    @Synchronized
+    private fun ensureLoaded(mmkv: MMKV) {
+        if (loaded) return
+        loaded = true
+        _hidden.value = mmkv.decodeString(MMKV_KEY_MODULE_HIDDEN, "").orEmpty()
+            .split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun hiddenFlow(mmkv: MMKV): StateFlow<Set<String>> {
+        ensureLoaded(mmkv)
+        return _hidden.asStateFlow()
+    }
+
+    fun current(mmkv: MMKV): Set<String> {
+        ensureLoaded(mmkv)
+        return _hidden.value
+    }
+
+    fun save(mmkv: MMKV, hidden: Set<String>) {
+        ensureLoaded(mmkv)
+        mmkv.encode(MMKV_KEY_MODULE_HIDDEN, hidden.joinToString(","))
+        _hidden.value = hidden
+    }
 }

@@ -9,6 +9,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -25,6 +28,7 @@ import com.suanran.dreambox.presentation.component.navigation.NavigationBackIcon
 import com.suanran.dreambox.presentation.component.navigation.TopBar
 import com.suanran.dreambox.presentation.navigation.Navigator
 import com.suanran.dreambox.presentation.theme.AppTheme
+import kotlinx.coroutines.flow.catch
 import org.koin.compose.koinInject
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -44,12 +48,23 @@ fun TrafficRankingScreen(navigator: Navigator) {
     val scrollBehavior = MiuixScrollBehavior()
     val spacing = AppTheme.spacing
     val repo: TrafficStatisticsRepository = koinInject()
-    val nodes by repo.getRouteUsagesFlow(StatisticsTimeRange.DAY).collectAsStateWithLifecycle(emptyList())
-    val hosts by repo.getHostUsagesFlow(StatisticsTimeRange.DAY).collectAsStateWithLifecycle(emptyList())
-    val topNodes = nodes.sortedByDescending { it.totalBytes }.take(10)
-    val topHosts = hosts.sortedByDescending { it.totalBytes }.take(10)
-    val nodeTotal = nodes.sumOf { it.totalBytes }
-    val hostTotal = hosts.sumOf { it.totalBytes }
+    // TB-A11：null = 还没加载到，error = 查询失败；两者都不许装成“今天 0 流量”。
+    var nodesError by remember { mutableStateOf(false) }
+    var hostsError by remember { mutableStateOf(false) }
+    val nodesFlow = remember(repo) {
+        repo.getRouteUsagesFlow(StatisticsTimeRange.DAY)
+            .catch { nodesError = true; emit(emptyList()) }
+    }
+    val hostsFlow = remember(repo) {
+        repo.getHostUsagesFlow(StatisticsTimeRange.DAY)
+            .catch { hostsError = true; emit(emptyList()) }
+    }
+    val nodes by nodesFlow.collectAsStateWithLifecycle(initialValue = null)
+    val hosts by hostsFlow.collectAsStateWithLifecycle(initialValue = null)
+    val topNodes = nodes.orEmpty().sortedByDescending { it.totalBytes }.take(10)
+    val topHosts = hosts.orEmpty().sortedByDescending { it.totalBytes }.take(10)
+    val nodeTotal = nodes.orEmpty().sumOf { it.totalBytes }
+    val hostTotal = hosts.orEmpty().sumOf { it.totalBytes }
 
     Scaffold(
         topBar = {
@@ -87,7 +102,11 @@ fun TrafficRankingScreen(navigator: Navigator) {
                 item {
                     BocchiCard {
                         Text(
-                            text = "今天还没有出口流量记录。",
+                            text = when {
+                                nodes == null -> "正在加载出口流量…"
+                                nodesError -> "出口流量读取失败，无法判断今天有没有记录。"
+                                else -> "今天还没有出口流量记录。"
+                            },
                             modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space14),
                         )
                     }
@@ -117,7 +136,11 @@ fun TrafficRankingScreen(navigator: Navigator) {
                 item {
                     BocchiCard {
                         Text(
-                            text = "今天还没有域名流量记录。",
+                            text = when {
+                                hosts == null -> "正在加载域名流量…"
+                                hostsError -> "域名流量读取失败，无法判断今天有没有记录。"
+                                else -> "今天还没有域名流量记录。"
+                            },
                             modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space14),
                         )
                     }

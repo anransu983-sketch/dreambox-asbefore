@@ -12,12 +12,24 @@
 //! Only hostnames a module declared are decrypted. Everything else that
 //! somehow reaches us is tunnelled raw. Bodies are buffered only when a
 //! script actually matches the URL; other requests stream through.
+//!
+//! Both loopback hops are authenticated with one app-generated random
+//! credential pair (persisted by MitmManager, never logged): clients of
+//! 18099 must present it as HTTP Basic `Proxy-Authorization` (407
+//! otherwise, fail-closed), and our dial back into the 18098 socks
+//! listener presents it via RFC 1929 username/password sub-negotiation.
+//! Android loopback is reachable by every local app, so without this any
+//! app could use the intercept proxy / egress listener for free.
+//! Credentials are optional in the config only for old-Kotlin/new-engine
+//! skew during development: absent means no auth (legacy behaviour);
+//! the shipped app always sends them, and a half-empty pair is rejected
+//! at start rather than silently running unauthenticated.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,7 +38,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::engine::js::{
-    evaluate, helper_script, js_string_value, register_native_helpers, set_global,
+    apply_runtime_limits, evaluate, helper_script, js_string_value, register_native_helpers,
+    set_global,
 };
 
 pub const MITM_PROXY_PORT: u16 = 18099;
@@ -34,6 +47,12 @@ pub const MITM_UPSTREAM_PORT: u16 = 18098;
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// B-07: hard cap on simultaneous client connections (one thread each).
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// B-12: leaf certificate cache cap.
+const MAX_LEAF_CACHE: usize = 256;
+/// B-09: remote script cache TTL; sync/restart also clears it.
+const SCRIPT_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +66,10 @@ pub struct MitmScriptDef {
     pub script: String,
     #[serde(default)]
     pub script_url: String,
+    /// Optional expected SHA-256 (hex) of the fetched script text.
+    /// B-09: verified when present; absent means https-only integrity.
+    #[serde(default)]
+    pub script_sha256: String,
     #[serde(default)]
     pub argument: String,
     #[serde(default)]
@@ -70,6 +93,25 @@ pub struct MitmConfig {
     pub scripts: Vec<MitmScriptDef>,
     /// modules root; per-module store lives at <store_dir>/<moduleId>/panel-store.json
     pub store_dir: String,
+    /// Loopback auth pair shared by the 18099 HTTP proxy (Basic
+    /// Proxy-Authorization) and the 18098 socks dial (RFC 1929).
+    /// Both empty = legacy no-auth; exactly one empty = config error.
+    #[serde(default)]
+    pub auth_username: String,
+    #[serde(default)]
+    pub auth_password: String,
+}
+
+impl MitmConfig {
+    /// The credential pair when auth is configured. Callers must have
+    /// validated the half-empty case in mitm_start first.
+    fn credentials(&self) -> Option<(&str, &str)> {
+        if self.auth_username.is_empty() && self.auth_password.is_empty() {
+            None
+        } else {
+            Some((&self.auth_username, &self.auth_password))
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -81,13 +123,36 @@ pub struct MitmStatus {
     pub script_runs: u64,
     pub script_errors: u64,
     pub last_error: String,
+    /// B-06: upstream (socks) dial failures; traffic is failed closed.
+    pub upstream_failures: u64,
+    /// B-07: connections refused over the concurrency cap.
+    pub rejected_connections: u64,
+    /// Requests refused with 407 (missing/wrong Proxy-Authorization).
+    /// A fast-growing value after an upgrade usually means the stored
+    /// aggregate override predates auth and needs one module re-sync.
+    pub auth_rejected: u64,
+    /// B-11: unix seconds when the current engine instance started.
+    /// Counters are process-lifetime (not reset on sync/restart), so
+    /// compare against this to tell "just restarted" from "never ran".
+    pub started_at_unix_secs: u64,
 }
+
+/// B-11: process-lifetime counters. mitm_start/stop (every sync toggle)
+/// must not zero them, or the UI reads a misleading permanent 0.
+static COUNT_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+static COUNT_INTERCEPTED: AtomicU64 = AtomicU64::new(0);
+static COUNT_SCRIPT_RUNS: AtomicU64 = AtomicU64::new(0);
+static COUNT_SCRIPT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static COUNT_UPSTREAM_FAILURES: AtomicU64 = AtomicU64::new(0);
+static COUNT_REJECTED: AtomicU64 = AtomicU64::new(0);
+static COUNT_AUTH_REJECTED: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 struct CompiledScript {
     def: MitmScriptDef,
     regex: regex::Regex,
-    /// Fetched script text, filled lazily and cached for the server's life.
-    text: Mutex<Option<String>>,
+    /// Fetched script text with fetch time (B-09 TTL).
+    text: Mutex<Option<(Instant, String)>>,
 }
 
 struct ServerState {
@@ -96,12 +161,11 @@ struct ServerState {
     issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
     leaf_cache: Mutex<BTreeMap<String, Arc<rustls::sign::CertifiedKey>>>,
     stop: AtomicBool,
-    connections: AtomicU64,
-    intercepted: AtomicU64,
-    script_runs: AtomicU64,
-    script_errors: AtomicU64,
     last_error: Mutex<String>,
     store_lock: Mutex<()>,
+    /// B-11: serialises log appends/rotation across connection threads.
+    log_lock: Mutex<()>,
+    started_at_unix_secs: u64,
 }
 
 static SERVER: OnceLock<Mutex<Option<Arc<ServerState>>>> = OnceLock::new();
@@ -115,7 +179,10 @@ pub fn generate_ca() -> Result<(String, String), String> {
     let key = rcgen::KeyPair::generate().map_err(|e| format!("generate CA key: {e}"))?;
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
         .map_err(|e| format!("CA params: {e}"))?;
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    // B-12: pathLen 0 — this CA may sign leaves only, never sub-CAs.
+    // Only affects newly generated CAs; an already-installed CA keeps
+    // its old constraints until the user regenerates/reinstalls it.
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Dreambox Module MITM CA");
@@ -128,7 +195,7 @@ pub fn generate_ca() -> Result<(String, String), String> {
     ];
     let now = time_now();
     params.not_before = now - time::Duration::days(1);
-    params.not_after = now + time::Duration::days(3650);
+    params.not_after = now + time::Duration::days(1825);
     let cert = params
         .self_signed(&key)
         .map_err(|e| format!("self-sign CA: {e}"))?;
@@ -142,6 +209,16 @@ fn time_now() -> time::OffsetDateTime {
 pub fn mitm_start(config_json: &str) -> Result<String, String> {
     let config: MitmConfig =
         serde_json::from_str(config_json).map_err(|e| format!("decode mitm config: {e}"))?;
+    // Fail closed on a half-configured credential pair: starting anyway
+    // would silently run the loopback proxy unauthenticated. Lengths are
+    // bounded by the RFC 1929 one-byte length fields.
+    match (config.auth_username.is_empty(), config.auth_password.is_empty()) {
+        (true, true) | (false, false) => {}
+        _ => return Err("mitm auth username/password must be set together".to_string()),
+    }
+    if config.auth_username.len() > 255 || config.auth_password.len() > 255 {
+        return Err("mitm auth username/password too long".to_string());
+    }
     mitm_stop();
     if config.scripts.is_empty() {
         return Ok(status_json());
@@ -167,12 +244,13 @@ pub fn mitm_start(config_json: &str) -> Result<String, String> {
         issuer,
         leaf_cache: Mutex::new(BTreeMap::new()),
         stop: AtomicBool::new(false),
-        connections: AtomicU64::new(0),
-        intercepted: AtomicU64::new(0),
-        script_runs: AtomicU64::new(0),
-        script_errors: AtomicU64::new(0),
         last_error: Mutex::new(String::new()),
         store_lock: Mutex::new(()),
+        log_lock: Mutex::new(()),
+        started_at_unix_secs: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
     });
     let listener = TcpListener::bind(("127.0.0.1", MITM_PROXY_PORT))
         .map_err(|e| format!("bind mitm proxy 127.0.0.1:{MITM_PROXY_PORT}: {e}"))?;
@@ -198,20 +276,29 @@ pub fn mitm_stop() {
 
 pub fn status_json() -> String {
     let slot = server_slot().lock().unwrap_or_else(|p| p.into_inner());
-    let status = match slot.as_ref() {
-        Some(state) => MitmStatus {
-            running: true,
-            connections: state.connections.load(Ordering::Relaxed),
-            intercepted: state.intercepted.load(Ordering::Relaxed),
-            script_runs: state.script_runs.load(Ordering::Relaxed),
-            script_errors: state.script_errors.load(Ordering::Relaxed),
-            last_error: state
+    let (running, last_error, started_at_unix_secs) = match slot.as_ref() {
+        Some(state) => (
+            true,
+            state
                 .last_error
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
-        },
-        None => MitmStatus::default(),
+            state.started_at_unix_secs,
+        ),
+        None => (false, String::new(), 0),
+    };
+    let status = MitmStatus {
+        running,
+        connections: COUNT_CONNECTIONS.load(Ordering::Relaxed),
+        intercepted: COUNT_INTERCEPTED.load(Ordering::Relaxed),
+        script_runs: COUNT_SCRIPT_RUNS.load(Ordering::Relaxed),
+        script_errors: COUNT_SCRIPT_ERRORS.load(Ordering::Relaxed),
+        last_error,
+        upstream_failures: COUNT_UPSTREAM_FAILURES.load(Ordering::Relaxed),
+        rejected_connections: COUNT_REJECTED.load(Ordering::Relaxed),
+        auth_rejected: COUNT_AUTH_REJECTED.load(Ordering::Relaxed),
+        started_at_unix_secs,
     };
     serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
 }
@@ -223,9 +310,34 @@ fn accept_loop(listener: TcpListener, state: Arc<ServerState>) {
         }
         match stream {
             Ok(stream) => {
-                state.connections.fetch_add(1, Ordering::Relaxed);
+                COUNT_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+                // B-07: refuse over-cap connections instead of spawning
+                // unbounded threads (port is reachable by every local app).
+                if ACTIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst)
+                    >= MAX_CONCURRENT_CONNECTIONS
+                {
+                    ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+                    let rejected = COUNT_REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+                    drop(stream);
+                    if rejected % 100 == 1 {
+                        append_log(
+                            &state,
+                            &format!(
+                                "connection rejected: concurrency cap {MAX_CONCURRENT_CONNECTIONS} reached (total rejected {rejected})"
+                            ),
+                        );
+                    }
+                    continue;
+                }
                 let state = state.clone();
                 std::thread::spawn(move || {
+                    struct ActiveGuard;
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = ActiveGuard;
                     if let Err(err) = handle_connection(stream, &state) {
                         record_error(&state, err);
                     }
@@ -247,13 +359,18 @@ fn record_error(state: &ServerState, err: String) {
 }
 
 fn append_log(state: &ServerState, line: &str) {
+    // B-11: one lock for check-rotate-append so concurrent connection
+    // threads cannot interleave lines or race the rotation.
+    let _guard = state.log_lock.lock().unwrap_or_else(|p| p.into_inner());
     let path = PathBuf::from(&state.config.store_dir).join("mitm.log");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // Keep the log bounded: truncate once it passes ~512KB.
+    // Rotate (keep one previous generation) instead of truncating to
+    // empty, so the error that filled the log is not instantly erased.
     if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 512 * 1024 {
-        let _ = std::fs::write(&path, "");
+        let rotated = PathBuf::from(&state.config.store_dir).join("mitm.log.1");
+        let _ = std::fs::rename(&path, &rotated);
     }
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(file, "{line}");
@@ -275,20 +392,24 @@ fn hostname_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
-fn hostname_allowed(state: &ServerState, host: &str) -> bool {
-    if state
-        .config
-        .hostnames_exclude
-        .iter()
-        .any(|p| hostname_matches(p, host))
-    {
-        return false;
-    }
+fn hostname_included(state: &ServerState, host: &str) -> bool {
     state
         .config
         .hostnames_include
         .iter()
         .any(|p| hostname_matches(p, host))
+}
+
+fn hostname_excluded(state: &ServerState, host: &str) -> bool {
+    state
+        .config
+        .hostnames_exclude
+        .iter()
+        .any(|p| hostname_matches(p, host))
+}
+
+fn hostname_allowed(state: &ServerState, host: &str) -> bool {
+    !hostname_excluded(state, host) && hostname_included(state, host)
 }
 
 // ── HTTP plumbing ────────────────────────────────────────────────────────
@@ -462,34 +583,82 @@ fn set_timeouts(stream: &TcpStream) {
 }
 
 /// Dial host:port through the dedicated mihomo socks listener so the
-/// IN-NAME rule decides egress. Falls back to a direct dial only when the
-/// listener refuses (core not running) — better a direct connection than
-/// a dead one for a hostname the user asked to intercept.
-fn dial_upstream(host: &str, port: u16) -> Result<TcpStream, String> {
-    match dial_socks(host, port) {
-        Ok(stream) => Ok(stream),
-        Err(socks_err) => TcpStream::connect((host, port))
-            .inspect(|stream| {
-                set_timeouts(stream);
-            })
-            .map_err(|e| format!("upstream socks failed ({socks_err}); direct failed: {e}")),
-    }
+/// IN-NAME rule decides egress. B-06 fail-closed: if the socks listener
+/// is unreachable/refuses we error out (counted + logged) instead of
+/// silently dialling direct, which would expose the real IP and mask a
+/// broken return-path wiring.
+fn dial_upstream(state: &ServerState, host: &str, port: u16) -> Result<TcpStream, String> {
+    dial_socks(host, port, state.config.credentials()).map_err(|socks_err| {
+        COUNT_UPSTREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
+        let message = format!(
+            "upstream socks dial {host}:{port} failed ({socks_err}); refusing direct fallback"
+        );
+        append_log(state, &message);
+        message
+    })
 }
 
-fn dial_socks(host: &str, port: u16) -> Result<TcpStream, String> {
+fn dial_socks(
+    host: &str,
+    port: u16,
+    credentials: Option<(&str, &str)>,
+) -> Result<TcpStream, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", MITM_UPSTREAM_PORT))
         .map_err(|e| format!("connect socks listener: {e}"))?;
     set_timeouts(&stream);
-    // greeting: version 5, one method, no-auth
-    stream
-        .write_all(&[5, 1, 0])
-        .map_err(|e| format!("socks greeting: {e}"))?;
-    let mut reply = [0u8; 2];
-    stream
-        .read_exact(&mut reply)
-        .map_err(|e| format!("socks greeting reply: {e}"))?;
-    if reply != [5, 0] {
-        return Err(format!("socks greeting rejected: {reply:?}"));
+    match credentials {
+        Some((username, password)) => {
+            // Offer only username/password (0x02): if the listener in the
+            // running core config has no `users` yet (pre-auth aggregate
+            // override), the dial fails loudly instead of silently using
+            // the unauthenticated return path.
+            stream
+                .write_all(&[5, 1, 2])
+                .map_err(|e| format!("socks greeting: {e}"))?;
+            let mut reply = [0u8; 2];
+            stream
+                .read_exact(&mut reply)
+                .map_err(|e| format!("socks greeting reply: {e}"))?;
+            if reply != [5, 2] {
+                return Err(format!(
+                    "socks auth method not accepted: {reply:?} \
+                     (listener may predate auth; re-sync modules)"
+                ));
+            }
+            // RFC 1929 sub-negotiation: VER=1, ULEN, UNAME, PLEN, PASSWD.
+            let user = username.as_bytes();
+            let pass = password.as_bytes();
+            let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+            auth.push(1);
+            auth.push(user.len() as u8);
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            stream
+                .write_all(&auth)
+                .map_err(|e| format!("socks auth: {e}"))?;
+            let mut auth_reply = [0u8; 2];
+            stream
+                .read_exact(&mut auth_reply)
+                .map_err(|e| format!("socks auth reply: {e}"))?;
+            if auth_reply != [1, 0] {
+                return Err("socks auth rejected by upstream listener".to_string());
+            }
+        }
+        None => {
+            // Legacy no-auth config (see MitmConfig): greeting offers
+            // only no-auth, exactly as before.
+            stream
+                .write_all(&[5, 1, 0])
+                .map_err(|e| format!("socks greeting: {e}"))?;
+            let mut reply = [0u8; 2];
+            stream
+                .read_exact(&mut reply)
+                .map_err(|e| format!("socks greeting reply: {e}"))?;
+            if reply != [5, 0] {
+                return Err(format!("socks greeting rejected: {reply:?}"));
+            }
+        }
     }
     let host_bytes = host.as_bytes();
     if host_bytes.len() > 255 {
@@ -587,8 +756,11 @@ fn leaf_certified_key(
     state: &ServerState,
     host: &str,
 ) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    // B-12: DNS names are case-insensitive; normalise so "EXAMPLE.com"
+    // and "example.com" share one leaf/cache entry.
+    let host = &host.trim().trim_end_matches('.').to_ascii_lowercase();
     if let Ok(cache) = state.leaf_cache.lock()
-        && let Some(key) = cache.get(host)
+        && let Some(key) = cache.get(host.as_str())
     {
         return Ok(key.clone());
     }
@@ -597,10 +769,11 @@ fn leaf_certified_key(
         .map_err(|e| format!("leaf params: {e}"))?;
     params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, host);
+        .push(rcgen::DnType::CommonName, host.as_str());
     let now = time_now();
     params.not_before = now - time::Duration::days(1);
-    params.not_after = now + time::Duration::days(825);
+    // B-12: 397 days (CA/Browser Forum max for TLS leaves), was 825.
+    params.not_after = now + time::Duration::days(397);
     params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let cert = params
@@ -613,7 +786,15 @@ fn leaf_certified_key(
         .map_err(|e| format!("leaf signing key: {e}"))?;
     let certified = Arc::new(rustls::sign::CertifiedKey::new(vec![der], signing_key));
     if let Ok(mut cache) = state.leaf_cache.lock() {
-        cache.insert(host.to_string(), certified.clone());
+        // B-12: bounded cache; evict arbitrary (lexicographically first)
+        // entries when full. Leaves are cheap to re-mint.
+        while cache.len() >= MAX_LEAF_CACHE && !cache.contains_key(host.as_str()) {
+            let Some(evict) = cache.keys().next().cloned() else {
+                break;
+            };
+            cache.remove(&evict);
+        }
+        cache.insert(host.clone(), certified.clone());
     }
     Ok(certified)
 }
@@ -658,8 +839,12 @@ fn tls_client_config() -> Arc<rustls::ClientConfig> {
         .clone()
 }
 
-fn tls_connect(host: &str, port: u16) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
-    let tcp = dial_upstream(host, port)?;
+fn tls_connect(
+    state: &ServerState,
+    host: &str,
+    port: u16,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+    let tcp = dial_upstream(state, host, port)?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| format!("server name {host}: {e}"))?;
     let connection = rustls::ClientConnection::new(tls_client_config(), server_name)
@@ -669,13 +854,69 @@ fn tls_connect(host: &str, port: u16) -> Result<rustls::StreamOwned<rustls::Clie
 
 // ── Connection handling ──────────────────────────────────────────────────
 
+/// True when the request head carries our credential as HTTP Basic
+/// `Proxy-Authorization`. The header value is never logged.
+fn proxy_authorized(head: &HttpHead, username: &str, password: &str) -> bool {
+    let Some(value) = head.header("proxy-authorization") else {
+        return false;
+    };
+    let mut parts = value.splitn(2, char::is_whitespace);
+    let scheme = parts.next().unwrap_or("");
+    let token = parts.next().unwrap_or("").trim();
+    if !scheme.eq_ignore_ascii_case("basic") || token.is_empty() {
+        return false;
+    }
+    let Ok(decoded) = base64_decode(token) else {
+        return false;
+    };
+    let expected = format!("{username}:{password}");
+    // Constant-time over the expected length; length itself is not secret.
+    if decoded.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in decoded.iter().zip(expected.as_bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 fn handle_connection(stream: TcpStream, state: &Arc<ServerState>) -> Result<(), String> {
     set_timeouts(&stream);
     let mut buffered = Buffered::new(stream);
-    let head = match buffered.read_head()? {
+    let mut head = match buffered.read_head()? {
         Some(head) => head,
         None => return Ok(()),
     };
+    // Loopback auth gate, before any routing/decryption: without the
+    // credential this is not a free proxy for other local apps.
+    // Fail-closed 407; whether mihomo's http outbound sends
+    // Proxy-Authorization preemptively or only after this challenge
+    // (CONNECT and plain HTTP alike) is a device-verification item —
+    // the header is stripped below either way so it can never leak to
+    // origin servers or module scripts.
+    if let Some((username, password)) = state.config.credentials()
+        && !proxy_authorized(&head, username, password)
+    {
+        let rejected = COUNT_AUTH_REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut client = buffered.stream;
+        let _ = client.write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+              proxy-authenticate: Basic realm=\"dreambox-mitm\"\r\n\
+              connection: close\r\ncontent-length: 0\r\n\r\n",
+        );
+        if rejected % 100 == 1 {
+            append_log(
+                state,
+                &format!(
+                    "proxy auth rejected (total {rejected}); \
+                     stale pre-auth override needs one module re-sync"
+                ),
+            );
+        }
+        return Ok(());
+    }
+    head.remove_header("proxy-authorization");
     let mut parts = head.first_line.splitn(3, ' ');
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
@@ -683,8 +924,20 @@ fn handle_connection(stream: TcpStream, state: &Arc<ServerState>) -> Result<(), 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(&target, 443);
         if !hostname_allowed(state, &host) {
-            // Not a declared MITM hostname: tunnel raw, never decrypt.
-            let upstream = dial_upstream(&host, port)?;
+            if !(hostname_included(state, &host) && hostname_excluded(state, &host)) {
+                // B-07: not a configured MITM hostname at all. Refuse
+                // instead of acting as a free proxy for any local app.
+                // (Included-but-excluded hosts were routed here by the
+                // aggregate override, so those still tunnel raw below.)
+                let mut client = buffered.stream;
+                let _ = client.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                );
+                append_log(state, &format!("CONNECT {host}:{port} refused: not a MITM hostname"));
+                return Ok(());
+            }
+            // Declared but excluded: tunnel raw, never decrypt.
+            let upstream = dial_upstream(state, &host, port)?;
             let mut client = buffered.stream;
             client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -700,7 +953,7 @@ fn handle_connection(stream: TcpStream, state: &Arc<ServerState>) -> Result<(), 
             }
             return Ok(());
         }
-        state.intercepted.fetch_add(1, Ordering::Relaxed);
+        COUNT_INTERCEPTED.fetch_add(1, Ordering::Relaxed);
         let mut client = buffered.stream;
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -720,11 +973,20 @@ fn handle_connection(stream: TcpStream, state: &Arc<ServerState>) -> Result<(), 
         };
         let (host, port) = split_host_port(authority, 80);
         if hostname_allowed(state, &host) {
-            state.intercepted.fetch_add(1, Ordering::Relaxed);
+            COUNT_INTERCEPTED.fetch_add(1, Ordering::Relaxed);
             // Re-inject the already-read head by serving with a first head.
             return serve_http_first(state, buffered.stream, &host, port, false, Some((head, path.to_string())));
         }
-        let mut upstream = dial_upstream(&host, port)?;
+        if !(hostname_included(state, &host) && hostname_excluded(state, &host)) {
+            // B-07: see CONNECT branch — no free plain-HTTP proxy either.
+            let mut client = buffered.stream;
+            let _ = client.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+            );
+            append_log(state, &format!("proxy {host}:{port} refused: not a MITM hostname"));
+            return Ok(());
+        }
+        let mut upstream = dial_upstream(state, &host, port)?;
         upstream
             .write_all(&head.render())
             .map_err(|e| format!("forward head: {e}"))?;
@@ -854,13 +1116,13 @@ fn serve_http_first<S: Read + Write>(
                     }
                 }
                 Err(err) => {
-                    state.script_errors.fetch_add(1, Ordering::Relaxed);
+                    COUNT_SCRIPT_ERRORS.fetch_add(1, Ordering::Relaxed);
                     record_error(state, format!("script {}: {err}", script.def.name));
                 }
             }
         }
 
-        let (status_line, mut resp_head, mut resp_body) = if let Some((status, headers, body)) =
+        let (mut status_line, mut resp_head, mut resp_body) = if let Some((status, headers, body)) =
             short_circuit
         {
             (
@@ -887,15 +1149,28 @@ fn serve_http_first<S: Read + Write>(
                 Some((status, &resp_head.headers, &resp_body)),
             ) {
                 Ok(outcome) => {
-                    if let Some(body) = outcome.body {
-                        resp_body = body;
-                    }
-                    if let Some(headers) = outcome.headers {
+                    // B-05: response-phase status / whole-response
+                    // rewrites take effect, not just body/headers.
+                    if let Some((status, headers, body)) = outcome.response {
+                        status_line =
+                            format!("HTTP/1.1 {status} {}", reason_phrase(status));
                         resp_head.headers = headers;
+                        resp_body = body;
+                    } else {
+                        if let Some(status) = outcome.status {
+                            status_line =
+                                format!("HTTP/1.1 {status} {}", reason_phrase(status));
+                        }
+                        if let Some(body) = outcome.body {
+                            resp_body = body;
+                        }
+                        if let Some(headers) = outcome.headers {
+                            resp_head.headers = headers;
+                        }
                     }
                 }
                 Err(err) => {
-                    state.script_errors.fetch_add(1, Ordering::Relaxed);
+                    COUNT_SCRIPT_ERRORS.fetch_add(1, Ordering::Relaxed);
                     record_error(state, format!("script {}: {err}", script.def.name));
                 }
             }
@@ -993,7 +1268,7 @@ fn strip_hop_headers(head: &mut HttpHead) {
 /// Forward one buffered request upstream and read the whole response,
 /// decoding content-encoding so scripts see plain bytes.
 fn forward_buffered(
-    _state: &Arc<ServerState>,
+    state: &Arc<ServerState>,
     req_head: &HttpHead,
     req_body: &[u8],
     host: &str,
@@ -1010,10 +1285,10 @@ fn forward_buffered(
     out_head.set_header("accept-encoding", "gzip, deflate, br");
 
     if tls {
-        let upstream = tls_connect(host, port)?;
+        let upstream = tls_connect(state, host, port)?;
         forward_on(upstream, &out_head, req_body, method)
     } else {
-        let upstream = dial_upstream(host, port)?;
+        let upstream = dial_upstream(state, host, port)?;
         forward_on(upstream, &out_head, req_body, method)
     }
 }
@@ -1096,7 +1371,10 @@ fn decode_content_encoding(head: &HttpHead, body: Vec<u8>) -> Result<Vec<u8>, St
             "gzip" | "x-gzip" => {
                 use flate2::read::GzDecoder;
                 let mut out = Vec::new();
+                // B-07: cap *during* decompression (take), so a gzip
+                // bomb cannot allocate past MAX_BODY before the check.
                 GzDecoder::new(&current[..])
+                    .take((MAX_BODY + 1) as u64)
                     .read_to_end(&mut out)
                     .map_err(|e| format!("gzip decode: {e}"))?;
                 out
@@ -1104,12 +1382,16 @@ fn decode_content_encoding(head: &HttpHead, body: Vec<u8>) -> Result<Vec<u8>, St
             "deflate" => {
                 use flate2::read::ZlibDecoder;
                 let mut out = Vec::new();
-                match ZlibDecoder::new(&current[..]).read_to_end(&mut out) {
+                match ZlibDecoder::new(&current[..])
+                    .take((MAX_BODY + 1) as u64)
+                    .read_to_end(&mut out)
+                {
                     Ok(_) => out,
                     Err(_) => {
                         use flate2::read::DeflateDecoder;
                         let mut raw = Vec::new();
                         DeflateDecoder::new(&current[..])
+                            .take((MAX_BODY + 1) as u64)
                             .read_to_end(&mut raw)
                             .map_err(|e| format!("deflate decode: {e}"))?;
                         raw
@@ -1119,6 +1401,7 @@ fn decode_content_encoding(head: &HttpHead, body: Vec<u8>) -> Result<Vec<u8>, St
             "br" => {
                 let mut out = Vec::new();
                 brotli::Decompressor::new(&current[..], 8192)
+                    .take((MAX_BODY + 1) as u64)
                     .read_to_end(&mut out)
                     .map_err(|e| format!("brotli decode: {e}"))?;
                 out
@@ -1135,7 +1418,7 @@ fn decode_content_encoding(head: &HttpHead, body: Vec<u8>) -> Result<Vec<u8>, St
 
 /// No script matches: forward head + body framing untouched, streaming.
 fn stream_through<S: Read + Write>(
-    _state: &Arc<ServerState>,
+    state: &Arc<ServerState>,
     client: &mut Buffered<S>,
     req_head: &HttpHead,
     host: &str,
@@ -1153,10 +1436,10 @@ fn stream_through<S: Read + Write>(
     out_head.set_header("connection", "close");
 
     if tls {
-        let upstream = tls_connect(host, port)?;
+        let upstream = tls_connect(state, host, port)?;
         stream_on(client, upstream, &out_head, req_head, &method)
     } else {
-        let upstream = dial_upstream(host, port)?;
+        let upstream = dial_upstream(state, host, port)?;
         stream_on(client, upstream, &out_head, req_head, &method)
     }
 }
@@ -1286,23 +1569,28 @@ fn stream_on<C: Read + Write, U: Read + Write>(
             remaining -= take;
         }
     } else {
-        // Close-delimited: copy until EOF, then the client connection
-        // cannot be reused; signal close by returning an error-free
-        // close via content-length absence. Caller keeps loop only when
-        // the request did not ask to close, so force the issue here.
-        let mut body = std::mem::take(&mut upstream.buf);
+        // Close-delimited: stream chunk-by-chunk until EOF (B-07: never
+        // accumulate an unbounded body in memory), then force the
+        // client connection closed since framing has no length.
+        if !upstream.buf.is_empty() {
+            let prefix = std::mem::take(&mut upstream.buf);
+            client
+                .stream
+                .write_all(&prefix)
+                .map_err(|e| format!("stream close body: {e}"))?;
+        }
         let mut chunk = [0u8; 16384];
         loop {
             match upstream.stream.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Ok(n) => client
+                    .stream
+                    .write_all(&chunk[..n])
+                    .map_err(|e| format!("stream close body: {e}"))?,
                 Err(_) => break,
             }
         }
-        client
-            .stream
-            .write_all(&body)
-            .map_err(|e| format!("stream close body: {e}"))?;
+        let _ = client.stream.flush();
         return Err("close-delimited response; closing client connection".to_string());
     }
     client
@@ -1321,6 +1609,9 @@ type ShortCircuit = (u16, HeaderList, Vec<u8>);
 struct ScriptOutcome {
     body: Option<Vec<u8>>,
     headers: Option<Vec<(String, String)>>,
+    /// B-05: status rewrite ($done({status}) / response.status), applied
+    /// in the response phase as well as request short-circuit.
+    status: Option<u16>,
     /// Request-phase short circuit: respond without going upstream.
     response: Option<ShortCircuit>,
 }
@@ -1329,48 +1620,138 @@ fn script_text(state: &ServerState, script: &CompiledScript) -> Result<String, S
     if !script.def.script.is_empty() {
         return Ok(script.def.script.clone());
     }
-    if let Ok(cache) = script.text.lock()
-        && let Some(text) = cache.as_ref()
-    {
-        return Ok(text.clone());
-    }
     if script.def.script_url.is_empty() {
         return Err(format!("script {} has no script or scriptUrl", script.def.name));
     }
-    let payload = crate::engine::fetch::execute_fetch(crate::engine::fetch::FetchRequest {
-        url: script.def.script_url.clone(),
-        method: "GET".to_string(),
-        headers: BTreeMap::new(),
-        body: None,
-        timeout_secs: Some(20),
-    })?;
-    if payload.status != 200 {
+    // B-09: plaintext http script URLs are refused — this code runs
+    // against decrypted traffic, so a same-network MITM must not be
+    // able to substitute it.
+    if !script
+        .def
+        .script_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
         return Err(format!(
-            "fetch script {}: HTTP {}",
-            script.def.name, payload.status
+            "script {} scriptUrl must be https (plaintext http refused): {}",
+            script.def.name, script.def.script_url
         ));
     }
-    if payload.body.len() > 4 * 1024 * 1024 {
-        return Err(format!("script {} too large", script.def.name));
+    let stale = {
+        let cache = script.text.lock().unwrap_or_else(|p| p.into_inner());
+        match cache.as_ref() {
+            Some((fetched_at, text)) if fetched_at.elapsed() < SCRIPT_CACHE_TTL => {
+                return Ok(text.clone());
+            }
+            Some((_, text)) => Some(text.clone()),
+            None => None,
+        }
+    };
+    let fetched = (|| -> Result<String, String> {
+        let payload = crate::engine::fetch::execute_fetch(crate::engine::fetch::FetchRequest {
+            url: script.def.script_url.clone(),
+            method: "GET".to_string(),
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_secs: Some(20),
+        })?;
+        if payload.status != 200 {
+            return Err(format!(
+                "fetch script {}: HTTP {}",
+                script.def.name, payload.status
+            ));
+        }
+        // Redirects must not downgrade the script fetch to plaintext.
+        if !payload.url.to_ascii_lowercase().starts_with("https://") {
+            return Err(format!(
+                "script {} fetch redirected to non-https URL: {}",
+                script.def.name, payload.url
+            ));
+        }
+        if payload.body.len() > 4 * 1024 * 1024 {
+            return Err(format!("script {} too large", script.def.name));
+        }
+        // B-09 integrity: verify SHA-256 when the module definition
+        // carries one. Without it, https (webpki roots) is the only
+        // integrity anchor — residual risk noted in the report.
+        let expected = script.def.script_sha256.trim().to_ascii_lowercase();
+        if !expected.is_empty() {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(payload.body.as_bytes());
+            let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if actual != expected {
+                return Err(format!(
+                    "script {} SHA-256 mismatch (expected {expected}, got {actual})",
+                    script.def.name
+                ));
+            }
+        }
+        Ok(payload.body)
+    })();
+    match fetched {
+        Ok(body) => {
+            append_log(
+                state,
+                &format!("fetched script {} ({} bytes)", script.def.name, body.len()),
+            );
+            if let Ok(mut cache) = script.text.lock() {
+                *cache = Some((Instant::now(), body.clone()));
+            }
+            Ok(body)
+        }
+        Err(err) => match stale {
+            // Expired cache + transient fetch failure: keep serving the
+            // last good copy rather than silently un-intercepting.
+            // (Integrity/https failures above also land here only when a
+            // previously verified copy exists.)
+            Some(text) => {
+                append_log(
+                    state,
+                    &format!("script {} refetch failed ({err}); using cached copy", script.def.name),
+                );
+                Ok(text)
+            }
+            None => Err(err),
+        },
     }
-    append_log(
-        state,
-        &format!("fetched script {} ({} bytes)", script.def.name, payload.body.len()),
-    );
-    if let Ok(mut cache) = script.text.lock() {
-        *cache = Some(payload.body.clone());
-    }
-    Ok(payload.body)
 }
 
-fn store_path(state: &ServerState, module_id: &str) -> PathBuf {
-    PathBuf::from(&state.config.store_dir)
-        .join(module_id)
-        .join("panel-store.json")
+/// B-08: module_id comes from module JSON (market / URL installs do not
+/// pass through slugify), so it must never be able to escape store_dir.
+/// Only a single safe path component is allowed.
+fn valid_module_id(module_id: &str) -> bool {
+    !module_id.is_empty()
+        && module_id.len() <= 128
+        && module_id != "."
+        && module_id != ".."
+        && !module_id.contains("..")
+        && !module_id.starts_with('.')
+        && module_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn store_path(state: &ServerState, module_id: &str) -> Option<PathBuf> {
+    if !valid_module_id(module_id) {
+        append_log(
+            state,
+            &format!("refusing store access for unsafe module_id: {module_id:?}"),
+        );
+        return None;
+    }
+    Some(
+        PathBuf::from(&state.config.store_dir)
+            .join(module_id)
+            .join("panel-store.json"),
+    )
 }
 
 fn load_store(state: &ServerState, module_id: &str) -> BTreeMap<String, String> {
-    std::fs::read_to_string(store_path(state, module_id))
+    let Some(path) = store_path(state, module_id) else {
+        return BTreeMap::new();
+    };
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
@@ -1396,7 +1777,9 @@ fn apply_store_writes(
             }
         }
     }
-    let path = store_path(state, module_id);
+    let Some(path) = store_path(state, module_id) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1415,7 +1798,7 @@ fn run_script(
     req_body: Option<&[u8]>,
     response: Option<(u16, &[HeaderPair], &[u8])>,
 ) -> Result<ScriptOutcome, String> {
-    state.script_runs.fetch_add(1, Ordering::Relaxed);
+    COUNT_SCRIPT_RUNS.fetch_add(1, Ordering::Relaxed);
     let text = script_text(state, script)?;
     let timeout = script
         .def
@@ -1426,6 +1809,7 @@ fn run_script(
     let deadline = Instant::now() + timeout;
 
     let mut context = Context::default();
+    apply_runtime_limits(&mut context);
     register_native_helpers(&mut context)?;
     set_global(&mut context, "__encrypted", js_string_value("false"))?;
     let console_logs = JsValue::from_json(&JsonValue::Array(Vec::new()), &mut context)
@@ -1507,7 +1891,7 @@ fn run_script(
     let notifications = eval_json(&mut context, "JSON.stringify(__mitmState.notifications)")
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
-    for note in notifications {
+    for note in notifications.iter().take(20) {
         append_log(state, &format!("[{}] notify: {note}", script.def.name));
     }
 
@@ -1531,6 +1915,7 @@ fn parse_script_result(result: &JsonValue) -> ScriptOutcome {
     let mut outcome = ScriptOutcome {
         body: None,
         headers: None,
+        status: None,
         response: None,
     };
     let Some(obj) = result.as_object() else {
@@ -1542,6 +1927,13 @@ fn parse_script_result(result: &JsonValue) -> ScriptOutcome {
     if let Some(headers) = obj.get("headers").and_then(|v| v.as_object()) {
         outcome.headers = Some(json_to_headers(headers));
     }
+    // B-05: top-level status/statusCode rewrite.
+    outcome.status = obj
+        .get("status")
+        .or_else(|| obj.get("statusCode"))
+        .and_then(|v| v.as_u64())
+        .filter(|status| (100..=599).contains(status))
+        .map(|status| status as u16);
     if let Some(resp) = obj.get("response").and_then(|v| v.as_object()) {
         let status = resp
             .get("status")
@@ -1557,6 +1949,9 @@ fn parse_script_result(result: &JsonValue) -> ScriptOutcome {
             .and_then(|v| v.as_str())
             .and_then(|s| base64_decode(s).ok())
             .unwrap_or_default();
+        if (100..=599).contains(&status) {
+            outcome.status = Some(status);
+        }
         outcome.response = Some((status, headers, body));
     }
     outcome
@@ -1835,6 +2230,11 @@ globalThis.__mitmFinish = (result) => {
     if (result.headers !== undefined) {
       out.headers = __lowerHeaders(result.headers);
     }
+    // B-05: status rewrite in either phase ($done({status: 404, body})).
+    const __status = Number(result.status ?? result.statusCode);
+    if (Number.isFinite(__status) && __status >= 100 && __status <= 599) {
+      out.status = __status;
+    }
   }
   __mitmState.resultJson = JSON.stringify(out);
 };
@@ -1920,6 +2320,62 @@ globalThis.__mitmCtx = {
   },
 };
 
+// B-05: $httpClient (Surge/Loon callback style) + $task (Quantumult X),
+// same implementation as the panel bridge over the shared native fetch
+// (which now carries the SSRF guard and redirect header stripping).
+const __mitmHttp = (method) => (options, callback) => {
+  const opts = typeof options === "string" ? { url: options } : (options || {});
+  const request = {
+    url: String(opts.url || ""),
+    method,
+    headers: opts.headers || {},
+  };
+  if (opts.body !== undefined) {
+    request.body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
+  }
+  if (opts.timeout !== undefined) {
+    request.timeoutSecs = Math.max(1, Math.ceil(Number(opts.timeout) || 0));
+  }
+  let payload;
+  try {
+    payload = JSON.parse(__fetchNative(JSON.stringify(request)));
+  } catch (error) {
+    if (typeof callback === "function") callback(String(error), null, null);
+    return;
+  }
+  const response = {
+    status: payload.status,
+    statusCode: payload.status,
+    headers: payload.headers || {},
+  };
+  if (typeof callback === "function") callback(null, response, payload.body);
+};
+globalThis.$httpClient = Object.freeze({
+  get: __mitmHttp("GET"),
+  post: __mitmHttp("POST"),
+  put: __mitmHttp("PUT"),
+  delete: __mitmHttp("DELETE"),
+  head: __mitmHttp("HEAD"),
+  patch: __mitmHttp("PATCH"),
+});
+globalThis.$task = Object.freeze({
+  fetch: async (options) => {
+    const opts = typeof options === "string" ? { url: options } : (options || {});
+    const response = await fetch(opts.url, {
+      method: opts.method || "GET",
+      headers: opts.headers || {},
+      body: opts.body,
+    });
+    const headers = {};
+    for (const [k, v] of Object.entries(response.headers)) headers[k] = v;
+    return {
+      statusCode: response.status,
+      headers,
+      body: await response.text(),
+    };
+  },
+});
+
 // Timers, same queue discipline as the panel bridge.
 const __mitmSetTimer = (callback, delay, interval) => {
   const id = __mitmState.nextTimerId++;
@@ -1982,6 +2438,33 @@ mod tests {
     }
 
     #[test]
+    fn proxy_auth_basic_check() {
+        let head_with = |value: Option<&str>| HttpHead {
+            first_line: "CONNECT example.com:443 HTTP/1.1".to_string(),
+            headers: value
+                .map(|v| vec![("Proxy-Authorization".to_string(), v.to_string())])
+                .unwrap_or_default(),
+        };
+        let good = format!("Basic {}", base64_encode(b"mitmuser:secretpass"));
+        assert!(proxy_authorized(&head_with(Some(&good)), "mitmuser", "secretpass"));
+        let lower = format!("basic {}", base64_encode(b"mitmuser:secretpass"));
+        assert!(proxy_authorized(&head_with(Some(&lower)), "mitmuser", "secretpass"));
+        let wrong = format!("Basic {}", base64_encode(b"mitmuser:wrongpass!"));
+        assert!(!proxy_authorized(&head_with(Some(&wrong)), "mitmuser", "secretpass"));
+        assert!(!proxy_authorized(&head_with(None), "mitmuser", "secretpass"));
+        assert!(!proxy_authorized(
+            &head_with(Some("Bearer abc")),
+            "mitmuser",
+            "secretpass"
+        ));
+        assert!(!proxy_authorized(
+            &head_with(Some("Basic !!!")),
+            "mitmuser",
+            "secretpass"
+        ));
+    }
+
+    #[test]
     fn generate_ca_and_leaf() {
         let (cert_pem, key_pem) = generate_ca().unwrap();
         assert!(cert_pem.contains("BEGIN CERTIFICATE"));
@@ -1993,6 +2476,8 @@ mod tests {
             hostnames_exclude: vec![],
             scripts: vec![],
             store_dir: "/tmp".to_string(),
+            auth_username: String::new(),
+            auth_password: String::new(),
         };
         let ca_key = rcgen::KeyPair::from_pem(&config.ca_key_pem).unwrap();
         let issuer = rcgen::Issuer::from_ca_cert_pem(&config.ca_cert_pem, ca_key).unwrap();
@@ -2002,15 +2487,22 @@ mod tests {
             issuer,
             leaf_cache: Mutex::new(BTreeMap::new()),
             stop: AtomicBool::new(false),
-            connections: AtomicU64::new(0),
-            intercepted: AtomicU64::new(0),
-            script_runs: AtomicU64::new(0),
-            script_errors: AtomicU64::new(0),
             last_error: Mutex::new(String::new()),
             store_lock: Mutex::new(()),
+            log_lock: Mutex::new(()),
+            started_at_unix_secs: 0,
         };
         let leaf = leaf_certified_key(&state, "youtubei.googleapis.com").unwrap();
         assert_eq!(leaf.cert.len(), 1);
+    }
+
+    #[test]
+    fn module_id_path_traversal_rejected() {
+        // B-08
+        assert!(valid_module_id("youtube-ads_1.2"));
+        for bad in ["../x", "..", ".", "a/b", "a\\b", "", ".hidden", "a..b", "/etc"] {
+            assert!(!valid_module_id(bad), "{bad:?} must be rejected");
+        }
     }
 
     #[test]
@@ -2041,6 +2533,67 @@ mod tests {
             }
         });
 
+        // B-06: upstream dial is fail-closed via the socks listener, so
+        // the test provides a minimal fake socks5 server on 18098 that
+        // connects to the requested target. It also enforces the RFC 1929
+        // credential the engine must present on the return hop.
+        let socks = TcpListener::bind(("127.0.0.1", MITM_UPSTREAM_PORT)).unwrap();
+        std::thread::spawn(move || {
+            for stream in socks.incoming() {
+                let Ok(mut stream) = stream else { break };
+                std::thread::spawn(move || {
+                    let mut greeting = [0u8; 3];
+                    if stream.read_exact(&mut greeting).is_err() {
+                        return;
+                    }
+                    if greeting != [5, 1, 2] {
+                        let _ = stream.write_all(&[5, 0xFF]);
+                        return;
+                    }
+                    let _ = stream.write_all(&[5, 2]);
+                    // RFC 1929: VER, ULEN, UNAME, PLEN, PASSWD.
+                    let mut ver_ulen = [0u8; 2];
+                    if stream.read_exact(&mut ver_ulen).is_err() || ver_ulen[0] != 1 {
+                        return;
+                    }
+                    let mut user = vec![0u8; ver_ulen[1] as usize];
+                    if stream.read_exact(&mut user).is_err() {
+                        return;
+                    }
+                    let mut plen = [0u8; 1];
+                    if stream.read_exact(&mut plen).is_err() {
+                        return;
+                    }
+                    let mut pass = vec![0u8; plen[0] as usize];
+                    if stream.read_exact(&mut pass).is_err() {
+                        return;
+                    }
+                    if user != b"mitmtest" || pass != b"testpass" {
+                        let _ = stream.write_all(&[1, 1]);
+                        return;
+                    }
+                    let _ = stream.write_all(&[1, 0]);
+                    let mut head = [0u8; 5];
+                    if stream.read_exact(&mut head).is_err() {
+                        return;
+                    }
+                    let host_len = head[4] as usize;
+                    let mut host = vec![0u8; host_len + 2];
+                    if stream.read_exact(&mut host).is_err() {
+                        return;
+                    }
+                    let port = u16::from_be_bytes([host[host_len], host[host_len + 1]]);
+                    let host = String::from_utf8_lossy(&host[..host_len]).into_owned();
+                    let Ok(upstream) = TcpStream::connect((host.as_str(), port)) else {
+                        let _ = stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+                        return;
+                    };
+                    let _ = stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]);
+                    relay_both(stream, upstream);
+                });
+            }
+        });
+
         let (ca_cert_pem, ca_key_pem) = generate_ca().unwrap();
         let store_dir = std::env::temp_dir().join("dreambox-mitm-test");
         let config = serde_json::json!({
@@ -2049,6 +2602,8 @@ mod tests {
             "hostnamesInclude": ["127.0.0.1"],
             "hostnamesExclude": [],
             "storeDir": store_dir.to_string_lossy(),
+            "authUsername": "mitmtest",
+            "authPassword": "testpass",
             "scripts": [{
                 "moduleId": "testmod",
                 "name": "strip-ads",
@@ -2065,10 +2620,28 @@ mod tests {
         let status = mitm_start(&config.to_string()).unwrap();
         assert!(status.contains("\"running\":true"), "{status}");
 
+        // Unauthenticated request is refused with 407 before any routing.
+        let mut anon = TcpStream::connect(("127.0.0.1", MITM_PROXY_PORT)).unwrap();
+        set_timeouts(&anon);
+        let anon_request = format!(
+            "GET http://127.0.0.1:{upstream_port}/path HTTP/1.1\r\nhost: 127.0.0.1:{upstream_port}\r\nconnection: close\r\n\r\n"
+        );
+        anon.write_all(anon_request.as_bytes()).unwrap();
+        let mut anon_response = String::new();
+        anon.read_to_string(&mut anon_response).unwrap();
+        assert!(anon_response.contains("407"), "anon response: {anon_response}");
+        assert!(
+            anon_response
+                .to_ascii_lowercase()
+                .contains("proxy-authenticate: basic"),
+            "anon response: {anon_response}"
+        );
+
         let mut client = TcpStream::connect(("127.0.0.1", MITM_PROXY_PORT)).unwrap();
         set_timeouts(&client);
         let request = format!(
-            "GET http://127.0.0.1:{upstream_port}/path HTTP/1.1\r\nhost: 127.0.0.1:{upstream_port}\r\nconnection: close\r\n\r\n"
+            "GET http://127.0.0.1:{upstream_port}/path HTTP/1.1\r\nhost: 127.0.0.1:{upstream_port}\r\nproxy-authorization: Basic {}\r\nconnection: close\r\n\r\n",
+            base64_encode(b"mitmtest:testpass")
         );
         client.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();

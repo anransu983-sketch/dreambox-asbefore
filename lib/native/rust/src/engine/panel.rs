@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::engine::js::{
-    evaluate, helper_script, js_string_value, register_native_helpers, set_global,
+    apply_runtime_limits, evaluate, helper_script, js_string_value, register_native_helpers,
+    set_global,
 };
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +84,7 @@ fn run_inner(request: &PanelRequest) -> Result<PanelOutcome, String> {
     let deadline = Instant::now() + timeout;
 
     let mut context = Context::default();
+    apply_runtime_limits(&mut context);
     register_native_helpers(&mut context)?;
 
     // Every global the helper/bridge scripts read at eval time must be set
@@ -171,9 +173,13 @@ fn run_inner(request: &PanelRequest) -> Result<PanelOutcome, String> {
     let logs = eval_json(&mut context, "JSON.stringify(__consoleLogs)")
         .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
         .unwrap_or_default();
+    // B-11: hard cap regardless of bridge behaviour.
     let notifications = eval_json(&mut context, "JSON.stringify(__panelState.notifications)")
         .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .take(20)
+        .collect();
     let store_writes = eval_json(&mut context, "JSON.stringify(__panelState.storeWrites)")
         .and_then(|v| serde_json::from_value::<BTreeMap<String, Option<String>>>(v).ok())
         .unwrap_or_default();
@@ -487,6 +493,13 @@ mod tests {
         );
         assert!(outcome.ok, "{:?}", outcome.error);
         assert_eq!(outcome.done["ticks"], true);
+    }
+
+    #[test]
+    fn panel_infinite_loop_is_interrupted_by_runtime_limits() {
+        // B-01: must return (with an error), not hang the test thread.
+        let outcome = run("while (true) {}");
+        assert!(!outcome.ok, "{:?}", outcome.done);
     }
 
     #[test]

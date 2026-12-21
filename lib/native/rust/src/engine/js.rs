@@ -26,9 +26,23 @@ pub struct JsRuntime {
     encrypted: bool,
 }
 
+/// Boa runtime limits (B-01): a synchronous `while (true) {}` or deep
+/// recursion in any script (override / panel / MITM) must throw instead of
+/// pinning a thread forever. Boa has no wall-clock preemption and counts
+/// loop iterations per call frame, so this bounds a single frame's loops;
+/// the existing job/timer deadline checks bound the rest. Native calls
+/// (fetch) keep their own timeouts.
+pub(crate) fn apply_runtime_limits(context: &mut Context) {
+    let limits = context.runtime_limits_mut();
+    limits.set_loop_iteration_limit(10_000_000);
+    limits.set_recursion_limit(512);
+    limits.set_stack_size_limit(10_240);
+}
+
 impl JsRuntime {
     pub fn new(encrypted: bool) -> Result<Self, String> {
         let mut context = Context::default();
+        apply_runtime_limits(&mut context);
         register_native_helpers(&mut context)?;
         set_global(
             &mut context,
@@ -334,6 +348,10 @@ pub(crate) fn register_native_helpers(context: &mut Context) -> Result<(), Strin
 }
 
 pub(crate) fn evaluate(context: &mut Context, source: &str, label: &str) -> Result<JsValue, String> {
+    // Re-assert limits on every entry (cheap; covers contexts created
+    // outside JsRuntime, e.g. panel/MITM, and any script that somehow
+    // reached a limits setter).
+    apply_runtime_limits(context);
     context.eval(Source::from_bytes(source)).map_err(|err| {
         let detail = err.to_string();
         format!("{label} failed: {detail}")

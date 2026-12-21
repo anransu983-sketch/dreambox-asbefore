@@ -65,10 +65,17 @@ Override = {
         HttpError = "HTTP 要求に失敗しました: %d"
         UnsupportedType = "YAML または JS のみ対応"
         EmptyJavaScript = "JS ファイルが空です"
+        HttpsOnly = "上書きのインポートは HTTPS URL のみ対応しています"
+        TooLarge = "インポートする上書きが %d MB を超えています"
     }
 
     Error = {
         SaveFailed = "上書きの保存に失敗しました"
+        ReorderFailed = "上書きの並べ替えに失敗しました"
+        CopyFailed = "上書きのコピーに失敗しました"
+        CreateFailed = "上書きの作成に失敗しました"
+        DeleteFailed = "上書きの削除に失敗しました"
+        ReapplyFailed = "アクティブなプロファイルの再適用に失敗しました"
     }
 
     Export = {

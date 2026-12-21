@@ -70,6 +70,8 @@ NetworkSettings = {
         AllowAll = "Allow All"
         AllowSelected = "Allow Selected"
         RejectSelected = "Reject Selected"
+        RejectAll = "Reject All"
+        RejectAllLegacyNotice = "A legacy \"Reject All\" access-control mode was detected. The runtime still honors it (only isolation-bound apps enter the TUN), but this screen cannot represent it yet and shows the closest value above. Changing the mode here will overwrite it."
         ManageAccessControlTitle = "Manage Access Control"
     }
 

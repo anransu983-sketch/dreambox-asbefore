@@ -14,7 +14,10 @@ path = "src/main.rs"
 [dependencies]
 age = { version = "0.12.1", features = ["armor"] }
 # Track Boa main until its Map/Set GC finalizer fix is published in a crates.io release.
-boa_engine = { git = "https://github.com/boa-dev/boa.git", branch = "main", features = ["jsvalue-enum"] }
+# Pinned to the exact rev previously resolved in Cargo.lock (B-01: the
+# RuntimeLimits API used for script loop/recursion limits must not drift
+# under a floating branch). Bump deliberately, not implicitly.
+boa_engine = { git = "https://github.com/boa-dev/boa.git", rev = "39cd11214ecb366200157dab96b3919e61e9a391", features = ["jsvalue-enum"] }
 jni = "0.22.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

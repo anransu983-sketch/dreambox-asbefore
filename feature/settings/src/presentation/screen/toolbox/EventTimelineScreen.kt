@@ -1,10 +1,8 @@
 package com.suanran.dreambox.feature.settings.presentation.screen.toolbox
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,7 +11,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -23,7 +20,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -57,6 +53,9 @@ private val timelineCategories = listOf(
     "network" to "网络",
     "isolation" to "熔断",
     "rule" to "规则",
+    // TB-A12：subscription/diagnostics 此前落进“其他”，补上独立分类。
+    "subscription" to "订阅",
+    "diagnostics" to "诊断",
     "other" to "其他",
 )
 
@@ -74,15 +73,28 @@ fun EventTimelineScreen(navigator: Navigator) {
     var events by remember { mutableStateOf<List<ToolboxEvents.Event>>(emptyList()) }
     var selectedCategory by remember { mutableStateOf("all") }
     var tick by remember { mutableStateOf(0) }
+    // TB-A12：加载中/读失败与真空分开。core 的 list() 吞异常返回空表，
+    // UI 层只能靠事件文件存在且非空、却读出 0 条来判定疑似损坏（core 残留）。
+    var loading by remember { mutableStateOf(true) }
+    var loadFailed by remember { mutableStateOf(false) }
 
     LaunchedEffect(tick) {
-        events = withContext(Dispatchers.IO) { ToolboxEvents.list(context) }
+        loading = true
+        val (loaded, failed) = withContext(Dispatchers.IO) {
+            val list = runCatching { ToolboxEvents.list(context) }.getOrNull()
+            val file = java.io.File(context.filesDir, "toolbox/events.jsonl")
+            val suspect = list == null || (list.isEmpty() && file.isFile && file.length() > 0L)
+            (list ?: emptyList()) to suspect
+        }
+        events = loaded
+        loadFailed = failed
+        loading = false
     }
 
     val filteredEvents = remember(events, selectedCategory) {
         when (selectedCategory) {
             "all" -> events
-            "other" -> events.filter { it.kind !in setOf("start_stop", "node", "config", "network", "isolation", "rule") }
+            "other" -> events.filter { it.kind !in setOf("start_stop", "node", "config", "network", "isolation", "rule", "subscription", "diagnostics") }
             else -> events.filter { it.kind == selectedCategory }
         }
     }
@@ -112,8 +124,10 @@ fun EventTimelineScreen(navigator: Navigator) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "显示 ${filteredEvents.size} / ${events.size} 条" +
-                            events.count { it.kind == "network" }.let { n -> if (n > 0) " · 网络切换 $n 次" else "" },
+                        // TB-A12：事件只保留最近 500 条，计数必须标口径，不能当全量。
+                        text = "最近 500 条内：显示 ${filteredEvents.size} / ${events.size} 条" +
+                            events.count { it.kind == "network" }.let { n -> if (n > 0) " · 网络切换 $n 次（仅最近 500 条口径）" else "" } +
+                            " · 域名/IP 已打码显示",
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.weight(1f),
@@ -147,41 +161,22 @@ fun EventTimelineScreen(navigator: Navigator) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     timelineCategories.forEach { (key, label) ->
-                        val active = selectedCategory == key
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    if (active) {
-                                        MiuixTheme.colorScheme.primary
-                                    } else {
-                                        MiuixTheme.colorScheme.surfaceContainer
-                                    },
-                                )
-                                .clickable { selectedCategory = key }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = label,
-                                fontSize = 12.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (active) {
-                                    MiuixTheme.colorScheme.onPrimary
-                                } else {
-                                    MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                },
-                            )
-                        }
+                        ToolboxChip(
+                            label = label,
+                            selected = selectedCategory == key,
+                            onClick = { selectedCategory = key },
+                        )
                     }
                 }
             }
             if (filteredEvents.isEmpty()) {
                 item(key = "timeline_empty") {
                     Text(
-                        text = if (events.isEmpty()) {
-                            "暂无事件。启停、切节点、切配置、隔离熔断、网络切换发生后会记在这里。"
-                        } else {
-                            "当前分类下暂无事件。"
+                        text = when {
+                            loading -> "正在读取事件…"
+                            loadFailed -> "事件读取失败或文件损坏，无法判断有没有事件（不是“暂无事件”）。点刷新重试。"
+                            events.isEmpty() -> "暂无事件。启停、切节点、切配置、隔离熔断、网络切换发生后会记在这里。"
+                            else -> "当前分类下暂无事件（仅最近 500 条内）。"
                         },
                         style = MiuixTheme.textStyles.body1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -226,7 +221,7 @@ fun EventTimelineScreen(navigator: Navigator) {
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = event.title,
+                                text = maskEventText(event.title),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MiuixTheme.colorScheme.onSurface,
@@ -234,7 +229,7 @@ fun EventTimelineScreen(navigator: Navigator) {
                             if (event.detail.isNotBlank()) {
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = event.detail,
+                                    text = maskEventText(event.detail),
                                     fontSize = 12.sp,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 )
@@ -306,4 +301,22 @@ private fun formatDuration(millis: Long): String {
         minutes > 0 -> "${minutes}分${seconds}秒"
         else -> "${seconds}秒"
     }
+}
+
+/**
+ * TB-C5（UI 部分）：事件展示打码域名/IP。落盘仍是明文 JSONL（core 残留），
+ * 这里只保证屏幕上不直接露出完整域名与 IP。
+ */
+private fun maskEventText(text: String): String {
+    var out = text
+    // IPv4：保留前两段
+    out = Regex("""\b(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}\b""")
+        .replace(out) { "${it.groupValues[1]}.${it.groupValues[2]}.*.*" }
+    // IPv6（粗匹配含 :: 的形态）：只留首段
+    out = Regex("""\b([0-9a-fA-F]{1,4}):(?::[0-9a-fA-F]{0,4}){2,}\b""")
+        .replace(out) { "${it.groupValues[1]}::*" }
+    // 域名：首字 + *** + 顶级域
+    out = Regex("""\b([a-zA-Z0-9])[a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+)*\.([a-zA-Z]{2,})\b""")
+        .replace(out) { "${it.groupValues[1]}***.${it.groupValues[2]}" }
+    return out
 }

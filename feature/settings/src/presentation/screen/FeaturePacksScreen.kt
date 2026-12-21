@@ -66,8 +66,10 @@ import com.suanran.dreambox.presentation.component.navigation.TopBar
 import com.suanran.dreambox.presentation.navigation.Navigator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withTimeout
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
@@ -173,6 +175,11 @@ fun FeaturePacksScreen(navigator: Navigator) {
             bindingReader = moduleBindingReader,
             applier = moduleApplier,
             queryActiveProfile = { moduleProfilesRepo.queryActiveProfile() },
+            queryAllProfiles = { moduleProfilesRepo.queryAllProfiles() },
+            mitmCredentials = {
+                com.suanran.dreambox.feature.settings.presentation.module.MitmManager
+                    .credentials(context)
+            },
         )
     }
     var marketModules by remember { mutableStateOf(SeedModules.ALL) }
@@ -189,84 +196,160 @@ fun FeaturePacksScreen(navigator: Navigator) {
     var panelResultText by remember { mutableStateOf<String?>(null) }
     // 1.200 分页签：0=模块市场，1=功能包。两区不再叠在一页里滑到底，默认停模块市场。
     var selectedTab by remember { mutableStateOf(0) }
-    // 每次刷新都重拉一次远程索引（拉不到就回内置种子，不报错）。
-    LaunchedEffect(refreshTick) {
+    // A-21：远程索引只在进页/手动刷新时拉，不再每次拨开关都重拉。
+    var marketTick by remember { mutableStateOf(0) }
+    LaunchedEffect(marketTick) {
         val (list, fromRemote) = moduleStore.fetchMarket()
         marketModules = list
         marketFromRemote = fromRemote
     }
-    val installedModules = remember(refreshTick) { moduleStore.listInstalled() }
+    // A-30：已装列表读盘解析移出 composition 主线程。
+    var installedModules by remember {
+        mutableStateOf<List<ModuleStore.InstalledModule>>(emptyList())
+    }
+    LaunchedEffect(refreshTick) {
+        val installedResult = withContext(Dispatchers.IO) {
+            runCatching { moduleStore.listInstalled() }
+        }
+        installedModules = installedResult.getOrElse {
+            // Toast 必须在主线程（IO 线程无 Looper 会失败）。
+            Toast.makeText(context, "模块状态读取失败：${it.message}", Toast.LENGTH_LONG).show()
+            emptyList()
+        }
+    }
+    // A-14：安装前权限预览（待确认的模块定义），确认后才落盘+启用。
+    var pendingInstall by remember { mutableStateOf<ModuleDef?>(null) }
+    // A-07：模块操作全局串行，防并发拨动/安装/删除互相覆盖。
+    val moduleMutex = remember { Mutex() }
     // 市场里没有、但已从 URL 装上的模块也要显示出来。
     val displayModuleDefs = remember(marketModules, installedModules) {
         val marketIds = marketModules.map { it.id }.toSet()
         marketModules + installedModules.filter { it.def.id !in marketIds }.map { it.def }
     }
 
-    /** 按已装模块的开关状态重算聚合覆写并重应用。带 15 秒上限：桥里任何一步卡住都不能把开关钉死在“处理中”。 */
-    suspend fun syncModules() {
-        val ok = withTimeoutOrNull(15_000) {
-            val enabled = withContext(Dispatchers.IO) { moduleStore.listInstalled() }
-                .filter { it.enabled }.map { it.def }
-            moduleBridge.syncEnabled(enabled)
-            withContext(Dispatchers.IO) {
-                com.suanran.dreambox.feature.settings.presentation.module.MitmManager
-                    .sync(context, enabled)
+    /**
+     * 按已装模块的开关状态重算聚合覆写并同步引擎。失败抛异常，调用方回滚。
+     * A-08 顺序：有脚本先启引擎再下路由（路由不指向无人监听端口）；
+     * 无脚本先撤路由再停引擎。A-05：桥/引擎任一失败都抛，不假成功。
+     * 超时用 withTimeout 抛错回滚，不再 withTimeoutOrNull 吞掉。
+     */
+    suspend fun syncModules(): ModuleOverrideBridge.SyncResult {
+        val enabled = withContext(Dispatchers.IO) { moduleStore.listInstalled() }
+            .filter { it.enabled }.map { it.def }
+        return withTimeout(30_000) {
+            if (enabled.any { it.scriptings.isNotEmpty() }) {
+                withContext(Dispatchers.IO) {
+                    com.suanran.dreambox.feature.settings.presentation.module.MitmManager
+                        .sync(context, enabled)
+                }
+                moduleBridge.syncEnabled(enabled)
+            } else {
+                val result = moduleBridge.syncEnabled(enabled)
+                withContext(Dispatchers.IO) {
+                    com.suanran.dreambox.feature.settings.presentation.module.MitmManager
+                        .sync(context, enabled)
+                }
+                result
             }
-            true
-        }
-        if (ok != true) {
-            Toast.makeText(context, "规则应用超时，开关已保存，拨动一次会重新应用", Toast.LENGTH_LONG).show()
         }
     }
 
-    /** 模块行/详情卡共用的三个动作：装、拨、删。拨动的逻辑与 1.195 完全一致（同步写盘 + 乐观翻转）。 */
+    /** 同步失败后尽力把路由/引擎同步回回滚后的磁盘状态。 */
+    suspend fun resyncBestEffort() {
+        runCatching { syncModules() }
+            .onFailure { Log.w("ModuleToggle", "回滚后重同步仍失败", it) }
+    }
+
     fun installModule(def: ModuleDef) {
-        busyModuleId = def.id
         scope.launch {
-            try {
-                moduleStore.install(def)
-                syncModules()
-                Toast.makeText(context, "${def.name} 已安装并启用", Toast.LENGTH_SHORT).show()
-            } catch (t: Throwable) {
-                Toast.makeText(context, "安装失败：${t.message}", Toast.LENGTH_LONG).show()
-            } finally {
-                busyModuleId = null
-                refreshTick++
+            moduleMutex.withLock {
+                busyModuleId = def.id
+                // 回滚快照：原定义与开关（重装场景）。
+                val snapshot = withContext(Dispatchers.IO) {
+                    moduleStore.installedDef(def.id) to moduleStore.isEnabled(def.id)
+                }
+                try {
+                    moduleStore.install(def)
+                    moduleStore.setEnabled(def.id, true)
+                    val result = syncModules()
+                    Toast.makeText(
+                        context,
+                        if (result.reapplied) {
+                            "${def.name} 已安装并启用"
+                        } else {
+                            "${def.name} 已安装并启用（当前无活动配置，选定配置后生效）"
+                        },
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } catch (t: Throwable) {
+                    // A-06：同步失败回滚文件与开关，不留“已启用但没生效”。
+                    if (snapshot.first != null) {
+                        runCatching { moduleStore.restore(snapshot.first!!, snapshot.second) }
+                    } else {
+                        runCatching { moduleStore.uninstall(def.id) }
+                    }
+                    resyncBestEffort()
+                    Toast.makeText(context, "安装失败，已回滚：${t.message}", Toast.LENGTH_LONG)
+                        .show()
+                } finally {
+                    busyModuleId = null
+                    refreshTick++
+                }
             }
         }
     }
+
     fun toggleModule(def: ModuleDef, on: Boolean, enabledBefore: Boolean) {
-        Log.d("ModuleToggle", "onToggle called id=${def.id} on=$on enabledBefore=$enabledBefore")
-        Toast.makeText(context, "已点：${def.name} -> ${if (on) "启用" else "关闭"}", Toast.LENGTH_SHORT).show()
-        runCatching { moduleStore.setEnabled(def.id, on) }
-            .onFailure { Toast.makeText(context, "写盘失败：${it.message}", Toast.LENGTH_LONG).show() }
-        moduleEnabledOverride = moduleEnabledOverride + (def.id to on)
-        busyModuleId = def.id
         scope.launch {
-            try {
-                syncModules()
-                Log.d("ModuleToggle", "syncModules done id=${def.id} on=$on")
-            } catch (t: Throwable) {
-                Log.d("ModuleToggle", "toggle failed id=${def.id}: ${t.message}")
-                Toast.makeText(context, "切换失败：${t.message}", Toast.LENGTH_LONG).show()
-            } finally {
-                busyModuleId = null
-                moduleEnabledOverride = moduleEnabledOverride - def.id
-                refreshTick++
-                Log.d("ModuleToggle", "toggle finally id=${def.id} refreshTick=$refreshTick")
+            moduleMutex.withLock {
+                busyModuleId = def.id
+                try {
+                    // A-06：先写盘成功才乐观翻转；写盘失败开关不动。
+                    moduleStore.setEnabled(def.id, on)
+                    moduleEnabledOverride = moduleEnabledOverride + (def.id to on)
+                    val result = syncModules()
+                    if (!result.reapplied && on) {
+                        Toast.makeText(
+                            context,
+                            "${def.name} 已启用（当前无活动配置，选定配置后生效）",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                } catch (t: Throwable) {
+                    // A-06：同步失败/超时回滚开关到拨动前状态并重同步。
+                    runCatching { moduleStore.setEnabled(def.id, enabledBefore) }
+                    resyncBestEffort()
+                    Toast.makeText(
+                        context,
+                        "切换失败，已回滚：${t.message}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } finally {
+                    busyModuleId = null
+                    moduleEnabledOverride = moduleEnabledOverride - def.id
+                    refreshTick++
+                }
             }
         }
     }
+
     fun runPanel(def: ModuleDef, panel: PanelDef) {
         panelBusyId = panel.id
         panelResultText = null
         scope.launch {
             try {
                 val result = panelRunner.run(def, panel)
+                // A-23：脚本 console 日志一并展示，排障能看到。
+                val logsText = if (result.logs.isEmpty()) {
+                    ""
+                } else {
+                    "\n— 日志 —\n" + result.logs.joinToString("\n")
+                }
                 panelResultText = when {
-                    result.ok && result.content.isNotBlank() -> "${result.title}\n${result.content}"
-                    result.ok -> result.title
-                    else -> "面板运行失败：${result.error ?: "未知错误"}"
+                    result.ok && result.content.isNotBlank() ->
+                        "${result.title}\n${result.content}$logsText"
+                    result.ok -> result.title + logsText
+                    else -> "面板运行失败：${result.error ?: "未知错误"}$logsText"
                 }
             } catch (t: Throwable) {
                 panelResultText = "面板运行失败：${t.message}"
@@ -275,41 +358,93 @@ fun FeaturePacksScreen(navigator: Navigator) {
             }
         }
     }
+
     fun deleteModule(def: ModuleDef) {
-        busyModuleId = def.id
         scope.launch {
-            try {
-                moduleStore.uninstall(def.id)
-                syncModules()
-                Toast.makeText(context, "已删除 ${def.name}", Toast.LENGTH_SHORT).show()
-            } catch (t: Throwable) {
-                Toast.makeText(context, "删除失败：${t.message}", Toast.LENGTH_LONG).show()
-            } finally {
-                busyModuleId = null
-                refreshTick++
+            moduleMutex.withLock {
+                busyModuleId = def.id
+                val snapshot = withContext(Dispatchers.IO) {
+                    moduleStore.installedDef(def.id) to moduleStore.isEnabled(def.id)
+                }
+                try {
+                    moduleStore.uninstall(def.id)
+                    syncModules()
+                    Toast.makeText(context, "已删除 ${def.name}", Toast.LENGTH_SHORT).show()
+                } catch (t: Throwable) {
+                    if (snapshot.first != null) {
+                        runCatching { moduleStore.restore(snapshot.first!!, snapshot.second) }
+                        resyncBestEffort()
+                    }
+                    Toast.makeText(context, "删除失败，已回滚：${t.message}", Toast.LENGTH_LONG)
+                        .show()
+                } finally {
+                    busyModuleId = null
+                    refreshTick++
+                }
             }
         }
     }
+
     fun updateModule(def: ModuleDef) {
-        busyModuleId = def.id
         scope.launch {
-            try {
-                moduleStore.update(def)
-                syncModules()
-                Toast.makeText(context, "${def.name} 已更新到 v${def.version}", Toast.LENGTH_SHORT).show()
-            } catch (t: Throwable) {
-                Toast.makeText(context, "更新失败：${t.message}", Toast.LENGTH_LONG).show()
-            } finally {
-                busyModuleId = null
-                refreshTick++
+            moduleMutex.withLock {
+                busyModuleId = def.id
+                val snapshot = withContext(Dispatchers.IO) {
+                    moduleStore.installedDef(def.id) to moduleStore.isEnabled(def.id)
+                }
+                try {
+                    moduleStore.update(def)
+                    syncModules()
+                    Toast.makeText(
+                        context,
+                        "${def.name} 已更新到 v${def.version}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } catch (t: Throwable) {
+                    if (snapshot.first != null) {
+                        runCatching { moduleStore.restore(snapshot.first!!, snapshot.second) }
+                        resyncBestEffort()
+                    }
+                    Toast.makeText(context, "更新失败，已回滚：${t.message}", Toast.LENGTH_LONG)
+                        .show()
+                } finally {
+                    busyModuleId = null
+                    refreshTick++
+                }
             }
         }
     }
+
+    // A-04：进模块页时按磁盘开关重同步一次（切配置/重启后绑定与引擎对齐；
+    // 聚合覆写已绑全部配置，这里主要补引擎与链尾位置）。
+    LaunchedEffect(Unit) {
+        val anyEnabled = withContext(Dispatchers.IO) {
+            runCatching { moduleStore.listInstalled().any { it.enabled } }
+                .getOrDefault(false)
+        }
+        if (anyEnabled) {
+            runCatching { moduleMutex.withLock { syncModules() } }
+                .onFailure {
+                    Toast.makeText(
+                        context,
+                        "模块规则重同步失败：${it.message}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+        }
+    }
+
     // 模块页关掉显示开关的包不在这里出现（去模块页或已隐藏的模块页恢复）。
     val packHidden = remember(refreshTick) { loadHiddenSections(mmkv, PACKS_VISIBILITY_SCOPE) }
     val visiblePacks = PackStore.REGISTRY.filter { it.id !in packHidden }.distinctBy { it.id }
 
     fun openPack(def: PackDef) {
+        // 未装/版本不符/文件损坏时不打开空包目录，先提示去下载（isInstalled 校验 marker+dex+index）。
+        if (!store.isInstalled(def)) {
+            Toast.makeText(context, "${def.name} 未安装或文件不完整，请先下载", Toast.LENGTH_LONG).show()
+            refreshTick++
+            return
+        }
         val intent = Intent().apply {
             setClassName(context.packageName, "com.suanran.dreambox.presentation.pack.PackHostActivity")
             putExtra("pack_id", def.id)
@@ -387,7 +522,7 @@ fun FeaturePacksScreen(navigator: Navigator) {
                         TextField(
                             value = moduleUrlText,
                             onValueChange = { moduleUrlText = it },
-                            label = "粘贴 module.json 链接安装…",
+                            label = "粘贴模块 https 链接安装…",
                             useLabelAsPlaceholder = true,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
@@ -403,22 +538,88 @@ fun FeaturePacksScreen(navigator: Navigator) {
                             busyModuleId = "__url__"
                             scope.launch {
                                 try {
-                                    val def = moduleStore.installFromUrl(url)
-                                    syncModules()
+                                    // A-14：先拉取解析，进权限预览，确认后才安装启用。
+                                    pendingInstall = moduleStore.fetchFromUrl(url)
                                     moduleUrlText = ""
-                                    Toast.makeText(context, "${def.name} 已安装并启用", Toast.LENGTH_SHORT).show()
                                 } catch (t: Throwable) {
-                                    Toast.makeText(context, "安装失败：${t.message}", Toast.LENGTH_LONG).show()
+                                    Toast.makeText(context, "拉取失败：${t.message}", Toast.LENGTH_LONG).show()
                                 } finally {
                                     busyModuleId = null
-                                    refreshTick++
                                 }
                             }
                         }
                     }
                 }
             }
-            // ── 简单列表（1.202）：仓鼠仪表盘已删，一行一卡，点行即装/拨开关。──
+            // A-14：安装前权限预览——解密域名、脚本、远程规则源先说清，确认才装。
+            pendingInstall?.let { pending ->
+                item {
+                    GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(20.dp)) {
+                            Text(
+                                text = "确认安装「${pending.name}」v${pending.version}？",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = bocchiTitleColor(),
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = buildString {
+                                    append("规则 ${pending.rules.size} 条")
+                                    if (pending.ruleProviders.isNotEmpty()) {
+                                        append("\n远程规则源：")
+                                        append(
+                                            pending.ruleProviders.values
+                                                .joinToString("、") { it.url },
+                                        )
+                                    }
+                                    if (pending.scriptings.isNotEmpty()) {
+                                        append("\nMITM 脚本 ${pending.scriptings.size} 条")
+                                        append("\n将解密域名：")
+                                        append(pending.mitmIncludes.joinToString("、"))
+                                        if (pending.mitmExcludes.isNotEmpty()) {
+                                            append("\n排除域名：")
+                                            append(pending.mitmExcludes.joinToString("、"))
+                                        }
+                                        val remoteScripts = pending.scriptings
+                                            .map { it.scriptUrl }
+                                            .filter { it.isNotEmpty() }
+                                        if (remoteScripts.isNotEmpty()) {
+                                            append("\n远程脚本（运行时拉取，源站可更新内容）：")
+                                            append(remoteScripts.joinToString("、"))
+                                        }
+                                    }
+                                    if (pending.panels.isNotEmpty()) {
+                                        append("\n面板脚本 ${pending.panels.size} 个")
+                                    }
+                                },
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = bocchiSummaryColor(),
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                PackActionButton(
+                                    text = "确认安装并启用",
+                                    filled = true,
+                                    enabled = busyModuleId == null,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    pendingInstall = null
+                                    installModule(pending)
+                                }
+                                PackActionButton(
+                                    text = "取消",
+                                    filled = false,
+                                    enabled = busyModuleId == null,
+                                    modifier = Modifier.weight(1f),
+                                ) { pendingInstall = null }
+                            }
+                        }
+                    }
+                }
+            }
+            // ── 简单列表（1.202）：一行一卡，点行预览安装/拨开关。──
             item {
                 val enabledCount = displayModuleDefs.count { def ->
                     moduleEnabledOverride[def.id]
@@ -436,7 +637,8 @@ fun FeaturePacksScreen(navigator: Navigator) {
                 val installed = installedModules.any { it.def.id == def.id }
                 val enabled = (moduleEnabledOverride[def.id]
                     ?: (installedModules.find { it.def.id == def.id }?.enabled == true)) && installed
-                val busy = busyModuleId == def.id
+                // A-07：任一模块操作进行中，全部行禁用，防并发覆盖。
+                val busy = busyModuleId != null
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     ModuleSimpleRow(
                         def = def,
@@ -446,7 +648,12 @@ fun FeaturePacksScreen(navigator: Navigator) {
                         onTap = {
                             if (selectedModuleId != def.id) panelResultText = null
                             selectedModuleId = def.id
-                            if (installed) toggleModule(def, !enabled, enabled) else installModule(def)
+                            // A-14：未装先预览权限，确认后才安装启用。
+                            if (installed) {
+                                toggleModule(def, !enabled, enabled)
+                            } else {
+                                pendingInstall = def
+                            }
                         },
                     )
                 }
@@ -459,34 +666,57 @@ fun FeaturePacksScreen(navigator: Navigator) {
                     val installed = installedModules.find { it.def.id == selectedDef.id }
                     val enabled = moduleEnabledOverride[selectedDef.id]
                         ?: (installed?.enabled == true)
-                    val busy = busyModuleId == selectedDef.id
-                    val hasUpdate = installed != null && installed.def.version != selectedDef.version
+                    val busy = busyModuleId != null
+                    // A-20：只有市场版本更新才提示更新，旧版不提示（防降级）。
+                    val hasUpdate = installed != null &&
+                        ModuleDef.compareVersions(selectedDef.version, installed.def.version) > 0
                     ModuleDetailCard(
                         def = installed?.def ?: selectedDef,
                         installed = installed != null,
                         enabled = enabled,
                         hasUpdate = hasUpdate,
+                        updateVersion = if (hasUpdate) selectedDef.version else null,
                         busy = busy,
-                        onInstall = { installModule(selectedDef) },
+                        onInstall = { pendingInstall = selectedDef },
                         onUpdate = { updateModule(selectedDef) },
                         onToggle = { toggleModule(selectedDef, !enabled, enabled) },
                         onDelete = { deleteModule(selectedDef) },
                         panelBusyId = panelBusyId,
                         panelResultText = panelResultText,
-                        onRunPanel = { panel -> runPanel(selectedDef, panel) },
+                        // A-23/A-29：面板用已装定义运行（参数值/版本与脚本一致）。
+                        onRunPanel = { panel ->
+                            runPanel(installed?.def ?: selectedDef, panel)
+                        },
                         onArgumentChange = { key, value ->
                             val base = installed?.def ?: selectedDef
                             scope.launch {
-                                try {
-                                    moduleStore.saveDef(
-                                        base.copy(
-                                            argumentValues = base.argumentValues + (key to value),
-                                        ),
-                                    )
-                                    syncModules()
-                                    refreshTick++
-                                } catch (t: Throwable) {
-                                    Toast.makeText(context, "参数保存失败：${t.message}", Toast.LENGTH_LONG).show()
+                                moduleMutex.withLock {
+                                    busyModuleId = base.id
+                                    try {
+                                        moduleStore.saveDef(
+                                            base.copy(
+                                                argumentValues =
+                                                    base.argumentValues + (key to value),
+                                            ),
+                                        )
+                                        syncModules()
+                                    } catch (t: Throwable) {
+                                        runCatching {
+                                            moduleStore.restore(
+                                                base,
+                                                moduleStore.isEnabled(base.id),
+                                            )
+                                        }
+                                        resyncBestEffort()
+                                        Toast.makeText(
+                                            context,
+                                            "参数保存失败，已回滚：${t.message}",
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    } finally {
+                                        busyModuleId = null
+                                        refreshTick++
+                                    }
                                 }
                             }
                         },
@@ -678,9 +908,15 @@ fun FeaturePacksScreen(navigator: Navigator) {
                                     enabled = !busy,
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    store.uninstall(def.id)
+                                    // uninstall 返回是否真删干净，失败不假报已删除。
+                                    val removed = store.uninstall(def.id)
                                     refreshTick++
-                                    Toast.makeText(context, "已删除 ${def.name}", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(
+                                        context,
+                                        if (removed) "已删除 ${def.name}"
+                                        else "删除 ${def.name} 失败，文件可能仍占用空间，请稍后重试",
+                                        if (removed) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+                                    ).show()
                                 }
                             }
                         } else {
@@ -809,6 +1045,7 @@ private fun ModuleDetailCard(
     installed: Boolean,
     enabled: Boolean,
     hasUpdate: Boolean,
+    updateVersion: String? = null,
     busy: Boolean,
     onInstall: () -> Unit,
     onUpdate: () -> Unit,
@@ -881,7 +1118,30 @@ private fun ModuleDetailCard(
             if (def.scriptings.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "MITM 脚本 ${def.scriptings.size} 条 · 解密 ${def.mitmIncludes.joinToString("、")}",
+                    text = buildString {
+                        append("MITM 脚本 ${def.scriptings.size} 条 · 解密 ")
+                        append(def.mitmIncludes.joinToString("、"))
+                        if (def.mitmExcludes.isNotEmpty()) {
+                            append("\n排除 ")
+                            append(def.mitmExcludes.joinToString("、"))
+                        }
+                        val remoteScripts = def.scriptings.map { it.scriptUrl }
+                            .filter { it.isNotEmpty() }
+                        if (remoteScripts.isNotEmpty()) {
+                            append("\n远程脚本：")
+                            append(remoteScripts.joinToString("、"))
+                        }
+                    },
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    color = bocchiSummaryColor(),
+                )
+            }
+            if (def.ruleProviders.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "远程规则源：" +
+                        def.ruleProviders.values.joinToString("、") { it.url },
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp,
                     color = bocchiSummaryColor(),
@@ -973,7 +1233,8 @@ private fun ModuleDetailCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (hasUpdate) {
                         PackActionButton(
-                            text = "更新到 v${def.version}",
+                            // A-29：显示市场新版本号，不是已装旧版。
+                            text = "更新到 v${updateVersion ?: def.version}",
                             filled = true,
                             enabled = !busy,
                             modifier = Modifier.weight(1f),

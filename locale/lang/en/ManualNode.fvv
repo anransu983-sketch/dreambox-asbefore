@@ -34,5 +34,7 @@ ManualNode = {
         PasswordRequired = "Please enter the password"
         PrivateKeyRequired = "Please enter the private key"
         PublicKeyRequired = "Please enter the public key"
+        AlterIdInvalid = "Invalid AlterId (enter a number)"
+        MtuInvalid = "Invalid MTU (enter a positive integer)"
     }
 }

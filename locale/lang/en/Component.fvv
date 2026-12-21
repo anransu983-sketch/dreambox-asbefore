@@ -153,6 +153,18 @@ Component = {
             Format = "Format"
             Save = "Save"
             SaveFailed = "Save failed"
+            Loading = "Loading..."
+            SavingPleaseWait = "Saving, please wait"
+            DiscardTitle = "Discard changes?"
+            DiscardMessage = "You have unsaved changes. Discard them and leave?"
+            Discard = "Discard"
+            AlreadyFormatted = "Already formatted"
+            YamlFormatDisabled = "YAML formatting is disabled to avoid altering literal block content"
+            FormatUnavailable = "Formatting is not available for this language"
+            CannotFormatInvalidJson = "Cannot format: invalid JSON"
+            SavedNewerChangesUnsaved = "Saved. Newer changes are still unsaved."
+            SessionExpired = "This editing session has expired (the app process was restarted), so the content could not be restored and changes cannot be saved. Please go back and reopen it."
+            GoBack = "Go back"
         }
     }
 }

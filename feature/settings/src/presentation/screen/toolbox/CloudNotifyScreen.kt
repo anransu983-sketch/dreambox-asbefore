@@ -16,7 +16,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.suanran.dreambox.core.model.profile.Profile
 import com.suanran.dreambox.core.util.CloudNotifyStore
@@ -59,22 +62,37 @@ fun CloudNotifyScreen(navigator: Navigator) {
     val scope = rememberCoroutineScope()
     val profilesRepo: ProfileRepositoryContract = koinInject()
 
-    val saved = remember { CloudNotifyStore.load(context.filesDir) }
-    var mode by remember { mutableStateOf(saved.mode) }
-    var botToken by remember { mutableStateOf(saved.botToken) }
-    var chatId by remember { mutableStateOf(saved.chatId) }
-    var webhookUrl by remember { mutableStateOf(saved.webhookUrl) }
-    var notifyNode by remember { mutableStateOf(saved.notifyNode) }
-    var notifyIsolation by remember { mutableStateOf(saved.notifyIsolation) }
-    var notifySubscription by remember { mutableStateOf(saved.notifySubscription) }
+    // TB-E7：读盘移后台；TB-A13：加载中/失败与真空分开，不装 0 个配置。
+    var configLoaded by remember { mutableStateOf(false) }
+    var mode by remember { mutableStateOf(CloudNotifyStore.Mode.OFF) }
+    var botToken by remember { mutableStateOf("") }
+    var chatId by remember { mutableStateOf("") }
+    var webhookUrl by remember { mutableStateOf("") }
+    var notifyNode by remember { mutableStateOf(true) }
+    var notifyIsolation by remember { mutableStateOf(true) }
+    var notifySubscription by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf("") }
     var testing by remember { mutableStateOf(false) }
     var profiles by remember { mutableStateOf<List<Profile>>(emptyList()) }
+    var profilesLoaded by remember { mutableStateOf(false) }
+    var profilesError by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        profiles = withContext(Dispatchers.IO) {
-            runCatching { profilesRepo.queryAllProfiles() }.getOrDefault(emptyList())
+        val saved = withContext(Dispatchers.IO) { CloudNotifyStore.load(context.filesDir) }
+        mode = saved.mode
+        botToken = saved.botToken
+        chatId = saved.chatId
+        webhookUrl = saved.webhookUrl
+        notifyNode = saved.notifyNode
+        notifyIsolation = saved.notifyIsolation
+        notifySubscription = saved.notifySubscription
+        configLoaded = true
+        val result = withContext(Dispatchers.IO) {
+            runCatching { profilesRepo.queryAllProfiles() }
         }
+        profiles = result.getOrDefault(emptyList())
+        profilesError = result.isFailure
+        profilesLoaded = true
     }
 
     fun currentConfig() = CloudNotifyStore.Config(
@@ -87,9 +105,41 @@ fun CloudNotifyScreen(navigator: Navigator) {
         notifySubscription = notifySubscription,
     )
 
+    /**
+     * TB-C9/TB-D7：webhook 只许 https；core 的 save() 失败抛错，UI 接住提示并回读
+     * 核对一致才报“已保存”，不一致明说失败。返回是否保存成功。
+     */
+    suspend fun saveConfig(): Boolean {
+        if (!configLoaded) {
+            message = "配置还没加载完，稍等再保存"
+            return false
+        }
+        val cfg = currentConfig()
+        if (cfg.mode == CloudNotifyStore.Mode.WEBHOOK && cfg.webhookUrl.isNotBlank() &&
+            !cfg.webhookUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            message = "Webhook 只允许 https:// 地址（http 会明文发送通知与 URL 内凭据），未保存"
+            return false
+        }
+        // save 写盘失败抛错（core TB-D7）：接住提示，不崩、不假报已保存。
+        // 异常 message 可能带路径/凭据片段，只给通用提示不回显。
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                CloudNotifyStore.save(context.filesDir, cfg)
+                CloudNotifyStore.load(context.filesDir) == cfg
+            }
+        }
+        val ok = result.getOrDefault(false)
+        message = when {
+            ok -> "已保存"
+            result.isFailure -> "保存失败：写盘失败，配置未保存，请重试"
+            else -> "保存失败：回读核对不一致，配置可能没写进去"
+        }
+        return ok
+    }
+
     fun save() {
-        CloudNotifyStore.save(context.filesDir, currentConfig())
-        message = "已保存"
+        scope.launch { saveConfig() }
     }
 
     Scaffold(
@@ -135,11 +185,14 @@ fun CloudNotifyScreen(navigator: Navigator) {
                         }
                         if (mode == CloudNotifyStore.Mode.TELEGRAM) {
                             Spacer(modifier = Modifier.height(10.dp))
+                            // TB-C2（UI 部分）：凭据遮罩，不回显明文。落盘仍明文（core 残留）。
                             TextField(
                                 value = botToken,
                                 onValueChange = { botToken = it },
                                 label = "Bot token（@BotFather 处取，只存本机）",
                                 singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             Spacer(modifier = Modifier.height(8.dp))
@@ -153,11 +206,14 @@ fun CloudNotifyScreen(navigator: Navigator) {
                         }
                         if (mode == CloudNotifyStore.Mode.WEBHOOK) {
                             Spacer(modifier = Modifier.height(10.dp))
+                            // Webhook URL 常带凭据，同样遮罩；只许 https（TB-C9）。
                             TextField(
                                 value = webhookUrl,
                                 onValueChange = { webhookUrl = it },
-                                label = "Webhook 地址（POST {\"text\": \"...\"}）",
+                                label = "Webhook 地址（仅 https，POST {\"text\": \"...\"}）",
                                 singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -173,14 +229,29 @@ fun CloudNotifyScreen(navigator: Navigator) {
                             Button(
                                 onClick = {
                                     if (testing) return@Button
-                                    save()
+                                    // TB-D7：先保存当前编辑再测；测试 Kind 选一个已开启的类别，
+                                    // 不再固定 NODE 误报“该类通知已关闭”。
+                                    val testKind = when {
+                                        notifyNode -> CloudNotifyStore.Kind.NODE
+                                        notifyIsolation -> CloudNotifyStore.Kind.ISOLATION
+                                        notifySubscription -> CloudNotifyStore.Kind.SUBSCRIPTION
+                                        else -> null
+                                    }
+                                    if (testKind == null) {
+                                        message = "三类通知都关着，先打开一类再测试发送"
+                                        return@Button
+                                    }
                                     testing = true
-                                    message = ""
                                     scope.launch {
+                                        if (!saveConfig()) {
+                                            testing = false
+                                            return@launch
+                                        }
+                                        message = ""
                                         val err = withContext(Dispatchers.IO) {
                                             CloudNotifyStore.send(
                                                 context,
-                                                CloudNotifyStore.Kind.NODE,
+                                                testKind,
                                                 "测试通知",
                                                 "梦盒云通知通道正常。",
                                             )
@@ -203,33 +274,41 @@ fun CloudNotifyScreen(navigator: Navigator) {
             item {
                 BocchiCard {
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space14)) {
-                        Text(text = "订阅到期（${profiles.size} 个配置）")
+                        Text(
+                            text = when {
+                                !profilesLoaded -> "订阅到期（加载中…）"
+                                profilesError -> "订阅到期（配置读取失败）"
+                                else -> "订阅到期（${profiles.size} 个配置）"
+                            },
+                        )
                         Spacer(modifier = Modifier.height(8.dp))
-                        if (profiles.isEmpty()) {
+                        if (!profilesLoaded) {
+                            Text(text = "正在读取配置…")
+                        } else if (profilesError) {
+                            Text(text = "配置读取失败，无法判断订阅是否到期（不是“没有配置”）。")
+                        } else if (profiles.isEmpty()) {
                             Text(text = "没有读到配置。")
                         } else {
                             profiles.forEach { p ->
-                                val days = daysLeft(p.expire)
-                                Text(
-                                    text = p.name + when {
-                                        p.expire <= 0 -> " · 无到期时间"
-                                        days == null -> " · 到期时间异常"
-                                        days < 0 -> " · 已过期 ${-days} 天"
-                                        else -> " · 还剩 $days 天（${formatDate(p.expire)}）"
-                                    },
-                                )
+                                Text(text = p.name + " · " + expiryLabel(p.expire))
                             }
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                         Button(colors = ButtonDefaults.buttonColorsPrimary(), 
                             onClick = {
                                 scope.launch {
+                                    // TB-A13/TB-D7：读失败不许报“没有到期”；检查前先保存当前编辑。
+                                    if (!profilesLoaded || profilesError) {
+                                        message = "配置还没读到或读取失败，无法判断订阅是否到期"
+                                        return@launch
+                                    }
+                                    if (!saveConfig()) return@launch
                                     val soon = profiles.filter { p ->
-                                        val d = daysLeft(p.expire)
-                                        d != null && d in 0..3
+                                        val remain = remainingMillis(p.expire)
+                                        remain != null && remain in 0..(3L * 86_400_000L)
                                     }
                                     if (soon.isEmpty()) {
-                                        message = "没有 3 天内到期的订阅"
+                                        message = "没有 72 小时内到期的订阅"
                                     } else {
                                         var sent = 0
                                         var failed = 0
@@ -239,7 +318,7 @@ fun CloudNotifyScreen(navigator: Navigator) {
                                                     context,
                                                     CloudNotifyStore.Kind.SUBSCRIPTION,
                                                     "订阅将到期",
-                                                    "${p.name} 还剩 ${daysLeft(p.expire)} 天",
+                                                    "${p.name} ${expiryLabel(p.expire)}",
                                                 )
                                                 if (err == null) sent++ else failed++
                                             }
@@ -270,11 +349,27 @@ private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
     }
 }
 
-/** expire 可能是秒或毫秒，统一算剩余天数；无到期时间返回 null。 */
-private fun daysLeft(expire: Long): Long? {
+/**
+ * expire 可能是秒或毫秒；返回剩余毫秒（负数 = 已过期），无到期时间返回 null。
+ * TB-A13：旧 daysLeft 向零截断——过期不到 24 小时显示“还剩 0 天”、剩 3 天
+ * 23 小时也算“3 天内”。现在按毫秒判断窗口，展示向上取整/不到 1 天明说。
+ */
+private fun remainingMillis(expire: Long): Long? {
     if (expire <= 0) return null
     val expireMs = if (expire < 1_000_000_000_000L) expire * 1000L else expire
-    return (expireMs - System.currentTimeMillis()) / 86_400_000L
+    return expireMs - System.currentTimeMillis()
+}
+
+private fun expiryLabel(expire: Long): String {
+    if (expire <= 0) return "无到期时间"
+    val remain = remainingMillis(expire) ?: return "到期时间异常"
+    val dayMs = 86_400_000L
+    return when {
+        remain < 0 && -remain < dayMs -> "已过期不到 1 天（${formatDate(expire)}）"
+        remain < 0 -> "已过期 ${(-remain + dayMs - 1) / dayMs} 天（${formatDate(expire)}）"
+        remain < dayMs -> "还剩不到 1 天（${formatDate(expire)}）"
+        else -> "还剩 ${(remain + dayMs - 1) / dayMs} 天（${formatDate(expire)}）"
+    }
 }
 
 private fun formatDate(expire: Long): String {

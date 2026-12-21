@@ -75,6 +75,7 @@ import com.suanran.dreambox.presentation.navigation.Route
 import com.suanran.dreambox.feature.settings.presentation.screen.component.OneCardDivider
 import com.suanran.dreambox.presentation.theme.AppTheme
 import com.suanran.dreambox.presentation.util.toast
+import com.suanran.dreambox.feature.settings.data.SecretCodec
 import com.tencent.mmkv.MMKV
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
@@ -629,8 +630,24 @@ fun IconWorkshopBlock(mmkv: MMKV) {
     val context = LocalContext.current
     val spacing = AppTheme.spacing
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    var token by remember { mutableStateOf(mmkv.decodeString(TOKEN_KEY, "").orEmpty()) }
-    var status by remember { mutableStateOf("") }
+    // C-03：构建令牌加密落盘（enc:v1:，KeyVaultStore 的 KeyStore 密钥）。
+    // 存量明文读到即加密回写迁移；迁移失败保留明文原值不丢，下次读重试；
+    // 密文解不开（换机/丢密钥）时不覆盖原密文，提示重填。
+    val initialToken = remember {
+        val raw = mmkv.decodeString(TOKEN_KEY, "").orEmpty()
+        val decoded = SecretCodec.decodeStored(raw, TOKEN_KEY)
+        if (decoded.wasPlaintext) {
+            val encoded = SecretCodec.encodeStored(raw, TOKEN_KEY)
+            if (encoded != raw) mmkv.encode(TOKEN_KEY, encoded)
+        }
+        decoded
+    }
+    var token by remember { mutableStateOf(initialToken.plain.orEmpty()) }
+    var status by remember {
+        mutableStateOf(
+            if (initialToken.decryptFailed) "已保存的构建令牌无法解密（密钥失效），请重新填写并保存" else "",
+        )
+    }
 
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia(),
@@ -659,7 +676,7 @@ fun IconWorkshopBlock(mmkv: MMKV) {
             color = BocchiTextDark,
         )
         Text(
-            text = "传一张图 → 云端打包（约 5–10 分钟）→ 装定制版，桌面图标就变成你的图。定制版与正式版同版本同签名，可互相覆盖装。令牌需要该仓库的 Contents 与 Actions 写权限，只存在本机。",
+            text = "传一张图 → 云端打包（约 5–10 分钟）→ 装定制版，桌面图标就变成你的图。定制版与正式版同版本同签名，可互相覆盖装。令牌需要该仓库的 Contents 与 Actions 写权限，只加密存在本机。",
             fontSize = 11.sp,
             color = BocchiTextGray,
         )
@@ -681,8 +698,16 @@ fun IconWorkshopBlock(mmkv: MMKV) {
                 fontSize = 13.sp,
                 color = MiuixTheme.colorScheme.primary,
                 modifier = Modifier.clickable {
-                    mmkv.encode(TOKEN_KEY, token.trim())
-                    context.toast("令牌已保存")
+                    val plain = token.trim()
+                    val encoded = SecretCodec.encodeStored(plain, TOKEN_KEY)
+                    mmkv.encode(TOKEN_KEY, encoded)
+                    context.toast(
+                        if (plain.isEmpty() || SecretCodec.isEncrypted(encoded)) {
+                            "令牌已加密保存"
+                        } else {
+                            "加密不可用，令牌已明文保存，下次打开会重试加密"
+                        },
+                    )
                 },
             )
         }

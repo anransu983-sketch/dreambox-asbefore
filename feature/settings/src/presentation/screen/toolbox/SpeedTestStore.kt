@@ -19,6 +19,14 @@ object SpeedTestStore {
     private const val FILE_NAME = "speedtest-last.json"
 
     fun save(filesDir: File, last: SpeedTestLast) {
+        // TB-S6：上下行全失败不覆盖上一份好结果（诊断页继续显示旧结果并
+        // 带其时间戳）；没有旧结果时照常存失败串。时间戳始终随结果保存，
+        // 诊断页已按 timeMillis 展示「上次 <时间>」。
+        if (last.downText.startsWith("失败") && last.upText.startsWith("失败") &&
+            load(filesDir) != null
+        ) {
+            return
+        }
         runCatching {
             val obj = JSONObject().apply {
                 put("downText", last.downText)

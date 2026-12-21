@@ -34,5 +34,7 @@ ManualNode = {
         PasswordRequired = "パスワードを入力してください"
         PrivateKeyRequired = "秘密鍵を入力してください"
         PublicKeyRequired = "公開鍵を入力してください"
+        AlterIdInvalid = "AlterId が無効です（数値を入力してください）"
+        MtuInvalid = "MTU が無効です（正の整数を入力してください）"
     }
 }

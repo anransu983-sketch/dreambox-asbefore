@@ -65,10 +65,17 @@ Override = {
         HttpError = "HTTP request failed: %d"
         UnsupportedType = "Only YAML or JS is supported"
         EmptyJavaScript = "JS file is empty"
+        HttpsOnly = "Only HTTPS URLs are supported for override import"
+        TooLarge = "Imported override is larger than %d MB"
     }
 
     Error = {
         SaveFailed = "Save override failed"
+        ReorderFailed = "Failed to reorder overrides"
+        CopyFailed = "Failed to copy override"
+        CreateFailed = "Failed to create override"
+        DeleteFailed = "Failed to delete override"
+        ReapplyFailed = "Failed to reapply the active profile"
     }
 
     Export = {

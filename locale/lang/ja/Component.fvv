@@ -153,6 +153,18 @@ Component = {
             Format = "フォーマット"
             Save = "保存"
             SaveFailed = "保存に失敗しました"
+            Loading = "読み込み中…"
+            SavingPleaseWait = "保存中です。お待ちください"
+            DiscardTitle = "変更を破棄しますか？"
+            DiscardMessage = "未保存の変更があります。破棄して戻りますか？"
+            Discard = "破棄"
+            AlreadyFormatted = "すでにフォーマット済みです"
+            YamlFormatDisabled = "リテラルブロックの内容を変えないため、YAML のフォーマットは無効です"
+            FormatUnavailable = "この言語ではフォーマットを利用できません"
+            CannotFormatInvalidJson = "フォーマットできません: 無効な JSON"
+            SavedNewerChangesUnsaved = "保存しました。その後の変更は未保存です"
+            SessionExpired = "この編集セッションは期限切れです（アプリのプロセスが再起動しました）。内容を復元できず、変更も保存できません。戻って開き直してください。"
+            GoBack = "戻る"
         }
     }
 }

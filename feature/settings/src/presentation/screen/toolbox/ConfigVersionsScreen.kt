@@ -15,7 +15,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import android.app.Activity
+import android.view.WindowManager
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +45,7 @@ import com.suanran.dreambox.presentation.navigation.Navigator
 import com.suanran.dreambox.presentation.theme.AppTheme
 import com.suanran.dreambox.runtime.api.contract.ProfileRepositoryContract
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
@@ -68,11 +72,19 @@ fun ConfigVersionsScreen(navigator: Navigator) {
     val controller: NetworkSettingsControllerContract = koinInject()
 
     var profiles by remember { mutableStateOf<List<Profile>>(emptyList()) }
+    var profilesLoaded by remember { mutableStateOf(false) }
+    var profilesError by remember { mutableStateOf(false) }
     var selectedUuid by remember { mutableStateOf<String?>(null) }
     var versions by remember { mutableStateOf<List<ConfigVersionStore.Version>>(emptyList()) }
     var selectedTs by remember { mutableStateOf<Long?>(null) }
     var diffLines by remember { mutableStateOf<List<ConfigVersionStore.DiffLine>>(emptyList()) }
     var diffLoaded by remember { mutableStateOf(false) }
+    var diffError by remember { mutableStateOf("") }
+    var diffTruncated by remember { mutableStateOf(false) }
+    var diffNoChange by remember { mutableStateOf(false) }
+    // TB-S2：loadDiff 竞态防护，旧协程不许覆盖新选择。
+    var diffJob by remember { mutableStateOf<Job?>(null) }
+    var diffGeneration by remember { mutableStateOf(0) }
     var message by remember { mutableStateOf("") }
     // 1.254：保存方式（询问 / 总是保存 / 先看预览）+ 确认弹窗状态。
     // 只管手动留版与回滚：保存配置时的自动快照不受影响，仍是每次成功保存都留版。
@@ -81,11 +93,21 @@ fun ConfigVersionsScreen(navigator: Navigator) {
     var previewArmed by remember { mutableStateOf(false) }
     var rollbackConfirmTs by remember { mutableStateOf<Long?>(null) }
 
+    // TB-C3（UI 部分）：本页展示配置内容，禁止截图/录屏（FLAG_SECURE）。
+    DisposableEffect(context) {
+        val window = (context as? Activity)?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+    }
+
     LaunchedEffect(Unit) {
         saveMode = ToolboxPrefs.getConfigSaveMode(context)
-        profiles = withContext(Dispatchers.IO) {
-            runCatching { profilesRepo.queryAllProfiles() }.getOrDefault(emptyList())
+        val result = withContext(Dispatchers.IO) {
+            runCatching { profilesRepo.queryAllProfiles() }
         }
+        profiles = result.getOrDefault(emptyList())
+        profilesError = result.isFailure
+        profilesLoaded = true
         profiles.firstOrNull { it.active }?.let { selectedUuid = it.uuid.toString() }
     }
 
@@ -98,35 +120,98 @@ fun ConfigVersionsScreen(navigator: Navigator) {
         previewArmed = false
     }
 
-    fun loadDiff(ts: Long) {
-        val uuid = selectedUuid ?: return
+    fun loadDiff(ts: Long, uuidOverride: String? = null) {
+        val uuid = uuidOverride ?: selectedUuid ?: return
         selectedTs = ts
         diffLoaded = false
-        scope.launch {
-            val lines = withContext(Dispatchers.IO) {
-                val old = ConfigVersionStore.readContent(context.filesDir, uuid, ts) ?: ""
-                val cur = ConfigVersionStore.currentContent(context.filesDir, uuid) ?: ""
-                if (old.isEmpty() && cur.isEmpty()) emptyList() else ConfigVersionStore.diff(old, cur)
+        diffError = ""
+        diffJob?.cancel()
+        val generation = ++diffGeneration
+        diffJob = scope.launch {
+            // TB-A14：任一侧读不到就明说，不按空串算出“全部新增/删除”。
+            val outcome = withContext(Dispatchers.IO) {
+                val old = ConfigVersionStore.readContent(context.filesDir, uuid, ts)
+                val cur = ConfigVersionStore.currentContent(context.filesDir, uuid)
+                when {
+                    old == null -> DiffOutcome(error = "快照文件读不到，无法 diff（不按空文件计算）。")
+                    cur == null -> DiffOutcome(error = "当前 config.yaml 读不到，无法 diff（不按空文件计算）。")
+                    else -> {
+                        val lines = ConfigVersionStore.diff(old, cur)
+                        DiffOutcome(
+                            lines = lines,
+                            // core diff 上限 400 行；满 400 即可能被截断。
+                            truncated = lines.size >= 400,
+                            noChange = old == cur,
+                        )
+                    }
+                }
             }
-            diffLines = lines
+            // TB-S2：只接受最新一次请求的结果。
+            if (generation != diffGeneration || selectedUuid != uuid || selectedTs != ts) return@launch
+            diffLines = outcome.lines
+            diffError = outcome.error
+            diffTruncated = outcome.truncated
+            diffNoChange = outcome.noChange
             diffLoaded = true
         }
     }
 
     fun rollback(ts: Long) {
         val uuid = selectedUuid ?: return
+        val profile = profiles.firstOrNull { it.uuid.toString() == uuid }
         scope.launch {
+            // TB-D3（UI 部分）：先校验快照非空、回滚前给当前配置留一版快照，
+            // 留不下就不回滚（没退路不冒险）。core writeBytes 非原子是残留。
+            val preCheck = withContext(Dispatchers.IO) {
+                val snap = ConfigVersionStore.readContent(context.filesDir, uuid, ts)
+                if (snap.isNullOrBlank()) {
+                    "快照为空或读不到，已取消回滚"
+                } else {
+                    val cur = ConfigVersionStore.currentContent(context.filesDir, uuid)
+                    if (!cur.isNullOrBlank() &&
+                        ConfigVersionStore.snapshot(context.filesDir, uuid, profile?.name ?: "") == null
+                    ) {
+                        "回滚前给当前配置留快照失败，已取消回滚"
+                    } else {
+                        ""
+                    }
+                }
+            }
+            if (preCheck.isNotEmpty()) {
+                message = preCheck
+                return@launch
+            }
             val ok = withContext(Dispatchers.IO) {
                 ConfigVersionStore.rollback(context.filesDir, uuid, ts)
             }
             if (ok) {
-                controller.requestRestartIfRunning()
-                val profileName = profiles.firstOrNull { it.uuid.toString() == uuid }?.name ?: uuid
-                withContext(Dispatchers.IO) {
-                    ToolboxEvents.record(context, "config", "配置回滚", "$profileName → ${ConfigVersionStore.formatTime(ts)}")
+                // 回读校验：当前内容应与快照一致。
+                val verified = withContext(Dispatchers.IO) {
+                    val snap = ConfigVersionStore.readContent(context.filesDir, uuid, ts)
+                    val cur = ConfigVersionStore.currentContent(context.filesDir, uuid)
+                    snap != null && snap == cur
                 }
-                message = "已回滚到 ${ConfigVersionStore.formatTime(ts)}，代理在运行时已请求重载"
-                loadDiff(ts)
+                // TB-B3：只有回滚的是当前启用配置才重启代理，不无谓断连。
+                val isActive = profile?.active == true
+                if (isActive) controller.requestRestartIfRunning()
+                withContext(Dispatchers.IO) {
+                    ToolboxEvents.record(
+                        context, "config", "配置回滚",
+                        "${profile?.name ?: uuid} → ${ConfigVersionStore.formatTime(ts)}",
+                    )
+                }
+                message = buildString {
+                    append("已回滚到 ${ConfigVersionStore.formatTime(ts)}（回滚前已留当前版快照）")
+                    append(if (verified) "，回读校验一致" else "，但回读校验不一致，请检查配置")
+                    append(
+                        if (isActive) "；已请求代理重载，现有连接可能断开"
+                        else "；该配置不是当前启用配置，未重启代理",
+                    )
+                }
+                versions = withContext(Dispatchers.IO) {
+                    ConfigVersionStore.list(context.filesDir, uuid)
+                }
+                loadDiff(ts, uuid)
             } else {
                 message = "回滚失败：快照文件不在了"
             }
@@ -171,10 +256,11 @@ fun ConfigVersionsScreen(navigator: Navigator) {
     }
 
     fun requestRollback(ts: Long) {
-        if (saveMode == ConfigSaveMode.ASK) {
-            rollbackConfirmTs = ts
-        } else {
+        // TB-D3：PREVIEW 模式回滚也必须确认；只有用户显式选的“总是保存”才直行。
+        if (saveMode == ConfigSaveMode.ALWAYS) {
             rollback(ts)
+        } else {
+            rollbackConfirmTs = ts
         }
     }
 
@@ -195,7 +281,7 @@ fun ConfigVersionsScreen(navigator: Navigator) {
         ) {
             item {
                 Text(
-                    text = "每次保存/更新配置自动留一版，最多 20 版。点一版看与当前配置的 diff，点回滚写回并重载代理。",
+                    text = "每次保存/更新配置自动留一版，最多 20 版。diff 中敏感行已打码、本页禁截图。回滚当前启用配置会请求重载并可能断开连接；回滚未启用配置不重启代理。",
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -238,7 +324,7 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                             text = when (saveMode) {
                                 ConfigSaveMode.ASK -> "手动留版、回滚前先弹确认。"
                                 ConfigSaveMode.ALWAYS -> "手动留版、回滚直接执行，不确认。"
-                                ConfigSaveMode.PREVIEW -> "手动留版前先看与上一版的 diff，确认后再点一次。"
+                                ConfigSaveMode.PREVIEW -> "手动留版前先看与上一版的 diff；回滚前弹确认。"
                             },
                             style = MiuixTheme.textStyles.footnote1,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -261,7 +347,11 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space14)) {
                         Text(text = "配置")
                         Spacer(modifier = Modifier.height(8.dp))
-                        if (profiles.isEmpty()) {
+                        if (!profilesLoaded) {
+                            Text(text = "正在读取配置…")
+                        } else if (profilesError) {
+                            Text(text = "配置读取失败，无法判断有哪些配置（不是“没有配置”）。")
+                        } else if (profiles.isEmpty()) {
                             Text(text = "没有读到配置。")
                         } else {
                             profiles.forEach { p ->
@@ -343,20 +433,36 @@ fun ConfigVersionsScreen(navigator: Navigator) {
                             val added = diffLines.count { it.kind == '+' }
                             val removed = diffLines.count { it.kind == '-' }
                             Text(text = "与当前配置的 diff（${ConfigVersionStore.formatTime(selectedTs!!)}）")
-                            if (diffLines.isNotEmpty()) {
+                            if (diffError.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(text = diffError)
+                            } else if (diffNoChange || (added == 0 && removed == 0)) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(text = "与当前配置无变化（已经是这版）。")
+                            } else {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "+$added 行 −$removed 行 · 共 ${added + removed} 行改动",
+                                    // TB-A14：截断时计数只含已显示部分，必须标口径。
+                                    text = if (diffTruncated) {
+                                        "+$added 行 −$removed 行（仅已显示的前 400 行内，实际改动可能更多）"
+                                    } else {
+                                        "+$added 行 −$removed 行 · 共 ${added + removed} 行改动"
+                                    },
                                     style = MiuixTheme.textStyles.footnote1,
                                     color = MiuixTheme.colorScheme.primary,
                                 )
-                            }
-                            Spacer(modifier = Modifier.height(8.dp))
-                            if (diffLines.isEmpty()) {
-                                Text(text = "内容没有变化（可能已经是这版）。")
-                            } else {
+                                if (diffTruncated) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "diff 可能已截断：只显示前 400 行，400 行之后的改动看不到。",
+                                        style = MiuixTheme.textStyles.footnote1,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
                                 diffLines.forEach { line ->
-                                    Text(text = "${line.kind} ${line.text}")
+                                    // TB-C3（UI 部分）：敏感行打码展示。
+                                    Text(text = "${line.kind} ${maskDiffLine(line.text)}")
                                 }
                             }
                         }
@@ -396,7 +502,7 @@ fun ConfigVersionsScreen(navigator: Navigator) {
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "把 ${confirmRollbackTs?.let { ConfigVersionStore.formatTime(it) } ?: ""} 的快照写回当前配置，代理在运行时会请求重载。",
+                    text = "把 ${confirmRollbackTs?.let { ConfigVersionStore.formatTime(it) } ?: ""} 的快照写回该配置。回滚前会先给当前内容留一版快照；若该配置是当前启用配置，会请求代理重载、现有连接可能断开，未启用则不重启。",
                     style = MiuixTheme.textStyles.body1,
                     color = MiuixTheme.colorScheme.onSurface,
                 )
@@ -419,4 +525,26 @@ private fun formatSize(bytes: Long): String {
     if (bytes < 1024) return "$bytes B"
     if (bytes < 1024 * 1024) return "%.1f KB".format(bytes / 1024.0)
     return "%.1f MB".format(bytes / (1024.0 * 1024.0))
+}
+
+private data class DiffOutcome(
+    val lines: List<ConfigVersionStore.DiffLine> = emptyList(),
+    val error: String = "",
+    val truncated: Boolean = false,
+    val noChange: Boolean = false,
+)
+
+private val sensitiveKeyRegex = Regex(
+    "(?i)(password|passwd|secret|token|uuid|private[-_]?key|authorization|cookie|api[-_]?key|psk|pre[-_]?shared|auth|credential)",
+)
+private val uuidRegex = Regex(
+    "(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+)
+
+/** TB-C3（UI 部分）：diff 敏感行只留键名，值打码；UUID 形态一律打码。 */
+private fun maskDiffLine(text: String): String {
+    val noUuid = uuidRegex.replace(text, "***")
+    if (!sensitiveKeyRegex.containsMatchIn(noUuid)) return noUuid
+    val sep = noUuid.indexOfFirst { it == ':' || it == '=' }
+    return if (sep >= 0) noUuid.substring(0, sep + 1) + " ***（已打码）" else "***（已打码）"
 }

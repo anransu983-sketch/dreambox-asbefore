@@ -10,4 +10,23 @@ Editor = {
         MissingValue = "Missing value"
         DuplicateKey = "Duplicate key"
     }
+    Diagnostic = {
+        YamlSyntaxError = "YAML syntax error"
+        YamlEmpty = "YAML content is empty"
+        InvalidYaml = "Invalid YAML"
+        InvalidYamlAt = "Invalid YAML at line %d, column %d"
+        JavaScriptSyntaxCheck = "JavaScript syntax check"
+        JavaScriptEmpty = "JavaScript content is empty"
+        JavaScriptProblemAt = "%s at line %d, column %d (bracket/quote balance check only, not a full parse)"
+        JsonEmpty = "JSON content is empty"
+        InvalidJson = "Invalid JSON"
+        UnexpectedToken = "Unexpected token"
+        AtLineColumn = "%s (line %d, column %d)"
+        UnterminatedString = "Unterminated string literal"
+        UnterminatedRegex = "Unterminated regular expression"
+        UnterminatedTemplate = "Unterminated template literal"
+        UnterminatedBlockComment = "Unterminated block comment"
+        Unclosed = "Unclosed '%s'"
+        Unmatched = "Unmatched '%s'"
+    }
 }

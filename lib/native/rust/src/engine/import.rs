@@ -95,6 +95,114 @@ fn base_module(name: &str, source_url: &str) -> JsonMap<String, JsonValue> {
 
 /// Surge/Loon rule policies we can honour. Anything else (a named policy
 /// group from the author's config) cannot be resolved here.
+const ALLOWED_POLICIES: [&str; 7] = [
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "REJECT-IMG",
+    "REJECT-DICT",
+    "REJECT-ARRAY",
+    "PROXY",
+];
+
+fn validate_policy(policy: &str, line: &str) -> Result<String, String> {
+    let policy = policy.trim().to_ascii_uppercase();
+    if ALLOWED_POLICIES.contains(&policy.as_str()) {
+        Ok(policy)
+    } else {
+        Err(format!(
+            "rule policy {policy} is a named group from the author's config and cannot be imported: {line}"
+        ))
+    }
+}
+
+/// Split on commas that are not inside (), [] or escaped (B-10③):
+/// DOMAIN-REGEX / URL-REGEX patterns routinely contain commas inside
+/// groups and character classes.
+fn split_rule_commas(line: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut paren_depth = 0i32;
+    let mut in_class = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                current.push(ch);
+                escaped = true;
+            }
+            '(' if !in_class => {
+                paren_depth += 1;
+                current.push(ch);
+            }
+            ')' if !in_class => {
+                paren_depth = (paren_depth - 1).max(0);
+                current.push(ch);
+            }
+            '[' => {
+                in_class = true;
+                current.push(ch);
+            }
+            ']' => {
+                in_class = false;
+                current.push(ch);
+            }
+            ',' if paren_depth == 0 && !in_class => {
+                parts.push(current.trim().to_string());
+                current = String::new();
+            }
+            _ => current.push(ch),
+        }
+    }
+    parts.push(current.trim().to_string());
+    parts
+}
+
+/// Parse `KIND,pattern,POLICY[,options...]` where pattern itself may
+/// contain top-level commas (bare regex alternation): the policy is the
+/// first allowed-policy segment at index >= 2 whose trailing segments are
+/// all known rule options, and everything between kind and policy is
+/// re-joined as the pattern. If no allowed policy exists, the segment at
+/// index 2 is reported as the offending policy.
+fn split_rule(line: &str) -> Result<(String, String, String, Vec<String>), String> {
+    let parts = split_rule_commas(line);
+    if parts.len() < 3 {
+        return Err(format!("rule format not understood: {line}"));
+    }
+    let kind = parts[0].to_ascii_uppercase();
+    const OPTIONS: [&str; 6] = [
+        "no-resolve",
+        "src",
+        "extended-matching",
+        "pre-matching",
+        "wildcard",
+        "enhanced-mode",
+    ];
+    for idx in 2..parts.len() {
+        let candidate = parts[idx].to_ascii_uppercase();
+        if ALLOWED_POLICIES.contains(&candidate.as_str())
+            && parts[idx + 1..]
+                .iter()
+                .all(|p| OPTIONS.contains(&p.to_ascii_lowercase().as_str()))
+        {
+            return Ok((
+                kind,
+                parts[1..idx].join(","),
+                candidate,
+                parts[idx + 1..].to_vec(),
+            ));
+        }
+    }
+    // No honourable policy: surface the would-be policy for the error.
+    let policy = validate_policy(&parts[2], line)?;
+    Ok((kind, parts[1].clone(), policy, parts[3..].to_vec()))
+}
+
 fn normalize_rule(line: &str) -> Result<Option<String>, String> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
@@ -105,29 +213,9 @@ fn normalize_rule(line: &str) -> Result<Option<String>, String> {
         Some(idx) => line[..idx].trim(),
         None => line,
     };
-    let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
-    if parts.len() < 3 {
-        return Err(format!("rule format not understood: {line}"));
-    }
-    let kind = parts[0].to_ascii_uppercase();
-    // RULE-SET with a URL is handled by the caller (needs provider synth).
-    let policy = parts[2].to_ascii_uppercase();
-    let allowed = [
-        "DIRECT",
-        "REJECT",
-        "REJECT-DROP",
-        "REJECT-IMG",
-        "REJECT-DICT",
-        "REJECT-ARRAY",
-        "PROXY",
-    ];
-    if !allowed.contains(&policy.as_str()) {
-        return Err(format!(
-            "rule policy {policy} is a named group from the author's config and cannot be imported: {line}"
-        ));
-    }
-    let mut out = vec![kind, parts[1].to_string(), policy];
-    out.extend(parts[3..].iter().map(|p| p.to_string()));
+    let (kind, pattern, policy, extras) = split_rule(line)?;
+    let mut out = vec![kind, pattern, policy];
+    out.extend(extras);
     Ok(Some(out.join(",")))
 }
 
@@ -137,30 +225,42 @@ fn push_rule(
     line: &str,
 ) -> Result<(), String> {
     let trimmed = line.trim();
-    let parts: Vec<&str> = trimmed.split(',').map(|p| p.trim()).collect();
-    if parts.len() >= 3
-        && parts[0].eq_ignore_ascii_case("RULE-SET")
-        && (parts[1].starts_with("http://") || parts[1].starts_with("https://"))
+    // B-10①③: RULE-SET URL branch validates the policy like every other
+    // rule, and split_rule keeps commas inside the URL query intact.
+    let parsed = split_rule(trimmed).ok();
+    if let Some((kind, url, policy, extras)) = &parsed
+        && kind == "RULE-SET"
+        && (url.starts_with("http://") || url.starts_with("https://"))
     {
-        let url = parts[1];
-        let policy = parts[2].to_ascii_uppercase();
-        use sha2::{Digest, Sha256};
-        let hash = Sha256::digest(url.as_bytes());
-        let provider_name = format!("rs-{}", hex(&hash[..4]));
-        let behavior = if url.contains("ipcidr") || url.contains("ip-cidr") {
+        let url = url.as_str();
+        let policy = policy.as_str();
+        // B-10②: judge behavior/format from the URL *path* only; a query
+        // string like "?token=x.mrs" must not change the guess.
+        let path = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url)
+            .to_ascii_lowercase();
+        let behavior = if path.contains("ipcidr") || path.contains("ip-cidr") {
             "ipcidr"
-        } else if url.ends_with(".mrs") {
+        } else if path.ends_with(".mrs") {
             "domain"
         } else {
             "classical"
         };
-        let format = if url.ends_with(".mrs") {
+        let format = if path.ends_with(".mrs") {
             "mrs"
-        } else if url.ends_with(".txt") || url.ends_with(".list") {
+        } else if path.ends_with(".txt") || path.ends_with(".list") {
             "text"
         } else {
             "yaml"
         };
+        // B-10⑤: provider identity includes behavior/format/policy, so
+        // the same URL used with different semantics in one module does
+        // not silently overwrite a single shared provider definition.
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(format!("{url}\n{behavior}\n{format}\n{policy}").as_bytes());
+        let provider_name = format!("rs-{}", hex(&hash[..6]));
         let providers = module
             .get_mut("ruleProviders")
             .and_then(|v| v.as_object_mut())
@@ -176,9 +276,9 @@ fn push_rule(
             }),
         );
         let mut rule = format!("RULE-SET,{provider_name},{policy}");
-        if parts.len() > 3 {
+        if !extras.is_empty() {
             rule.push(',');
-            rule.push_str(&parts[3..].join(","));
+            rule.push_str(&extras.join(","));
         }
         push_rule_line(module, &rule);
         return Ok(());
@@ -234,6 +334,11 @@ fn import_egern_yaml(text: &str, source_url: &str) -> Result<JsonValue, String> 
     import_egern_arguments(obj, &mut module);
     import_egern_rules(obj, &mut module)?;
     import_egern_scriptings(obj, &mut module, &mut unsupported)?;
+    // B-03: rule_sets / top-level widgets / panels must not be silently
+    // dropped. Recognised shapes are converted; anything else lands in
+    // `unsupported` and the whole import errors, per the module promise.
+    import_egern_rule_sets(obj, &mut module, &mut unsupported)?;
+    import_egern_top_panels(obj, &mut module, &mut unsupported);
     import_egern_mitm(obj, &mut module);
 
     if !unsupported.is_empty() {
@@ -406,6 +511,7 @@ fn import_egern_scriptings(
                     .and_then(|v| v.get("argument"))
                     .map(scalar_to_string)
                     .unwrap_or_default();
+                validate_script_url(&script_url, &name)?;
                 match kind.as_str() {
                     "http_request" | "http_response" => {
                         let match_regex = body
@@ -441,6 +547,136 @@ fn import_egern_scriptings(
     module.insert("scriptings".into(), JsonValue::Array(scriptings));
     module.insert("panels".into(), JsonValue::Array(panels));
     Ok(())
+}
+
+/// B-09: remote scripts are code executed against decrypted traffic;
+/// plaintext http script URLs are refused at import (and again at fetch
+/// time in the MITM engine). Empty means inline / referenced by name.
+fn validate_script_url(url: &str, owner: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() || url.to_ascii_lowercase().starts_with("https://") {
+        Ok(())
+    } else {
+        Err(format!(
+            "script URL for {owner} must be https (plaintext http refused): {url}"
+        ))
+    }
+}
+
+/// Egern `rule_sets:` entries. Supported shapes:
+///   - { url: https://..., policy: REJECT }        -> provider + RULE-SET
+///   - { name: x, url: ..., policy: ... }          -> same
+///   - { policy: REJECT, rules: [DOMAIN,...] }     -> inline rules
+/// Anything else (including a bare URL/name with no policy we can honour)
+/// is reported unsupported instead of being silently dropped (B-03).
+fn import_egern_rule_sets(
+    obj: &JsonMap<String, JsonValue>,
+    module: &mut JsonMap<String, JsonValue>,
+    unsupported: &mut Vec<String>,
+) -> Result<(), String> {
+    let Some(list) = obj.get("rule_sets") else {
+        return Ok(());
+    };
+    let Some(list) = list.as_array() else {
+        unsupported.push("rule_sets".to_string());
+        return Ok(());
+    };
+    for entry in list {
+        let Some(entry) = entry.as_object() else {
+            unsupported.push("rule_sets".to_string());
+            continue;
+        };
+        let policy = entry.get("policy").and_then(|v| v.as_str());
+        if let Some(url) = entry.get("url").and_then(|v| v.as_str()) {
+            match policy {
+                Some(policy) => push_rule(module, &format!("RULE-SET,{url},{policy}"))?,
+                None => unsupported.push("rule_sets (missing policy)".to_string()),
+            }
+        } else if let Some(rules) = entry.get("rules").and_then(|v| v.as_array()) {
+            // Inline rules already carry their own policy, or inherit the
+            // set policy when written as bare patterns.
+            for rule in rules {
+                match rule.as_str() {
+                    Some(line) if split_rule(line).is_ok() => push_rule(module, line)?,
+                    Some(line) => match policy {
+                        Some(policy) => {
+                            push_rule(module, &format!("{line},{policy}"))?;
+                        }
+                        None => unsupported.push("rule_sets.rules".to_string()),
+                    },
+                    None => unsupported.push("rule_sets.rules".to_string()),
+                }
+            }
+        } else {
+            unsupported.push("rule_sets".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Egern top-level `widgets:` / `panels:` entries shaped like
+/// { name/title: ..., script_url: https://..., env: { argument: ... } }
+/// become Dreambox panels; unrecognised entries are unsupported (B-03).
+fn import_egern_top_panels(
+    obj: &JsonMap<String, JsonValue>,
+    module: &mut JsonMap<String, JsonValue>,
+    unsupported: &mut Vec<String>,
+) {
+    for key in ["widgets", "panels"] {
+        let Some(list) = obj.get(key) else { continue };
+        let Some(list) = list.as_array() else {
+            unsupported.push(key.to_string());
+            continue;
+        };
+        for entry in list {
+            // Entries may be { widget: {...} } wrappers like scriptings.
+            let body = entry.as_object().and_then(|map| {
+                if map.contains_key("script_url") || map.contains_key("name") {
+                    Some(map)
+                } else {
+                    map.values().next().and_then(|v| v.as_object())
+                }
+            });
+            let Some(body) = body else {
+                unsupported.push(key.to_string());
+                continue;
+            };
+            let name = body
+                .get("name")
+                .or_else(|| body.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let script_url = body
+                .get("script_url")
+                .or_else(|| body.get("scriptUrl"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() || script_url.is_empty() {
+                unsupported.push(key.to_string());
+                continue;
+            }
+            if validate_script_url(&script_url, &name).is_err() {
+                unsupported.push(format!("{key} (non-https script_url)"));
+                continue;
+            }
+            let argument = body
+                .get("env")
+                .and_then(|v| v.get("argument"))
+                .map(scalar_to_string)
+                .unwrap_or_default();
+            if let Some(panels) = module.get_mut("panels").and_then(|v| v.as_array_mut()) {
+                panels.push(json!({
+                    "id": slugify(&name, ""),
+                    "title": name,
+                    "script": "",
+                    "scriptUrl": script_url,
+                    "argument": argument,
+                }));
+            }
+        }
+    }
 }
 
 fn import_egern_mitm(obj: &JsonMap<String, JsonValue>, module: &mut JsonMap<String, JsonValue>) {
@@ -521,6 +757,7 @@ fn import_ini_module(text: &str, source_url: &str) -> Result<JsonValue, String> 
     let mut panels: Vec<JsonValue> = Vec::new();
     let mut arguments: Vec<JsonValue> = Vec::new();
     let mut mitm_includes: Vec<JsonValue> = Vec::new();
+    let mut mitm_excludes: Vec<JsonValue> = Vec::new();
     let mut unsupported: Vec<String> = Vec::new();
 
     for (section, lines) in &sections {
@@ -551,6 +788,10 @@ fn import_ini_module(text: &str, source_url: &str) -> Result<JsonValue, String> 
                         .get("title")
                         .cloned()
                         .unwrap_or_else(|| panel_name.trim().to_string());
+                    validate_script_url(
+                        params.get("script-path").map(String::as_str).unwrap_or(""),
+                        panel_name.trim(),
+                    )?;
                     // Panel scripts are declared in [Script] as generic;
                     // reference by name is resolved by the host later.
                     panels.push(json!({
@@ -573,12 +814,20 @@ fn import_ini_module(text: &str, source_url: &str) -> Result<JsonValue, String> 
                         && key.trim().eq_ignore_ascii_case("hostname")
                     {
                         for host in value.split(',') {
+                            // B-02: Surge/Loon "-host" is an *exclusion*.
+                            // It must land in mitmExcludes, never includes
+                            // (decrypting a domain the author excluded,
+                            // e.g. payment/login, is the opposite intent).
                             let host = host
                                 .trim()
                                 .trim_start_matches("%APPEND%")
-                                .trim()
-                                .trim_start_matches('-');
-                            if !host.is_empty() {
+                                .trim();
+                            if let Some(excluded) = host.strip_prefix('-') {
+                                let excluded = excluded.trim();
+                                if !excluded.is_empty() {
+                                    mitm_excludes.push(json!(excluded));
+                                }
+                            } else if !host.is_empty() {
                                 mitm_includes.push(json!(host));
                             }
                         }
@@ -602,6 +851,7 @@ fn import_ini_module(text: &str, source_url: &str) -> Result<JsonValue, String> 
     module.insert("panels".into(), JsonValue::Array(panels));
     module.insert("arguments".into(), JsonValue::Array(arguments));
     module.insert("mitmIncludes".into(), JsonValue::Array(mitm_includes));
+    module.insert("mitmExcludes".into(), JsonValue::Array(mitm_excludes));
     Ok(JsonValue::Object(module))
 }
 
@@ -675,11 +925,39 @@ fn parse_ini_script_line(
     {
         (name.trim().to_string(), parse_ini_params(rest))
     } else {
-        let mut split = line.splitn(3, ' ');
-        let kind = split.next().unwrap_or("").trim().to_ascii_lowercase();
-        let pattern = split.next().unwrap_or("").trim().to_string();
-        let rest = split.next().unwrap_or("");
-        let mut params = parse_ini_params(&rest.replace(' ', ","));
+        // Loon: `http-response <pattern> script-path=... argument=a b c`.
+        // B-10④: only spaces before a known `key=` delimit parameters;
+        // spaces inside argument (or the pattern) are preserved instead
+        // of being blanket-replaced with commas.
+        const LOON_KEYS: [&str; 8] = [
+            "script-path",
+            "requires-body",
+            "binary-body-mode",
+            "timeout",
+            "argument",
+            "tag",
+            "enable",
+            "max-size",
+        ];
+        let (kind, after_kind) = match line.split_once(' ') {
+            Some((kind, rest)) => (kind.trim().to_ascii_lowercase(), rest.trim()),
+            None => (line.trim().to_ascii_lowercase(), ""),
+        };
+        let mut boundary = after_kind.len();
+        for key in LOON_KEYS {
+            if let Some(idx) = after_kind.find(&format!(" {key}="))
+                && idx < boundary
+            {
+                boundary = idx;
+            }
+        }
+        let pattern = after_kind[..boundary].trim().to_string();
+        let rest = after_kind[boundary..].trim();
+        let mut csv = rest.to_string();
+        for key in LOON_KEYS {
+            csv = csv.replace(&format!(" {key}="), &format!(",{key}="));
+        }
+        let mut params = parse_ini_params(&csv);
         params.insert("type".into(), kind);
         params.insert("pattern".into(), pattern);
         (format!("script-{}", scriptings.len() + panels.len() + 1), params)
@@ -690,6 +968,7 @@ fn parse_ini_script_line(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let script_url = params.get("script-path").cloned().unwrap_or_default();
+    validate_script_url(&script_url, &name)?;
     let argument = params.get("argument").cloned().unwrap_or_default();
     let truthy = |key: &str| {
         params
@@ -823,6 +1102,83 @@ hostname = %APPEND% youtubei.googleapis.com, *.googlevideo.com
         assert!(value["rules"][1].as_str().unwrap().starts_with("RULE-SET,rs-"));
         assert_eq!(value["scriptings"][0]["binaryBody"], true);
         assert_eq!(value["mitmIncludes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn surge_mitm_excluded_host_goes_to_excludes() {
+        // B-02
+        let text = "#!name=X\n[MITM]\nhostname = %APPEND% *.a.com, -b.a.com, -*.pay.example.com\n";
+        let out = import_module(text, "https://example.com/x.sgmodule").unwrap();
+        let value: JsonValue = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["mitmIncludes"], json!(["*.a.com"]));
+        assert_eq!(
+            value["mitmExcludes"],
+            json!(["b.a.com", "*.pay.example.com"])
+        );
+    }
+
+    #[test]
+    fn egern_rule_sets_and_widgets_not_silently_dropped() {
+        // B-03: recognised rule_sets/widgets convert...
+        let text = r#"
+name: RS
+rule_sets:
+- url: https://example.com/ads.list?token=x.mrs
+  policy: REJECT
+widgets:
+- name: Balance
+  script_url: https://example.com/balance.js
+"#;
+        let out = import_module(text, "https://example.com/rs.yaml").unwrap();
+        let value: JsonValue = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["rules"].as_array().unwrap().len(), 1);
+        // B-10②: query ".mrs" must not flip format/behavior.
+        let provider = value["ruleProviders"].as_object().unwrap().values().next().unwrap();
+        assert_eq!(provider["format"], "text");
+        assert_eq!(provider["behavior"], "classical");
+        assert_eq!(value["panels"][0]["title"], "Balance");
+        // ...unrecognised rule_sets error instead of vanishing.
+        let bad = "name: RS\nrule_sets:\n- name: mystery\n";
+        let err = import_module(bad, "https://example.com/rs.yaml").unwrap_err();
+        assert!(err.contains("rule_sets"), "{err}");
+    }
+
+    #[test]
+    fn rule_import_policy_regex_comma_and_provider_distinct() {
+        // B-10① named policy on URL RULE-SET is rejected.
+        let text = "#!name=X\n[Rule]\nRULE-SET,https://example.com/a.list,MyGroup\n";
+        assert!(import_module(text, "https://example.com/x.sgmodule").is_err());
+        // B-10③ regex commas (group + quantifier) survive.
+        let text = "#!name=X\n[Rule]\nDOMAIN-REGEX,^(a,b|c){1,3}\\.example\\.com$,REJECT\n";
+        let out = import_module(text, "https://example.com/x.sgmodule").unwrap();
+        let value: JsonValue = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            value["rules"][0],
+            "DOMAIN-REGEX,^(a,b|c){1,3}\\.example\\.com$,REJECT"
+        );
+        // B-10⑤ same URL, different policy -> two providers.
+        let text = "#!name=X\n[Rule]\nRULE-SET,https://example.com/a.list,REJECT\nRULE-SET,https://example.com/a.list,DIRECT\n";
+        let out = import_module(text, "https://example.com/x.sgmodule").unwrap();
+        let value: JsonValue = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["ruleProviders"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn loon_argument_spaces_preserved() {
+        // B-10④
+        let text = "#!name=X\n[Script]\nhttp-response ^https://a\\.example\\.com/ script-path=https://example.com/a.js requires-body=true argument=hello world foo\n";
+        let out = import_module(text, "https://example.com/x.plugin").unwrap();
+        let value: JsonValue = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["scriptings"][0]["argument"], "hello world foo");
+        assert_eq!(value["scriptings"][0]["bodyRequired"], true);
+    }
+
+    #[test]
+    fn http_script_url_refused_at_import() {
+        // B-09
+        let text = "#!name=X\n[Script]\na = type=http-response,pattern=^https://a.com/,script-path=http://example.com/a.js\n";
+        let err = import_module(text, "https://example.com/x.sgmodule").unwrap_err();
+        assert!(err.contains("https"), "{err}");
     }
 
     #[test]

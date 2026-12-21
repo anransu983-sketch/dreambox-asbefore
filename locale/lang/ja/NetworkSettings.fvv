@@ -70,6 +70,8 @@ NetworkSettings = {
         AllowAll = "すべて許可"
         AllowSelected = "選択のみ許可"
         RejectSelected = "選択を拒否"
+        RejectAll = "すべて拒否"
+        RejectAllLegacyNotice = "旧バージョンの「すべて拒否」アクセス制御モードを検出しました。ランタイムでは有効です（隔離紐付けアプリのみ TUN に入ります）が、この画面ではまだ表示できず、上には最も近い値が表示されています。ここでモードを変更すると上書きされます。"
         ManageAccessControlTitle = "アクセス制御を管理"
     }
 

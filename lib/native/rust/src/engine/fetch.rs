@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,7 @@ pub(crate) fn execute_fetch(request: FetchRequest) -> Result<FetchResponsePayloa
     }
     let mut url = request.url.trim().to_string();
     let mut body = request.body.unwrap_or_default();
-    let headers = validate_headers(request.headers)?;
+    let mut headers = validate_headers(request.headers)?;
 
     for redirect in 0..=MAX_REDIRECTS {
         let parsed = parse_fetch_url(&url)?;
@@ -80,7 +80,20 @@ pub(crate) fn execute_fetch(request: FetchRequest) -> Result<FetchResponsePayloa
             if redirect == MAX_REDIRECTS {
                 return Err(format!("fetch {url}: too many redirects"));
             }
-            url = resolve_location(&parsed, location)?;
+            let next_url = resolve_location(&parsed, location)?;
+            // B-04: credentials must not follow a redirect to a different
+            // origin, nor an https -> http downgrade on the same host.
+            let next_parsed = parse_fetch_url(&next_url)?;
+            let cross_origin = next_parsed.scheme != parsed.scheme
+                || !next_parsed
+                    .host
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .eq_ignore_ascii_case(parsed.host.trim_matches(|c| c == '[' || c == ']'))
+                || next_parsed.port != parsed.port;
+            if cross_origin {
+                strip_sensitive_headers(&mut headers);
+            }
+            url = next_url;
             if status == 303 || ((status == 301 || status == 302) && method == "POST") {
                 if method != "HEAD" {
                     method = "GET".to_string();
@@ -167,13 +180,119 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
         .ok_or_else(|| "fetch timed out".to_string())
 }
 
+/// B-04 SSRF guard: script fetch must not reach loopback / private /
+/// link-local / metadata / otherwise non-public addresses. The check runs
+/// on the *resolved* addresses and we connect to that exact SocketAddr
+/// (TLS SNI still uses the hostname), so a DNS answer cannot be swapped
+/// between validation and connect (rebinding). Redirect targets go
+/// through the same path on every hop.
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+            {
+                return true;
+            }
+            let seg = v6.segments();
+            // Documentation 2001:db8::/32, deprecated site-local fec0::/10.
+            if (seg[0] == 0x2001 && seg[1] == 0x0db8) || (seg[0] & 0xffc0) == 0xfec0 {
+                return true;
+            }
+            // IPv4-mapped ::ffff:a.b.c.d and NAT64 64:ff9b::a.b.c.d embed
+            // an IPv4 address; judge the embedded one.
+            let embedded = if seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff {
+                Some(Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                ))
+            } else if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                Some(Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                ))
+            } else {
+                None
+            };
+            match embedded {
+                Some(v4) => is_blocked_ipv4(v4),
+                None => false,
+            }
+        }
+    }
+}
+
+fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
+    if v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local() // includes 169.254.169.254 cloud metadata
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+    {
+        return true;
+    }
+    let o = v4.octets();
+    // CGNAT 100.64.0.0/10 (includes 100.100.100.200 metadata),
+    // 192.0.0.0/24 special registry, benchmarking 198.18.0.0/15,
+    // reserved 240.0.0.0/4.
+    (o[0] == 100 && (64..128).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 240
+}
+
+fn ip_blocked_for_fetch(ip: IpAddr) -> bool {
+    // Unit tests run local HTTP servers on 127.0.0.1; production builds
+    // (cfg(not(test))) block loopback like everything else non-public.
+    if cfg!(test) && ip.is_loopback() {
+        return false;
+    }
+    is_blocked_ip(ip)
+}
+
+fn strip_sensitive_headers(headers: &mut BTreeMap<String, String>) {
+    headers.retain(|name, _| {
+        !matches!(
+            name.as_str(),
+            "authorization"
+                | "cookie"
+                | "proxy-authorization"
+                | "x-api-key"
+                | "api-key"
+                | "x-auth-token"
+                | "x-access-token"
+        )
+    });
+}
+
 fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    let lower = bare_host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        if !cfg!(test) {
+            return Err(format!("fetch to local host {bare_host} is blocked"));
+        }
+    }
     let addresses = (bare_host, port)
         .to_socket_addrs()
         .map_err(|err| format!("resolve fetch host {bare_host}: {err}"))?;
     let mut last_error = None;
+    let mut saw_blocked = false;
     for address in addresses {
+        if ip_blocked_for_fetch(address.ip()) {
+            saw_blocked = true;
+            continue;
+        }
         match TcpStream::connect_timeout(&address, remaining(deadline)?) {
             Ok(stream) => {
                 let budget = remaining(deadline)?;
@@ -187,6 +306,11 @@ fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, St
             }
             Err(error) => last_error = Some(error),
         }
+    }
+    if saw_blocked && last_error.is_none() {
+        return Err(format!(
+            "fetch to non-public address for {bare_host} is blocked (SSRF guard)"
+        ));
     }
     Err(last_error
         .map(|error| format!("connect fetch host {bare_host}:{port}: {error}"))
@@ -562,6 +686,42 @@ mod tests {
         .expect("https fetch");
         assert_eq!(payload.status, 200);
         assert!(payload.body.contains("Example Domain"), "{}", &payload.body[..200.min(payload.body.len())]);
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_non_public_ips() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.0.1",
+        ] {
+            assert!(is_blocked_ip(ip.parse().unwrap()), "{ip} must be blocked");
+        }
+        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(!is_blocked_ip(ip.parse().unwrap()), "{ip} must be allowed");
+        }
+    }
+
+    #[test]
+    fn redirect_strip_sensitive_headers() {
+        let mut headers = BTreeMap::from([
+            ("authorization".to_string(), "Bearer x".to_string()),
+            ("cookie".to_string(), "a=b".to_string()),
+            ("x-api-key".to_string(), "k".to_string()),
+            ("accept".to_string(), "application/json".to_string()),
+        ]);
+        strip_sensitive_headers(&mut headers);
+        assert_eq!(headers.len(), 1);
+        assert!(headers.contains_key("accept"));
     }
 
     #[test]

@@ -127,6 +127,8 @@ fun NetworkSettingsScreen(navigator: Navigator) {
     LaunchedEffect(Unit) { viewModel.refreshRootAvailability() }
     val accessControlMode by viewModel.accessControlMode.state.collectAsStateWithLifecycle()
     val mmkv: com.tencent.mmkv.MMKV = koinInject(named("settings"))
+    // D-27：core 已有 REJECT_ALL 枚举、data 侧已把旧值 RejectAll 迁移
+    // 归一化，此处走正式选项，不再直读原始存储值做旧值提示。
 
     // 「延迟测速」分节已删除（2026-11-02 用户拍板）：统一延迟/TCP 并发不再提供开关。
     val defaultKeys = listOf("runmode", "advanced", "access", "kernel")
@@ -266,12 +268,14 @@ private fun NetworkProxyOptionsSection(
                         FlyTxt.NetworkSettings.ProxyOptions.AllowAll,
                         FlyTxt.NetworkSettings.ProxyOptions.AllowSelected,
                         FlyTxt.NetworkSettings.ProxyOptions.RejectSelected,
+                        FlyTxt.NetworkSettings.ProxyOptions.RejectAll,
                     ),
                 values =
                     listOf(
                         AccessControlMode.ALLOW_ALL,
                         AccessControlMode.ALLOW_SPECIFIC,
-                        AccessControlMode.DENY_SPECIFIC
+                        AccessControlMode.DENY_SPECIFIC,
+                        AccessControlMode.REJECT_ALL
                     ),
                 onValueChange = onAccessControlModeChange,
             )

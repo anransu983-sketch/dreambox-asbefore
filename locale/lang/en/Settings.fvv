@@ -30,6 +30,98 @@ Settings = {
         AboutSummary = "Version & License"
     }
 
+    MoreSection = {
+        AllHidden = "All settings entries are hidden"
+        RestoreEntry = "Restore entries"
+        ToolsEntriesNote = "Turned-off modules are hidden from the More page. Override, Meta features, and Lab live on the Tools page and are not controlled by these switches."
+    }
+
+    AppBindingCorrupt = {
+        Title = "App isolation binding data is corrupted"
+        Summary = "The binding file could not be read, so isolation is in a safe state. The original file has been backed up; after confirmation you can discard the corrupted file and reset bindings to empty."
+        Action = "Fix corrupted bindings"
+        ConfirmTitle = "Discard the corrupted binding file?"
+        ConfirmMessage = "The original file will be backed up first, then bindings will be reset to empty and apps will need to be bound again. This cannot be undone."
+        Discarded = "Corrupted file discarded; bindings reset to empty"
+        DiscardFailed = "Failed; the corrupted file was not deleted"
+    }
+
+    OverrideMetadataCorrupt = {
+        Title = "Override metadata is corrupted"
+        Summary = "overrides/metadata.yaml could not be read (the original is backed up as metadata.yaml.corrupt.bak). Override bindings may not take effect and override edits are refused so nothing is overwritten. Restore a good backup or repair the file, then re-check."
+        Action = "Open overrides"
+        Recheck = "Re-check"
+        StillCorrupt = "Still corrupted: restore a good backup or repair metadata.yaml, then re-check"
+        Recovered = "Override metadata looks repaired"
+        Rebuild = "Rebuild index"
+        RebuildConfirmTitle = "Rebuild the override index?"
+        RebuildConfirmMessage = "The corrupted file is backed up first, then the index is rebuilt from the override files on disk. Profile bindings are salvaged from the corrupted file when possible; if they cannot be salvaged they will be cleared and overrides must be bound again."
+    }
+
+    NodeFilterCorrupt = {
+        Title = "Hidden/deleted node data is corrupted"
+        Summary = "A profile's node-visibility file could not be read. To avoid resurrecting hidden or deleted nodes, the proxy refuses to compile a config until this is handled. The original file is backed up; discarding it resets hidden/deleted nodes to empty, so those nodes will reappear."
+        Action = "Fix corrupted node filter"
+        ConfirmTitle = "Discard the corrupted node filter file?"
+        ConfirmMessage = "The original file is backed up first, then hidden/deleted nodes are reset to empty and will reappear in the proxy list. This cannot be undone."
+        Discarded = "Corrupted file discarded; hidden/deleted nodes reset to empty"
+        DiscardFailed = "Failed; the corrupted file was not deleted"
+    }
+
+    ChainGroupCorrupt = {
+        Title = "Chain group data is corrupted"
+        Summary = "The chain-groups file could not be read, so chain groups are unavailable and the proxy may refuse to start. The original file is backed up; discarding it resets chain groups to empty and they must be created again."
+        Action = "Fix corrupted chain groups"
+        ConfirmTitle = "Discard the corrupted chain group file?"
+        ConfirmMessage = "The original file is backed up first, then chain groups are reset to empty and must be created again. This cannot be undone."
+        Discarded = "Corrupted file discarded; chain groups reset to empty"
+        DiscardFailed = "Failed; the corrupted file was not deleted"
+    }
+
+    ToolsPage = {
+        SectionOutbound = "Outbound & Rules"
+        SectionModules = "Modules"
+        SectionDiagnostics = "Diagnostics"
+        SearchHint = "Search tools or diagnostics"
+        NoResults = "No tools match \"%s\""
+        Override = "Override"
+        OverrideSummary = "Edit rules, proxy groups, DNS and more in your config"
+        Providers = "Providers"
+        ProvidersSummary = "Sources and update status of rule-set / proxy providers"
+        TempRules = "Temporary Rules"
+        TempRulesSummary = "Temporarily direct, proxy or reject domains/IPs/apps; auto-expire, cleared on restart"
+        Modules = "Modules"
+        ModulesSummary = "Enable, disable and order override modules"
+        MetaFeatures = "Meta Features"
+        MetaFeaturesSummary = "Experimental / extended mihomo core feature switches"
+        FeaturePacks = "Feature Packs"
+        FeaturePacksSummary = "Manage bundled features such as one-tap nodes"
+        Lab = "Lab"
+        LabSummary = "Plugins · Modules · Keys"
+        DynamicResources = "Dynamic Resources"
+        DynamicResourcesSummary = "Update time, size, manual refresh and rollback for rule sets, GeoIP/GeoSite and modules"
+        NetDiagnostics = "Network Diagnostics"
+        NetDiagnosticsSummary = "One-tap DNS, TCP, TLS, first byte, exit IP & ASN, IPv6, STUN & NAT type, rule hits"
+        DnsTools = "DNS Tools"
+        DnsToolsSummary = "Inspect real resolution, upstreams and Fake-IP mapping; clear DNS/Fake-IP cache in one tap"
+        RouteTable = "Route Table"
+        RouteTableSummary = "See the IPv4/IPv6 routes and DNS hijack state actually installed by TUN"
+        Iperf = "Throughput Test"
+        IperfSummary = "Multi-stream speed test via current exit, DIRECT or a chosen node, per-second results, capped by time and data"
+        TrafficRanking = "Traffic Ranking"
+        TrafficRankingSummary = "Today's top 10 by exit and by domain, compact view"
+        EventTimeline = "Event Timeline"
+        EventTimelineSummary = "Start/stop, node and profile switches, isolation trips and network changes on a timeline"
+        KeyVault = "Key Vault + Fingerprint Lock"
+        KeyVaultSummary = "Keep subscription tokens, SSH keys and node credentials together; fingerprint check on entry"
+        CloudNotify = "Cloud Notify"
+        CloudNotifySummary = "Push node failures, isolation trips and subscription expiry to a TG bot or webhook"
+        ConfigVersions = "Config Versions"
+        ConfigVersionsSummary = "Every config save keeps a version; view diffs and roll back"
+        FloatWindow = "Live Overlay"
+        FloatWindowSummary = "Download / upload / request count floating over all apps, refreshed every second, draggable, long-press to collapse"
+    }
+
     Error = {
         WebviewFailed = "Unable to open WebView: %s"
     }

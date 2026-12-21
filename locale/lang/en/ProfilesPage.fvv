@@ -6,6 +6,9 @@ ProfilesPage = {
         UpdateAll = "Update All"
         AddProfile = "Add Profile"
         PasteFromClipboard = "Paste from Clipboard"
+        UpdateAllInProgress = "Update all in progress"
+        Updating = "Updating…"
+        UpdateAllShort = "Update all"
     }
 
     Empty = {
@@ -48,6 +51,8 @@ ProfilesPage = {
         RecognizeSuccess = "Recognition successful"
         RecognizeFailed = "Failed to recognize QR code"
         RecognizeError = "Recognition failed: %s"
+        Unavailable = "Scanner unavailable; the camera may be in use"
+        Retry = "Retry"
     }
 
     Message = {
@@ -55,6 +60,19 @@ ProfilesPage = {
         NodesAdded = "Added %d nodes"
         NodesAddedWithFailed = "Added %d nodes, %d lines failed to parse"
         ClipboardEmpty = "Clipboard is empty"
+        ProfileGone = "This profile no longer exists"
+        MoreActions = "More actions: %s"
+        AutoUpdateEveryMinutes = "Auto-update every %d minutes"
+        AutoUpdateEverySeconds = "Auto-update every %d seconds"
+        Expired = "Expired"
+        ExpiresInHours = "%dh left"
+        ExpiresInDays = "%dd left"
+        ExpiredOn = "Expired (%s)"
+        ExpiresOn = "Expires %s"
+        OverrideBindingLoading = "Loading override bindings…"
+        OverrideBindingLoadingWait = "Override bindings are still loading; please wait before saving"
+        ProfileNameEmpty = "Profile name cannot be empty"
+        SubscriptionUrlEmpty = "Subscription URL cannot be empty"
     }
 
     Validation = {
@@ -63,6 +81,7 @@ ProfilesPage = {
         YamlOnly = "Only .yaml or .yml format supported"
         EnterLinks = "Please enter node links"
         NoValidNode = "No valid node links found"
+        ConfigFileOnly = "Only .yaml, .yml, or .json config files are supported"
     }
 
     Progress = {
@@ -144,5 +163,13 @@ ProfilesPage = {
         GeneratedSecretKey = "Age secret key generated: %s"
         CopiedSecretKey = "Age secret key copied: %s"
         GenerateFailed = "Generation failed"
+        DerivedPublicKey = "Age public key derived"
+        PublicKeyEmptyDeriveFirst = "Public key is empty; derive it first"
+        SecretKeyEmpty = "Secret key is empty"
+        PublicKeyEmptyNotCopied = "Public key is empty; nothing copied"
+        CopiedPublicKeyPlain = "Age public key copied"
+        GeneratedSecretKeyNotCopied = "Age secret key generated (not auto-copied)"
+        SecretKeyEmptyNotCopied = "Secret key is empty; nothing copied"
+        CopiedSecretKeyPlain = "Age secret key copied"
     }
 }
