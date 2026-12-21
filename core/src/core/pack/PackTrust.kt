@@ -63,8 +63,8 @@ object PackTrust {
             entryClass = "com.suanran.pack.iptest.IpTestPackEntry",
             // 纯链接包：无任何桥方法，外部检测站只许经系统浏览器打开。
             pluginMethods = emptyMap(),
-            dexSha256 = "", // CI 实算回填，禁手填
-            zipSha256 = "", // CI 实算回填，禁手填
+            dexSha256 = "dc5a5877bf1cd3495ac6e347f9fae13753939c9aa29cde1864e89c02e8424405", // CI 实算回填，禁手填
+            zipSha256 = "f81b19eeef37e1986e60f50d9f75553525e8bcf19e7fb0b5922979faf4d2aa08", // CI 实算回填，禁手填
         ),
         PackTrustEntry(
             id = "unlock",
