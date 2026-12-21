@@ -106,8 +106,8 @@ object PackTrust {
                     "tuneStart", "tuneState", "tuneRollback",
                 ),
             ),
-            dexSha256 = "", // CI 实算回填，禁手填
-            zipSha256 = "", // CI 实算回填，禁手填
+            dexSha256 = "9ca8a944cacbedfcd7ce87cd66efb142ce1830b1766ab7e272cc7e1e6efee2c6", // CI 实算回填，禁手填
+            zipSha256 = "301de226bac04719846420d015ceea3821cf3305fc2a2bc791bad5aeacccb024", // CI 实算回填，禁手填
         ),
         // kernel / 门派(HostSect) / 轮回(HostRebirth) 包不在注册表、
         // 仓内无对应 pack，故不登记：宿主桥代码保留但无人能调用，
