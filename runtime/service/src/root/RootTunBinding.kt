@@ -35,6 +35,7 @@ import com.suanran.dreambox.service.root.IRootTunService
 import com.suanran.dreambox.service.root.IRootTunStateObserver
 import com.topjohnwu.superuser.Shell
 import java.io.File
+import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -388,7 +389,7 @@ class RootTunBinding {
      * 无限阻塞、mutex 不被无限占用；线程为 daemon，不挡进程退出。
      */
     private fun <T> runBlockingWithTimeout(label: String, block: () -> T): T? {
-        val task = FutureTask(block)
+        val task = FutureTask(Callable { block() })
         Thread(task, "root-tun-$label").apply {
             isDaemon = true
             start()

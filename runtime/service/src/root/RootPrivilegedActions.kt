@@ -2,6 +2,7 @@ package com.suanran.dreambox.runtime.service.root
 
 import com.suanran.dreambox.core.util.AppBindingStore
 import com.topjohnwu.superuser.Shell
+import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -45,7 +46,7 @@ internal object RootPrivilegedActions {
         timeoutMs: Long,
         block: () -> T,
     ): T? {
-        val task = FutureTask(block)
+        val task = FutureTask(Callable { block() })
         Thread(task, "root-shell-$label").apply {
             isDaemon = true
             start()

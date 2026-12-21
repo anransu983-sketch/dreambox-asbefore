@@ -1235,7 +1235,7 @@ class PackHostActivity : Activity() {
     /** io 池已关停（Activity 销毁竞态）时走取消终局，不让 busy/口令悬空。 */
     private fun executeHostBackupIo(onRejected: () -> Unit, block: () -> Unit) {
         try {
-            io.execute(block)
+            io.execute { block() }
         } catch (e: java.util.concurrent.RejectedExecutionException) {
             onRejected()
         }

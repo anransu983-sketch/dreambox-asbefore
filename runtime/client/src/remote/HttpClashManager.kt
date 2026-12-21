@@ -773,7 +773,7 @@ class HttpClashManager(
     private data class RawProxiesResponse(val proxies: Map<String, RawProxy> = emptyMap())
 
     @Serializable
-    private data class RawGroupResponse(val proxies: List<RawProxy> = emptyMap())
+    private data class RawGroupResponse(val proxies: List<RawProxy> = emptyList())
 
     @Serializable
     private data class RawProxy(
