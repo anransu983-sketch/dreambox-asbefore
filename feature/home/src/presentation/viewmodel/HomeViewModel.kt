@@ -98,6 +98,11 @@ class HomeViewModel(
     private val _profilesLoaded = MutableStateFlow(false)
     val profilesLoaded: StateFlow<Boolean> = _profilesLoaded.asStateFlow()
 
+    // HOME-60：配置读取失败与「确实没有配置」分开，界面据此提示重试，
+    // 不再把读取失败误报成无可用配置。
+    private val _profilesLoadError = MutableStateFlow<String?>(null)
+    val profilesLoadError: StateFlow<String?> = _profilesLoadError.asStateFlow()
+
     val hasEnabledProfile: StateFlow<Boolean> = profiles.map { list -> list.any { it.active } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val runtimeSnapshot = proxyFacade.runtimeSnapshot
@@ -171,7 +176,21 @@ class HomeViewModel(
     private val _exitIpLoading = MutableStateFlow(false)
     val exitIpLoading: StateFlow<Boolean> = _exitIpLoading.asStateFlow()
 
+    // HOME-01：最近一次探测是否失败。失败时保留上次成功值展示，
+    // 但界面必须标明「刷新失败，显示上次结果」，与从未探测/探测成功区分。
+    private val _exitIpRefreshFailed = MutableStateFlow(false)
+    val exitIpRefreshFailed: StateFlow<Boolean> = _exitIpRefreshFailed.asStateFlow()
+
     private var exitIpJob: Job? = null
+
+    // HOME-02：在途探测的连接引用。fetch 是阻塞读，cancel 协程停不掉它，
+    // 取代/作废探测时主动 disconnect 才能真正中断旧探测。
+    @Volatile
+    private var exitIpConnection: java.net.HttpURLConnection? = null
+
+    // HP-6：出口 IP 探测代次。fetch 是阻塞式 HttpURLConnection，cancel 停不掉
+    // 在途读；只认最新代次的回写，旧节点/旧刷新的结果不覆盖新结果。
+    private var exitIpGeneration = 0
     private var reconcileJob: Job? = null
     private var lastReconcileTime = 0L
 
@@ -185,7 +204,8 @@ class HomeViewModel(
 
     val selectedServerPing: StateFlow<Int?> =
         mainProxyNode
-            .map { node -> node?.delay?.takeIf { delay -> delay > 0 } }
+            // HP-22：65535 是测速失败哨兵，不是延迟，只认 1..5000。
+            .map { node -> node?.delay?.takeIf { delay -> delay in 1..5_000 } }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     init {
@@ -209,8 +229,8 @@ class HomeViewModel(
                     return@collect
                 }
                 if (controlState.value == HomeProxyControlState.Running) {
-                    exitIpJob?.cancel()
-                    refreshExitIp()
+                    // 节点已换：旧 IP 是上一个节点的，先清掉再探，探失败也不留假数。
+                    refreshExitIp(clearStale = true)
                 }
             }
         }
@@ -219,6 +239,15 @@ class HomeViewModel(
     fun refreshProfiles() {
         viewModelScope.launch {
             val snapshot = profileUseCase.queryProfiles()
+            if (snapshot.error != null) {
+                // HOME-60：读取失败不覆盖已有列表、不冒充「无配置」，
+                // 错误上屏且留状态供启动入口区分提示。
+                _profilesLoadError.value = snapshot.error
+                _profilesLoaded.value = true
+                showError("读取配置失败：${snapshot.error}，请重试")
+                return@launch
+            }
+            _profilesLoadError.value = null
             _profiles.value = snapshot.profiles
             _recommendedProfile.value = snapshot.recommendedProfile
             _profilesLoaded.value = snapshot.loaded
@@ -235,8 +264,26 @@ class HomeViewModel(
 
     private fun observeProfileChanges() {
         viewModelScope.launch {
+            // A-05: key on the displayed fields, not just uuid — an
+            // auto-update of the same profile changes expire/usage in
+            // place and the home card must refresh too. distinctUntilChanged
+            // on this tuple keeps it to actual changes, no high-frequency
+            // recomposition (source/ageSecretKey deliberately excluded).
             proxyFacade.currentProfile
-                .map { it?.uuid }
+                .map { profile ->
+                    profile?.let {
+                        listOf<Any?>(
+                            it.uuid,
+                            it.name,
+                            it.active,
+                            it.upload,
+                            it.download,
+                            it.total,
+                            it.expire,
+                            it.updatedAt,
+                        )
+                    }
+                }
                 .distinctUntilChanged()
                 .collect { refreshProfiles() }
         }
@@ -291,39 +338,74 @@ class HomeViewModel(
         }
     }
 
-    fun refreshExitIp() {
+    fun refreshExitIp(force: Boolean = false, clearStale: Boolean = false) {
         if (controlState.value != HomeProxyControlState.Running) {
+            // 未运行：作废在途探测，防止它在重新连上后把旧结果写回来。
+            exitIpGeneration++
+            cancelExitIpProbe()
             _exitIpInfo.value = null
             _exitIpLoading.value = false
+            _exitIpRefreshFailed.value = false
             return
         }
-        if (exitIpJob?.isActive == true) return
+        // 自动触发（连上/进首页）不打断在途探测；手动刷新与节点变化
+        // 取代旧探测，不被吞掉，旧结果因代次不符被丢弃。
+        if (!force && !clearStale && exitIpJob?.isActive == true) return
+        val generation = ++exitIpGeneration
+        cancelExitIpProbe()
+        if (clearStale) _exitIpInfo.value = null
+        _exitIpRefreshFailed.value = false
         exitIpJob = viewModelScope.launch {
             _exitIpLoading.value = true
             try {
                 val info = withContext(Dispatchers.IO) { fetchExitIpInfo() }
-                if (controlState.value == HomeProxyControlState.Running) {
-                    _exitIpInfo.value = info
+                if (
+                    generation == exitIpGeneration &&
+                        controlState.value == HomeProxyControlState.Running
+                ) {
+                    if (info != null) {
+                        _exitIpInfo.value = info
+                        _exitIpRefreshFailed.value = false
+                    } else {
+                        // HOME-01：探测失败保留上次成功值，但置失败标记，
+                        // 界面标明是旧值，不与探测成功/从未探测混同。
+                        _exitIpRefreshFailed.value = true
+                    }
                 }
+            } catch (error: CancellationException) {
+                throw error
             } finally {
-                _exitIpLoading.value = false
+                // 只有最新代次能关 loading，旧 job 的 finally 不误关新探测的状态。
+                if (generation == exitIpGeneration) {
+                    _exitIpLoading.value = false
+                }
             }
         }
     }
 
+    // HOME-02：cancel 协程 + disconnect 在途连接，阻塞读一并中断。
+    private fun cancelExitIpProbe() {
+        exitIpJob?.cancel()
+        exitIpConnection?.disconnect()
+        exitIpConnection = null
+    }
+
+    // HOME-03：本机直连 ip-api.com 探测，核心未向首页暴露本地代理端口，
+    // 无法强制经代理出站；界面已标注口径（被分流排除时可能为直连 IP）。
     private fun fetchExitIpInfo(): ExitIpInfo? {
-        return runCatching {
+        return try {
             val conn = java.net.URL("https://ip-api.com/json/?fields=status,query,country,countryCode,regionName,isp,as")
                 .openConnection() as java.net.HttpURLConnection
+            exitIpConnection = conn
             conn.connectTimeout = 4_000
             conn.readTimeout = 4_000
             try {
-                if (conn.responseCode !in 200..299) return@runCatching null
+                if (conn.responseCode !in 200..299) return null
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 val obj = org.json.JSONObject(body)
-                if (obj.optString("status") != "success") return@runCatching null
+                if (obj.optString("status") != "success") return null
                 val ip = obj.optString("query").trim()
-                if (ip.isBlank()) return@runCatching null
+                if (ip.isBlank()) return null
                 val country = obj.optString("country").trim()
                 val region = obj.optString("regionName").trim()
                 val code = obj.optString("countryCode").trim().ifBlank { null }
@@ -339,52 +421,148 @@ class HomeViewModel(
                 ExitIpInfo(ip = ip, regionLabel = label, countryCode = code, isp = ispLabel)
             } finally {
                 conn.disconnect()
+                if (exitIpConnection === conn) exitIpConnection = null
             }
-        }.getOrNull()
+        } catch (error: CancellationException) {
+            // HOME-02：取消不吞，旧探测不能把取消当失败结果回写。
+            throw error
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun clearExitIp() {
-        exitIpJob?.cancel()
+        exitIpGeneration++
+        cancelExitIpProbe()
         _exitIpInfo.value = null
         _exitIpLoading.value = false
+        _exitIpRefreshFailed.value = false
     }
 
+    private val _primaryDelayTesting = MutableStateFlow(false)
+    val primaryDelayTesting: StateFlow<Boolean> = _primaryDelayTesting.asStateFlow()
+
+    /**
+     * HP-12：测速对象就是延迟卡显示的 resolvedPrimaryNode 本人。
+     * 旧实现测名为 Proxy 的组（或第一个 Selector 组）的 now，
+     * 主节点经链式组/URLTest 解析时测的是别的节点，数字纹丝不动。
+     * testing 状态上屏防连点，失败明确报错不只写日志。
+     */
     fun testPrimaryNodeDelay() {
-        if (controlState.value != HomeProxyControlState.Running) return
+        if (controlState.value != HomeProxyControlState.Running) {
+            showError("连接后才能测速")
+            return
+        }
+        if (_primaryDelayTesting.value) return
+        val targetName = mainProxyNode.value?.name?.takeIf { it.isNotBlank() }
+        if (targetName == null) {
+            showError("当前没有可测速的节点")
+            return
+        }
+        // 找包含该真实节点的组：优先当前选中就是它的组（链式组/自动组解析后
+        // 叶子挂在所属组里），否则第一个包含它的组。
+        val groups = proxyGroups.value
+        val containing = groups.filter { group ->
+            group.proxies.any { it.name == targetName && !it.isGroup }
+        }
+        val group = containing.firstOrNull { it.now == targetName }
+            ?: containing.firstOrNull()
+        if (group == null) {
+            showError("节点「$targetName」不在当前策略组里，刷新后再试")
+            return
+        }
+        _primaryDelayTesting.value = true
         viewModelScope.launch {
-            runCatching {
-                val primaryGroup = proxyGroups.value.firstOrNull {
-                    it.name.equals("Proxy", ignoreCase = true)
-                } ?: proxyGroups.value.firstOrNull {
-                    it.type.equals("Selector", ignoreCase = true)
-                } ?: return@runCatching
-                val selected = primaryGroup.now.takeIf { it.isNotBlank() }
-                if (selected != null) {
-                    proxyFacade.healthCheckProxy(primaryGroup.name, selected)
-                } else {
-                    proxyFacade.healthCheck(primaryGroup.name)
+            try {
+                val delay = proxyFacade.healthCheckProxy(group.name, targetName)
+                proxyFacade.refreshProxyGroup(group.name)
+                if (delay !in 1..5_000) {
+                    showError("测速失败：「$targetName」无响应")
                 }
-                proxyFacade.refreshProxyGroup(primaryGroup.name)
-            }.onFailure { error ->
-                if (error is CancellationException) throw error
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
                 Timber.w(error, "Failed to test primary node delay")
+                showError("测速失败：${error.message ?: "未知错误"}")
+            } finally {
+                _primaryDelayTesting.value = false
             }
         }
     }
 
-    fun selectProxyNode(groupName: String, proxyName: String) {
-        if (controlState.value != HomeProxyControlState.Running) return
+    /**
+     * 首页策略组快捷选节点。返回是否已受理：未运行/组不存在/组类型不支持手动选
+     * 时明确报错并返回 false，调用方据此不关弹窗，避免假成功。
+     * URLTest/Fallback 与代理页一致走 forceSelect（再点已固定节点=取消固定），
+     * 不能走 selectProxy（内核会拒绝/忽略，旧实现静默失败）。
+     */
+    fun selectProxyNode(
+        groupName: String,
+        proxyName: String,
+        onResult: (Boolean) -> Unit = {},
+    ): Boolean {
+        if (controlState.value != HomeProxyControlState.Running) {
+            showError(FlyTxt.Proxy.Selection.RequireRunning)
+            onResult(false)
+            return false
+        }
+        val group = proxyGroups.value.firstOrNull { it.name == groupName }
+        if (group == null) {
+            showError("策略组「$groupName」已不存在，刷新后再试")
+            onResult(false)
+            return false
+        }
+        // HOME-12：组类型有 select/url-test 等别名拼写，先归一再判定，
+        // 否则别名组被误报不支持手动选。
+        val canonicalType = Proxy.Type.canonicalGroupType(group.type)
+        val force =
+            canonicalType == Proxy.Type.URLTest || canonicalType == Proxy.Type.Fallback
+        if (!force && canonicalType != Proxy.Type.Selector) {
+            showError("「$groupName」是 ${group.type} 组，不支持手动选节点")
+            onResult(false)
+            return false
+        }
+        val target = if (force && proxyName == group.fixed) "" else proxyName
         viewModelScope.launch {
             runCatching {
-                val ok = proxyFacade.selectProxy(groupName, proxyName)
+                if (force && target.isNotBlank()) {
+                    // 与代理页一致：未测速/测速失败的节点先测活，
+                    // 否则内核存活判定会忽略强制选择。
+                    val delay = group.proxies.firstOrNull { it.name == target }?.delay
+                    if (delay == null || delay !in 1..5000) {
+                        runCatching { proxyFacade.healthCheckProxy(groupName, target) }
+                            .onFailure { error ->
+                                if (error is CancellationException) throw error
+                            }
+                    }
+                }
+                val ok =
+                    if (force) {
+                        proxyFacade.forceSelectProxy(groupName, target)
+                    } else {
+                        proxyFacade.selectProxy(groupName, target)
+                    }
                 if (ok) {
                     proxyFacade.refreshProxyGroup(groupName)
+                    showMessage(
+                        FlyTxt.Proxy.Selection.Switched.format(
+                            target.ifBlank { FlyTxt.Proxy.Mode.Direct }
+                        )
+                    )
+                } else {
+                    showError(FlyTxt.Proxy.Selection.Failed)
                 }
+                // HOME-12：异步结果出来才回调，调用方据此关窗，
+                // 不再点完立即关窗假装已切换。
+                onResult(ok)
             }.onFailure { error ->
                 if (error is CancellationException) throw error
                 Timber.w(error, "Failed to select node $proxyName in $groupName")
+                showError(FlyTxt.Proxy.Selection.Error.format(error.message))
+                onResult(false)
             }
         }
+        return true
     }
 
     fun refreshRunMode() {
@@ -454,6 +632,12 @@ class HomeViewModel(
     }
 
     fun switchTunnelMode(mode: TunnelState.Mode) {
+        // HP-11：未运行时出站模式切换不生效，明确提示不静默吞掉
+        // （界面侧同时禁用分段控件，视觉与行为一致）。
+        if (controlState.value != HomeProxyControlState.Running) {
+            showError("连接后才能切换出站模式")
+            return
+        }
         viewModelScope.launch {
             lifecycleUseCase.switchTunnelMode(
                 mode = mode,
@@ -515,8 +699,11 @@ class HomeViewModel(
     // Fault barrier: any stop failure is surfaced as UI error state (CE rethrown).
     @Suppress("TooGenericExceptionCaught")
     suspend fun stopProxy() {
+        // HOME-62：启动中（Connecting）也允许停止，控制器会取消/等待
+        // 启动协程后再停，不会停完又自己开。
         if (
-            !controlState.value.canInteract || controlState.value != HomeProxyControlState.Running
+            controlState.value != HomeProxyControlState.Running &&
+                controlState.value != HomeProxyControlState.Connecting
         ) {
             return
         }

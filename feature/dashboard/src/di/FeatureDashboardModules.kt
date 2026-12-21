@@ -36,13 +36,15 @@ import org.koin.dsl.module
 
 val featureDashboardDomainModule = module {
     single { ConnectionPollingUseCase(get(), get()) }
-    single { RuleToggleUseCase(get()) }
+    // HOME-31: 注入 ConnectionRepository 做 queryRules 运行门控。
+    single { RuleToggleUseCase(get(), get()) }
 }
 
 val featureDashboardViewModelModule = module {
     viewModel { ConnectionViewModel(get<ConnectionRepository>(), get(), get()) }
     viewModel { TrafficStatisticsViewModel(get()) }
-    viewModel { CustomRoutingViewModel(get(), get(), get()) }
+    // HOME-38: 页面 VM 不再注入 CustomRoutingInitializer，进页面只读加载。
+    viewModel { CustomRoutingViewModel(get(), get()) }
     viewModel { RulesViewModel(get()) }
     single<CustomRoutingInitializer> { CustomRoutingBootstrapper(get<OverrideConfigRepository>()) }
 }

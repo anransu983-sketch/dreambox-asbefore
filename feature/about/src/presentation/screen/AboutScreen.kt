@@ -134,14 +134,10 @@ fun AboutScreen(navigator: Navigator, appIconResId: Int) {
     LaunchedEffect(updateUiState.candidate) {
         updateUiState.candidate?.let {
             Timber.i("AboutScreen received update candidate: tag=%s version=%s", it.tag, it.versionName)
-            dialogCandidate = it
         }
-    }
-    // Close dialog when download finishes (isDownloading transitions from true to false)
-    var wasDownloading by remember { mutableStateOf(false) }
-    LaunchedEffect(downloadProgress.isDownloading) {
-        if (wasDownloading && !downloadProgress.isDownloading) { dialogCandidate = null }
-        wasDownloading = downloadProgress.isDownloading
+        // HOME-53：弹窗跟随候选状态。下载成功 VM 清候选→关弹窗；
+        // 失败/取消保留候选→弹窗留着可直接重试（旧实现一律关弹窗且不重弹）。
+        dialogCandidate = updateUiState.candidate
     }
 
     Scaffold(topBar = { TopBar(title = FlyTxt.About.Title, scrollBehavior = scrollBehavior, navigationIconPadding = 0.dp, navigationIcon = { NavigationBackIcon(navigator = navigator) }, actions = { ModuleHelpAction("about") }) }) {
@@ -167,7 +163,7 @@ fun AboutScreen(navigator: Navigator, appIconResId: Int) {
                     Spacer(modifier = Modifier.height(UiDp.dp8))
                     Text(text = "${BuildConfigHolder.versionName} ($coreVersion)", style = MiuixTheme.textStyles.body1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                     Spacer(modifier = Modifier.height(UiDp.dp4))
-                    Text(text = "UI Build: ${BuildConfigHolder.uiBuildId.ifBlank { "000000000000-000000" }}", style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    Text(text = "UI Build: ${BuildConfigHolder.uiBuildId.takeIf { it.isNotBlank() && !it.startsWith("000000000000") } ?: "未知（本地构建未注入）"}", style = MiuixTheme.textStyles.footnote1, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                     Spacer(modifier = Modifier.height(UiDp.dp32))
                 }
             }
@@ -277,7 +273,10 @@ private fun AboutLinkItem(
 private fun UpdateCandidateDialog(candidate: UpdateCandidate?, downloadProgressFlow: StateFlow<UpdateDownloadProgress>, onDismiss: () -> Unit, onDownload: (UpdateCandidate, UpdateManifestPackage?) -> Unit, onCancelDownload: () -> Unit) {
     if (candidate == null) return
     // 直接按本机 ABI 自动匹配安装包，不再让用户选择
-    val autoPackage = remember(candidate) { candidate.selectablePackages().firstOrNull() }
+    val dialogContext = LocalContext.current
+    val autoPackage = remember(candidate) {
+        candidate.selectablePackages(dialogContext.packageName).firstOrNull()
+    }
     val releaseNotes = candidate.releaseNotes.ifBlank { FlyTxt.Component.Update.Message.Available }
     val message = buildString {
         appendLine("${FlyTxt.Component.Update.Message.CurrentVersion}: ${BuildConfigHolder.versionName}")
@@ -335,19 +334,49 @@ private fun UpdateCandidateDialog(candidate: UpdateCandidate?, downloadProgressF
     }
 }
 
-private fun UpdateCandidate.selectablePackages(): List<UpdateManifestPackage> {
-    val available = manifest.packages.filter {
-        it.downloadUrl.isNotBlank() &&
-            !it.fileName.contains("standalone", ignoreCase = true)
-    }
+/**
+ * HOME-46：与管理器一致的选包口径——看全部 SUPPORTED_ABIS（按本机
+ * 优先顺序）、做 variant 评分、兼容池为空直接返回空（不再回退
+ * “全部资产”把 x86 包/错变体包送进安装器），最后按构建时间戳倒序。
+ * 管理器下载前还会再做 ABI 兼容校验，双重保护。
+ */
+private fun UpdateCandidate.selectablePackages(packageName: String): List<UpdateManifestPackage> {
+    val available = manifest.packages.filter { it.downloadUrl.isNotBlank() }
     if (available.isEmpty()) return emptyList()
-    val primaryAbi = Build.SUPPORTED_ABIS?.firstOrNull().orEmpty()
-    val exactMatches = if (primaryAbi.isNotBlank()) { available.filter { it.abi.equals(primaryAbi, ignoreCase = true) } } else { emptyList() }
-    val universalMatches = available.filter { it.isUniversal || it.abi.equals("universal", ignoreCase = true) }
-    val compatible = (exactMatches + universalMatches).distinctBy { it.fileName.ifBlank { it.downloadUrl } }
-    val pool = if (compatible.isNotEmpty()) compatible else available.distinctBy { it.fileName.ifBlank { it.downloadUrl } }
-    // Release 里堆了大量历史包，GitHub API 按上传顺序（旧在前）返回，必须按构建时间戳倒序，否则永远选中旧包
-    return pool.sortedByDescending { BUILD_STAMP_REGEX.find(it.fileName)?.groupValues?.getOrNull(1).orEmpty() }
+    val supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+    fun abiRank(pkg: UpdateManifestPackage): Int {
+        val index = supportedAbis.indexOfFirst { it.equals(pkg.abi, ignoreCase = true) }
+        return when {
+            index >= 0 -> index
+            pkg.isUniversal || pkg.abi.equals("universal", ignoreCase = true) ->
+                supportedAbis.size
+            else -> Int.MAX_VALUE
+        }
+    }
+    val compatible = available.filter { abiRank(it) != Int.MAX_VALUE }
+    if (compatible.isEmpty()) return emptyList()
+    val localExtension = "extension" in packageName.lowercase()
+    val localStandalone = "standalone" in packageName.lowercase()
+    fun variantScore(pkg: UpdateManifestPackage): Int {
+        val lower = pkg.fileName.lowercase()
+        val isExtension = "extension" in lower
+        val isStandalone = "standalone" in lower
+        var score = 0
+        if (isExtension == localExtension) score += 6
+        if (isStandalone == localStandalone) score += 4
+        if (!localExtension && !isExtension) score += 2
+        if (!localStandalone && !isStandalone) score += 1
+        return score
+    }
+    return compatible
+        .distinctBy { it.fileName.ifBlank { it.downloadUrl } }
+        .sortedWith(
+            compareBy<UpdateManifestPackage> { abiRank(it) }
+                .thenByDescending { variantScore(it) }
+                .thenByDescending {
+                    BUILD_STAMP_REGEX.find(it.fileName)?.groupValues?.getOrNull(1).orEmpty()
+                },
+        )
 }
 
 private val BUILD_STAMP_REGEX = Regex("([0-9]{12})-[0-9a-fA-F]{5,8}\\.apk$")

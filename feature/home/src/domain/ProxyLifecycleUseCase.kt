@@ -47,6 +47,8 @@ class ProxyLifecycleUseCase(
         onSuccess: () -> Unit = {},
         onError: (String) -> Unit = {},
     ) {
+        var previousMode: com.suanran.dreambox.core.model.tunnel.RunMode? = null
+        var persisted = false
         try {
             if (networkSettingsStore.runMode.value == mode) return
             if (
@@ -68,7 +70,9 @@ class ProxyLifecycleUseCase(
                     return
                 }
             }
+            previousMode = networkSettingsStore.runMode.value
             networkSettingsStore.runMode.set(mode)
+            persisted = true
             if (isRunning) {
                 withContext(Dispatchers.IO) {
                     AutoStartSessionGate.clearManualPaused()
@@ -79,7 +83,21 @@ class ProxyLifecycleUseCase(
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             Timber.e(error, "Failed to switch proxy mode")
-            onError(error.message ?: "Unknown error")
+            // HOME-61：先持久化后重启，重启失败时回滚持久化的模式，
+            // 避免界面显示新模式、运行的却是旧模式。
+            val prevMode = previousMode
+            val rollbackNote = if (persisted && prevMode != null) {
+                runCatching { networkSettingsStore.runMode.set(prevMode) }.fold(
+                    onSuccess = { "，已回滚到原模式" },
+                    onFailure = { rollbackError ->
+                        Timber.e(rollbackError, "Failed to roll back run mode")
+                        "，且回滚原模式失败"
+                    },
+                )
+            } else {
+                ""
+            }
+            onError((error.message ?: "Unknown error") + rollbackNote)
         }
     }
 
@@ -92,7 +110,11 @@ class ProxyLifecycleUseCase(
     ) {
         try {
             if (currentMode == mode) return
-            if (!isRunning) return
+            // HOME-11/61：未运行时不静默吞掉，明确报错（界面侧已禁用）。
+            if (!isRunning) {
+                onError("连接后才能切换出站模式")
+                return
+            }
             val switched = withContext(Dispatchers.IO) { proxyFacade.patchTunnelMode(mode) }
             if (!switched) onError("patch tunnel mode failed")
         } catch (error: Exception) {

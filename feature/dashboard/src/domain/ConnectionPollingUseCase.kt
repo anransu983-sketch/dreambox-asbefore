@@ -21,17 +21,16 @@
 
 package com.suanran.dreambox.feature.dashboard.domain
 
-import com.suanran.dreambox.core.bridge.Bridge
 import com.suanran.dreambox.core.contract.AppIdentityReader
 import com.suanran.dreambox.core.contract.ConnectionRepository
 import com.suanran.dreambox.core.model.ConnectionInfo
 import com.suanran.dreambox.core.model.ConnectionOverviewSnapshot
 import com.suanran.dreambox.core.model.ConnectionSnapshot
-import com.suanran.dreambox.core.util.ConnectionHistoryManager
 import com.suanran.dreambox.core.util.ProxyChainResolver
 import com.suanran.dreambox.core.util.format.formatBytes
 import com.suanran.dreambox.core.util.format.formatSpeed
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Encapsulates connection polling strategy, snapshot merging, speed computation,
@@ -50,7 +49,6 @@ class ConnectionPollingUseCase(
     }
 
     // ── Snapshot caching state ────────────────────────────────────────────────
-    private var lastConnectionGeneration = 0L
     private val connectionDetailsById = LinkedHashMap<String, ConnectionInfo>()
     private var needsFullSnapshot = true
 
@@ -58,7 +56,6 @@ class ConnectionPollingUseCase(
     fun resetCache() {
         connectionDetailsById.clear()
         needsFullSnapshot = true
-        lastConnectionGeneration = 0L
     }
 
     /** Mark that a full snapshot is needed on next poll. */
@@ -69,22 +66,23 @@ class ConnectionPollingUseCase(
     // ── Polling strategy ──────────────────────────────────────────────────────
 
     /**
-     * Query the next connection snapshot using a smart polling strategy:
+     * Query the next connection snapshot:
      * - Full snapshot on first poll or after reset
-     * - Incremental overview merge when connections joined/left (generation change)
-     * - Reuse cached snapshot when no structural change
+     * - Otherwise always fetch the lightweight overview and merge its fresh
+     *   per-connection byte counts into the cached details.
+     *
+     * HOME-13: the previous generation short-circuit returned the stale
+     * snapshot whenever no connection had joined/left, freezing byte counts
+     * (and therefore speeds) for long-lived connections. The overview is the
+     * cheap query, so there is no reason to skip it; a failed overview query
+     * now propagates to the caller instead of masquerading as "no change".
+     * [currentSnapshot] is kept for signature compatibility but no longer
+     * reused as a fallback.
      */
     suspend fun queryPollingSnapshot(currentSnapshot: ConnectionSnapshot?): ConnectionSnapshot {
         if (needsFullSnapshot) {
             return queryAndCacheFullSnapshot()
         }
-
-        val generation = runCatching { Bridge.nativeQueryConnectionGeneration() }.getOrDefault(0L)
-        if (generation == lastConnectionGeneration) {
-            return currentSnapshot ?: return queryAndCacheFullSnapshot()
-        }
-        lastConnectionGeneration = generation
-
         val overview = connectionRepository.queryConnectionsOverview()
         return mergeOverviewSnapshot(overview) ?: queryAndCacheFullSnapshot()
     }
@@ -97,17 +95,31 @@ class ConnectionPollingUseCase(
         else -> POLL_INTERVAL_SLOW_MS
     }
 
-    /** Compute per-connection speed deltas between current and previous snapshots. */
+    /**
+     * Compute per-connection speeds (bytes/second) between two snapshots.
+     *
+     * HOME-14: the raw byte delta must be divided by the actual elapsed time
+     * between the two successful polls — the poll interval adapts (1s/2s/5s)
+     * and excludes query time, so treating the delta itself as "per second"
+     * inflated speeds by 2–5x. [elapsedMs] <= 0 (first poll after start /
+     * resume, or no previous snapshot) yields 0 rather than a fabricated rate.
+     */
     fun computeSpeedDeltas(
         currentConnections: List<ConnectionInfo>,
         previousConnections: List<ConnectionInfo>,
+        elapsedMs: Long,
     ): Map<String, Pair<Long, Long>> {
+        if (elapsedMs <= 0L || previousConnections.isEmpty()) {
+            return currentConnections.associate { it.id to Pair(0L, 0L) }
+        }
         val prevMap = previousConnections.associateBy { it.id }
+        fun perSecond(delta: Long): Long =
+            if (delta <= 0L) 0L else delta * 1_000L / elapsedMs
         return currentConnections.associate { conn ->
             val prev = prevMap[conn.id]
             conn.id to Pair(
-                (conn.upload - (prev?.upload ?: conn.upload)).coerceAtLeast(0L),
-                (conn.download - (prev?.download ?: conn.download)).coerceAtLeast(0L),
+                perSecond(conn.upload - (prev?.upload ?: conn.upload)),
+                perSecond(conn.download - (prev?.download ?: conn.download)),
             )
         }
     }
@@ -130,7 +142,7 @@ class ConnectionPollingUseCase(
             val query = searchQuery.lowercase()
             connections.filter { conn ->
                 val host = connectionDisplayTarget(conn).lowercase()
-                val process = conn.metadata["process"]?.jsonPrimitive?.content?.lowercase() ?: ""
+                val process = conn.metadata.stringField("process").lowercase()
                 val chains = conn.chains.joinToString(" ").lowercase()
                 val rule = conn.rule.lowercase()
                 host.contains(query) || process.contains(query) || chains.contains(query) || rule.contains(query)
@@ -146,9 +158,10 @@ class ConnectionPollingUseCase(
 
         return sorted.map { conn ->
             val metadata = conn.metadata
-            val type = metadata["type"]?.jsonPrimitive?.content.orEmpty()
-            val network = metadata["network"]?.jsonPrimitive?.content.orEmpty().ifEmpty { "TCP" }
-            val processName = metadata["process"]?.jsonPrimitive?.content.orEmpty()
+            val type = metadata.stringField("type")
+            // HOME-20: missing network type is unknown, not implicitly TCP.
+            val network = metadata.stringField("network").ifEmpty { "未知" }
+            val processName = metadata.stringField("process")
             val speeds = if (showSpeeds) connectionSpeeds[conn.id] else null
             val chainParts = ProxyChainResolver.buildRuleChain(rule = conn.rule, chain = conn.chains)
             ConnectionCardData(
@@ -221,20 +234,30 @@ data class ConnectionCardData(
 
 // ── Shared formatting utilities ──────────────────────────────────────────────
 
+/** Metadata values are expected to be primitives; anything else reads as empty instead of throwing. */
+private fun JsonObject.stringField(key: String): String =
+    (get(key) as? JsonPrimitive)?.content.orEmpty()
+
+private fun hostPortText(host: String, port: String): String = when {
+    host.isBlank() -> ""
+    port.isBlank() -> host
+    // Bracket IPv6 literals so host/port boundary stays readable.
+    host.contains(':') && !host.startsWith("[") -> "[$host]:$port"
+    else -> "$host:$port"
+}
+
 private fun connectionDisplayTarget(connection: ConnectionInfo): String {
     val metadata = connection.metadata
-    val host = metadata["host"]?.jsonPrimitive?.content.orEmpty()
-    val destinationIp = metadata["destinationIP"]?.jsonPrimitive?.content.orEmpty()
-    val destinationPort = metadata["destinationPort"]?.jsonPrimitive?.content.orEmpty()
-    val sourceIp = metadata["sourceIP"]?.jsonPrimitive?.content.orEmpty()
-    val sourcePort = metadata["sourcePort"]?.jsonPrimitive?.content.orEmpty()
+    val host = metadata.stringField("host")
+    val destinationIp = metadata.stringField("destinationIP")
+    val destinationPort = metadata.stringField("destinationPort")
+    val sourceIp = metadata.stringField("sourceIP")
+    val sourcePort = metadata.stringField("sourcePort")
     return when {
-        host.isNotBlank() && destinationPort.isNotBlank() -> "$host:$destinationPort"
-        host.isNotBlank() -> host
-        destinationIp.isNotBlank() && destinationPort.isNotBlank() -> "$destinationIp:$destinationPort"
-        destinationIp.isNotBlank() -> destinationIp
-        sourceIp.isNotBlank() && sourcePort.isNotBlank() -> "$sourceIp:$sourcePort"
-        else -> sourceIp
+        host.isNotBlank() -> hostPortText(host, destinationPort)
+        destinationIp.isNotBlank() -> hostPortText(destinationIp, destinationPort)
+        sourceIp.isNotBlank() -> hostPortText(sourceIp, sourcePort)
+        else -> ""
     }
 }
 
@@ -245,6 +268,9 @@ private fun formatRelativeTime(start: String): String {
         val now = java.time.Instant.now()
         val duration = java.time.Duration.between(startTime, now)
         val seconds = duration.seconds
+        // HOME-20: a start time in the future (clock skew) must not render
+        // as negative seconds.
+        if (seconds < 0L) return if (seconds > -60L) "刚刚" else ""
         val minutes = seconds / 60
         val hours = minutes / 60
         val days = hours / 24

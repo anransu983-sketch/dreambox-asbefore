@@ -37,7 +37,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -55,9 +57,11 @@ import com.suanran.dreambox.feature.dashboard.presentation.viewmodel.ConnectionV
 import com.suanran.dreambox.locale.FlyTxt
 import com.suanran.dreambox.presentation.component.dialog.AppActionBottomSheet
 import com.suanran.dreambox.presentation.theme.AppTheme
+import com.suanran.dreambox.presentation.util.toast
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
 import org.koin.androidx.compose.koinViewModel
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -77,8 +81,18 @@ fun ConnectionDetailSheet(
 ) {
     val spacing = AppTheme.spacing
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     var isInterrupting by remember(connectionInfo?.id, show) { mutableStateOf(false) }
-    val detailState = remember(connectionInfo) { connectionInfo?.toDetailState() }
+    // HOME-16: tick once a second while open so the duration keeps moving
+    // even when byte counts (and therefore the snapshot object) don't change.
+    var tick by remember(show) { mutableLongStateOf(0L) }
+    LaunchedEffect(show) {
+        while (show) {
+            delay(1_000L)
+            tick++
+        }
+    }
+    val detailState = remember(connectionInfo, tick) { connectionInfo?.toDetailState() }
 
     AppActionBottomSheet(
         show = show,
@@ -121,6 +135,9 @@ fun ConnectionDetailSheet(
                                     isInterrupting = false
                                     if (closed) {
                                         onDismiss()
+                                    } else {
+                                        // HOME-15: interrupt failure is not silent.
+                                        context.toast("打断连接失败，连接可能已结束或核心未运行")
                                     }
                                 }
                             },
@@ -354,13 +371,18 @@ private fun InfoRow(
     }
 }
 
+/**
+ * HOME-20: missing/unparseable/future start times are "未知", not a
+ * fabricated 00:00:00 (or a negative duration).
+ */
 private fun calculateDuration(start: String): String {
-    if (start.isEmpty()) return "00:00:00"
+    if (start.isEmpty()) return "未知"
 
     return try {
         val startTime = java.time.OffsetDateTime.parse(start).toInstant()
         val now = java.time.Instant.now()
         val duration = java.time.Duration.between(startTime, now)
+        if (duration.isNegative) return "未知"
 
         val hours = duration.toHours()
         val minutes = duration.toMinutes() % 60
@@ -368,8 +390,17 @@ private fun calculateDuration(start: String): String {
 
         "%02d:%02d:%02d".format(hours, minutes, seconds)
     } catch (_: java.time.DateTimeException) {
-        "00:00:00"
+        "未知"
     }
+}
+
+/** HOME-20: render only the parts that exist; never a bare ":" or "ip:". */
+private fun formatAddress(ip: String, port: String): String = when {
+    ip.isNotEmpty() && port.isNotEmpty() ->
+        if (ip.contains(':') && !ip.startsWith("[")) "[$ip]:$port" else "$ip:$port"
+    ip.isNotEmpty() -> ip
+    port.isNotEmpty() -> "未知:$port"
+    else -> "未知"
 }
 
 private data class ConnectionDetailState(
@@ -384,7 +415,8 @@ private data class ConnectionDetailState(
 
 private fun ConnectionInfo.toDetailState(): ConnectionDetailState {
     val host = metadata.stringOrEmpty("host")
-    val network = metadata.stringOrEmpty("network").ifEmpty { "TCP" }
+    // HOME-20: missing network type is unknown, not implicitly TCP.
+    val network = metadata.stringOrEmpty("network").ifEmpty { "未知" }
     val process = metadata.stringOrEmpty("process")
     val destinationPort = metadata.stringOrEmpty("destinationPort")
     val sourceIP = metadata.stringOrEmpty("sourceIP")
@@ -393,10 +425,10 @@ private fun ConnectionInfo.toDetailState(): ConnectionDetailState {
 
     val displayHost =
         when {
-            host.isNotEmpty() && destinationPort.isNotEmpty() -> "$host:$destinationPort"
-            host.isNotEmpty() -> host
-            sourceIP.isNotEmpty() -> "$sourceIP:$sourcePort"
-            else -> ""
+            host.isNotEmpty() -> formatAddress(host, destinationPort)
+            destinationIP.isNotEmpty() -> formatAddress(destinationIP, destinationPort)
+            sourceIP.isNotEmpty() -> formatAddress(sourceIP, sourcePort)
+            else -> "未知目标"
         }
 
     return ConnectionDetailState(
@@ -404,12 +436,16 @@ private fun ConnectionInfo.toDetailState(): ConnectionDetailState {
         displayHost = displayHost,
         network = network,
         process = process,
-        sourceAddress = "$sourceIP:$sourcePort",
+        sourceAddress = formatAddress(sourceIP, sourcePort),
         destinationAddress =
-            destinationIP.takeIf(String::isNotEmpty)?.let { "$it:$destinationPort" }.orEmpty(),
-        duration = start.takeIf(String::isNotEmpty)?.let(::calculateDuration) ?: "00:00:00",
+            if (destinationIP.isEmpty() && destinationPort.isEmpty()) {
+                ""
+            } else {
+                formatAddress(destinationIP, destinationPort)
+            },
+        duration = calculateDuration(start),
     )
 }
 
 private fun JsonObject.stringOrEmpty(key: String): String =
-    get(key)?.jsonPrimitive?.content.orEmpty()
+    (get(key) as? JsonPrimitive)?.content.orEmpty()

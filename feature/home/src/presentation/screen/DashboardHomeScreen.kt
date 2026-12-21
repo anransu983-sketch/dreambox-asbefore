@@ -8,6 +8,15 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
 import com.suanran.dreambox.core.model.tunnel.TunnelState
 import com.suanran.dreambox.core.util.format.formatBytesForDisplay
@@ -116,7 +126,7 @@ private fun cardLabel(id: String): String = when (id) {
     "outbound_mode" -> "出站模式"
     "exit_latency" -> "出口 IP 与延迟"
     "realtime_speed" -> "实时速率与活动"
-    "traffic_share" -> "流量占比"
+    "traffic_share" -> "活跃连接流量占比"
     "policy_shortcuts" -> "策略组快捷"
     else -> id
 }
@@ -172,16 +182,18 @@ private fun rememberDashboardPalette(): DashboardPalette {
             gridLine = Color.White.copy(alpha = 0.07f),
         )
     } else {
+        // HP-32：浅色仪表盘跟随主题（背景/卡面/轨道/文字取主题色），
+        // 不再整套硬编码 #F5F5F7/白卡无视自定义主题。深色判定口径不变。
         DashboardPalette(
-            bg = Color(0xFFF5F5F7),
-            card = Color.White,
-            cardBorder = Color(0xFFEAEAEF),
-            segmentTrack = Color(0xFFEEEEF3),
-            segmentSelected = Color.White,
-            divider = Color(0xFFECECF1),
-            textPrimary = Color(0xFF18181B),
-            textSecondary = Color(0xFF52525B),
-            textMuted = Color(0xFF8E8E93),
+            bg = MiuixTheme.colorScheme.background,
+            card = MiuixTheme.colorScheme.surface,
+            cardBorder = MiuixTheme.colorScheme.outline.copy(alpha = 0.35f),
+            segmentTrack = MiuixTheme.colorScheme.surfaceVariant,
+            segmentSelected = MiuixTheme.colorScheme.surface,
+            divider = MiuixTheme.colorScheme.outline.copy(alpha = 0.3f),
+            textPrimary = MiuixTheme.colorScheme.onSurface,
+            textSecondary = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            textMuted = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.72f),
             amber = Color(0xFFF59E0B),
             amberSoftBg = Color(0xFFFEF3C7),
             amberSoftFg = Color(0xFFB45309),
@@ -194,8 +206,8 @@ private fun rememberDashboardPalette(): DashboardPalette {
             green = Color(0xFF10B981),
             greenSoftBg = Color(0xFFD1FAE5),
             greenSoftFg = Color(0xFF047857),
-            trackEmpty = Color(0xFFEEEEF3),
-            gridLine = Color(0xFFECECF1),
+            trackEmpty = MiuixTheme.colorScheme.surfaceVariant,
+            gridLine = MiuixTheme.colorScheme.outline.copy(alpha = 0.3f),
         )
     }
 }
@@ -210,6 +222,7 @@ fun DashboardHomeScreen(
     tunnelMode: TunnelState.Mode?,
     exitIpInfo: ExitIpInfo?,
     exitIpLoading: Boolean,
+    exitIpRefreshFailed: Boolean = false,
     aggregate: DashboardAggregateSnapshot,
     connectionCount: Int = 0,
     totalTrafficBytes: Long = 0L,
@@ -218,11 +231,14 @@ fun DashboardHomeScreen(
     onSelectTunnelMode: (TunnelState.Mode) -> Unit,
     onRefreshExitIp: () -> Unit,
     onTestPrimaryDelay: () -> Unit = {},
-    onSelectNode: (String, String) -> Unit = { _, _ -> },
+    // HOME-12：异步结果回调，成功才关弹窗；未受理/失败保持打开并已报错。
+    onSelectNode: (String, String, (Boolean) -> Unit) -> Unit = { _, _, result -> result(false) },
     onOpenConnections: () -> Unit = {},
     onOpenProxyTab: () -> Unit,
     onOpenTraffic: () -> Unit,
     onOpenDashboardPanel: (() -> Unit)?,
+    isRemoteController: Boolean = false,
+    isTestingDelay: Boolean = false,
 ) {
     val context = LocalContext.current
     val palette = rememberDashboardPalette()
@@ -294,7 +310,9 @@ fun DashboardHomeScreen(
                         )
                     }
                     HeaderPillBadge(
-                        label = "统计",
+                        // HP-23：与流量占比卡入口区分命名（药丸=流量统计页，
+                        // 卡片=占比详情，同去处但不再两个入口一个名字）。
+                        label = "流量统计",
                         bg = palette.pinkSoftBg,
                         fg = palette.pinkSoftFg,
                         onClick = onOpenTraffic,
@@ -310,16 +328,20 @@ fun DashboardHomeScreen(
                         palette = palette,
                         isRunning = isRunning,
                         isBusy = isBusy,
+                        controlState = controlState,
+                        isRemoteController = isRemoteController,
                         statusText = statusText,
                         activeNodeName = if (isRunning) activeNodeName else null,
-                        uptimeText = aggregate.uptimeHms,
+                        uptimeText = if (isRunning) aggregate.uptimeHms else null,
                         onToggle = onToggleConnection,
                     )
                 }
                 "outbound_mode" -> item("outbound_mode") {
                     OutboundModeCard(
                         palette = palette,
-                        currentMode = tunnelMode,
+                        // HOME-11：未运行时不残留高亮旧模式。
+                        currentMode = if (isRunning) tunnelMode else null,
+                        enabled = isRunning,
                         onSelect = onSelectTunnelMode,
                     )
                 }
@@ -329,7 +351,10 @@ fun DashboardHomeScreen(
                         isRunning = isRunning,
                         exitIpInfo = if (isRunning) exitIpInfo else null,
                         isLoading = exitIpLoading,
-                        latencyMs = aggregate.latencyMs,
+                        refreshFailed = exitIpRefreshFailed,
+                        // HOME-07：未运行不显示旧延迟（聚合快照可能滞后一拍）。
+                        latencyMs = if (isRunning) aggregate.latencyMs else null,
+                        isTestingDelay = isTestingDelay,
                         onRefresh = onRefreshExitIp,
                         onTestDelay = onTestPrimaryDelay,
                     )
@@ -350,14 +375,24 @@ fun DashboardHomeScreen(
                 "traffic_share" -> item("traffic_share") {
                     TrafficShareCard(
                         palette = palette,
-                        share = aggregate.trafficShare,
+                        // HOME-07：未运行清零占比，不留旧数据。
+                        share = if (isRunning) {
+                            aggregate.trafficShare
+                        } else {
+                            DashboardTrafficShare()
+                        },
                         onClick = onOpenTraffic,
                     )
                 }
                 "policy_shortcuts" -> item("policy_shortcuts") {
                     PolicyGroupShortcutsCard(
                         palette = palette,
-                        shortcuts = aggregate.shortcuts,
+                        // HOME-07：未运行不显示各组旧延迟。
+                        shortcuts = if (isRunning) {
+                            aggregate.shortcuts
+                        } else {
+                            aggregate.shortcuts.map { it.copy(delayMs = null) }
+                        },
                         onGroupClick = { groupName ->
                             val hasGroup = proxyGroups.any { it.name == groupName }
                             if (hasGroup) {
@@ -393,9 +428,12 @@ fun DashboardHomeScreen(
         QuickNodeSelectDialog(
             palette = palette,
             group = targetGroup,
+            isRunning = isRunning,
             onSelect = { nodeName ->
-                onSelectNode(targetGroup.name, nodeName)
-                quickSelectGroupName = null
+                // HOME-12：等异步切换结果，成功才关窗。
+                onSelectNode(targetGroup.name, nodeName) { ok ->
+                    if (ok) quickSelectGroupName = null
+                }
             },
             onOpenFullProxy = {
                 quickSelectGroupName = null
@@ -434,12 +472,15 @@ private fun HeaderPillBadge(
     fg: Color,
     onClick: () -> Unit,
 ) {
+    // HP-17/30：热区 ≥48dp（padding 入 clickable），带 Button 语义。
     Box(
         modifier = Modifier
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(50))
             .background(bg)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 6.dp),
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
@@ -455,6 +496,8 @@ private fun ConnectionCard(
     palette: DashboardPalette,
     isRunning: Boolean,
     isBusy: Boolean,
+    controlState: HomeProxyControlState,
+    isRemoteController: Boolean,
     statusText: String,
     activeNodeName: String?,
     uptimeText: String?,
@@ -492,6 +535,10 @@ private fun ConnectionCard(
                         color = palette.textPrimary,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.SemiBold,
+                        // HP-29：大字号下状态行不与运行时长 pill 挤压，状态先省略。
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     Box(
                         modifier = Modifier
@@ -511,8 +558,15 @@ private fun ConnectionCard(
                     }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
+                // HP-11：开关点不动时说明原因（远程/Lost），视觉与行为一致。
+                val toggleHint = when {
+                    isRemoteController -> "远程控制中，连接开关由远程端控制"
+                    controlState == HomeProxyControlState.Lost ->
+                        "连接已丢失，请检查远程控制器或重启应用后重试"
+                    else -> null
+                }
                 Text(
-                    text = activeNodeName?.takeIf { it.isNotBlank() } ?: "--",
+                    text = toggleHint ?: activeNodeName?.takeIf { it.isNotBlank() } ?: "--",
                     color = palette.textSecondary,
                     fontSize = 13.sp,
                     maxLines = 1,
@@ -522,7 +576,10 @@ private fun ConnectionCard(
 
             AmberToggleSwitch(
                 checked = isRunning,
-                enabled = !isBusy,
+                // HOME-62：启动中可点停，只有停止中禁用。
+                enabled = controlState != HomeProxyControlState.Disconnecting &&
+                    !isRemoteController &&
+                    controlState != HomeProxyControlState.Lost,
                 palette = palette,
                 onClick = onToggle,
             )
@@ -547,23 +604,38 @@ private fun AmberToggleSwitch(
         animationSpec = tween(220),
         label = "switchThumb",
     )
+    // HP-30：toggleable + Role.Switch 暴露开/关状态；外层 48dp 热区。
     Box(
         modifier = Modifier
-            .width(56.dp)
-            .height(32.dp)
-            .clip(RoundedCornerShape(50))
-            .background(trackColor)
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.CenterStart,
+            .heightIn(min = 48.dp)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = { onClick() },
+            )
+            .semantics { contentDescription = "代理连接开关" },
+        contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
-                .size(28.dp)
-                .shadow(2.dp, CircleShape)
-                .clip(CircleShape)
-                .background(Color.White),
-        )
+                .width(56.dp)
+                .height(32.dp)
+                .clip(RoundedCornerShape(50))
+                .background(
+                    if (enabled) trackColor else trackColor.copy(alpha = 0.45f),
+                ),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .size(28.dp)
+                    .shadow(2.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(Color.White),
+            )
+        }
     }
 }
 
@@ -571,6 +643,7 @@ private fun AmberToggleSwitch(
 private fun OutboundModeCard(
     palette: DashboardPalette,
     currentMode: TunnelState.Mode?,
+    enabled: Boolean,
     onSelect: (TunnelState.Mode) -> Unit,
 ) {
     val options = listOf(
@@ -586,12 +659,21 @@ private fun OutboundModeCard(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
             )
+            if (!enabled) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "连接后可切换出站模式",
+                    color = palette.textMuted,
+                    fontSize = 11.sp,
+                )
+            }
             Spacer(modifier = Modifier.height(10.dp))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
                     .background(palette.segmentTrack)
+                    .selectableGroup()
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -610,13 +692,23 @@ private fun OutboundModeCard(
                                     Modifier
                                 },
                             )
-                            .clickable { onSelect(mode) }
+                            // HP-11/30：未运行禁用且变淡；selectable 暴露选中语义。
+                            .heightIn(min = 48.dp)
+                            .selectable(
+                                selected = selected,
+                                enabled = enabled,
+                                role = Role.RadioButton,
+                            ) { onSelect(mode) }
                             .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = label,
-                            color = if (selected) palette.textPrimary else palette.textSecondary,
+                            color = when {
+                                !enabled -> palette.textMuted.copy(alpha = 0.6f)
+                                selected -> palette.textPrimary
+                                else -> palette.textSecondary
+                            },
                             fontSize = 13.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         )
@@ -633,7 +725,9 @@ private fun ExitIpLatencyCard(
     isRunning: Boolean,
     exitIpInfo: ExitIpInfo?,
     isLoading: Boolean,
+    refreshFailed: Boolean = false,
     latencyMs: Int?,
+    isTestingDelay: Boolean,
     onRefresh: () -> Unit,
     onTestDelay: () -> Unit,
 ) {
@@ -676,34 +770,65 @@ private fun ExitIpLatencyCard(
                     }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = when {
-                        !isRunning -> "--"
-                        isLoading && exitIpInfo == null -> "探测中..."
-                        exitIpInfo != null -> exitIpInfo.ip
-                        else -> "--"
-                    },
-                    style = MiuixTheme.textStyles.body1.copy(
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFeatureSettings = "tnum",
-                    ),
-                    color = palette.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                val subtitle = listOfNotNull(
-                    exitIpInfo?.regionLabel?.takeIf { it.isNotBlank() },
-                    exitIpInfo?.isp?.takeIf { it.isNotBlank() },
-                ).joinToString(" · ")
-                Text(
-                    text = subtitle.ifBlank { if (isRunning) "点击刷新" else "--" },
-                    color = palette.textMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                // HP-29：IP/ISP 可长按选中复制全文，IPv6/长 ISP 允许换行看全，
+                // 不再单行省略且无查看途径（卡片点击仍是刷新）。
+                SelectionContainer {
+                    Column {
+                        Text(
+                            text = when {
+                                !isRunning -> "--"
+                                isLoading && exitIpInfo == null -> "探测中..."
+                                exitIpInfo != null -> exitIpInfo.ip
+                                else -> "--"
+                            },
+                            style = MiuixTheme.textStyles.body1.copy(
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = palette.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        val subtitle = listOfNotNull(
+                            exitIpInfo?.regionLabel?.takeIf { it.isNotBlank() },
+                            exitIpInfo?.isp?.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ")
+                        Text(
+                            text = subtitle.ifBlank {
+                                if (isRunning) "点击刷新" else "--"
+                            },
+                            color = palette.textMuted,
+                            fontSize = 11.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (isRunning) {
+                    // HOME-01：刷新中/刷新失败明确标注，旧 IP 不冒充新结果；
+                    // HOME-03：标注探测口径与第三方服务。
+                    Text(
+                        text = when {
+                            isLoading && exitIpInfo != null -> "刷新中…以下为上次结果"
+                            refreshFailed && exitIpInfo != null ->
+                                "刷新失败，显示上次结果 · 点击重试"
+                            refreshFailed -> "探测失败 · 点击重试"
+                            exitIpInfo != null -> "长按复制 · 点击刷新"
+                            else -> "经 ip-api.com 探测"
+                        },
+                        color = palette.textMuted,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                    Text(
+                        text = "本机探测，若本应用被分流排除可能为直连 IP",
+                        color = palette.textMuted,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
             }
         }
 
@@ -711,7 +836,8 @@ private fun ExitIpLatencyCard(
         DashboardCard(
             palette = palette,
             modifier = Modifier.weight(0.9f),
-            onClick = if (isRunning) onTestDelay else null,
+            // HP-12：测速中禁用点击防连点，状态上屏。
+            onClick = if (isRunning && !isTestingDelay) onTestDelay else null,
         ) {
             val badgeBg = when {
                 latencyMs == null -> palette.segmentTrack
@@ -727,7 +853,8 @@ private fun ExitIpLatencyCard(
             }
             Column {
                 Text(
-                    text = "延迟",
+                    // HOME-04：无测速时间戳，标注为上次测速而非实时延迟。
+                    text = "延迟（上次测速）",
                     color = palette.textMuted,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
@@ -778,7 +905,7 @@ private fun ExitIpLatencyCard(
                     }
                     if (isRunning) {
                         Text(
-                            text = "测速",
+                            text = if (isTestingDelay) "测速中…" else "点按测速",
                             color = palette.textMuted,
                             fontSize = 10.sp,
                         )
@@ -863,7 +990,8 @@ private fun RealtimeSpeedCard(
                     .background(palette.divider),
             )
             Spacer(modifier = Modifier.height(10.dp))
-            // Surge 6 3-column live summary strip (strictly real connectionSnapshot data)
+            // HP-23：请求与连接原是同一个 connectionCount 冒充两个指标，
+            // 合并为「连接」一格，只剩连接/流量两个真实口径。
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -874,8 +1002,8 @@ private fun RealtimeSpeedCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 LiveSummaryCell(
-                    label = "请求",
-                    value = if (isRunning) connectionCount.toString() else "--",
+                    label = "连接",
+                    value = if (isRunning) "$connectionCount 活跃" else "--",
                     palette = palette,
                     modifier = Modifier.weight(1f),
                 )
@@ -888,18 +1016,6 @@ private fun RealtimeSpeedCard(
                 LiveSummaryCell(
                     label = "流量",
                     value = if (isRunning && totalTrafficBytes > 0L) formatTotalBytes(totalTrafficBytes) else "--",
-                    palette = palette,
-                    modifier = Modifier.weight(1f),
-                )
-                Box(
-                    modifier = Modifier
-                        .width(0.5.dp)
-                        .height(22.dp)
-                        .background(palette.divider),
-                )
-                LiveSummaryCell(
-                    label = "连接",
-                    value = if (isRunning) "$connectionCount 活跃" else "--",
                     palette = palette,
                     modifier = Modifier.weight(1f),
                 )
@@ -965,7 +1081,11 @@ private fun SpeedStatPill(
                 fontFeatureSettings = "tnum",
             ),
             color = fg,
+            // HP-29：速率值不挤压标签，大字号下省略而不是溢出。
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f).padding(start = 6.dp),
         )
     }
 }
@@ -1071,13 +1191,16 @@ private fun TrafficShareCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "流量占比",
+                    // HOME-08：只统计活跃连接累计字节，标题如实标注口径。
+                    text = "活跃连接流量占比",
                     color = palette.textMuted,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
-                    text = if (share.hasData) formatTotalBytes(share.totalBytes) else "--",
+                    // HP-23：卡片入口标明去向，与顶栏「流量统计」药丸区分。
+                    text = (if (share.hasData) formatTotalBytes(share.totalBytes) else "--") +
+                        " · 详情 ›",
                     style = MiuixTheme.textStyles.footnote1.copy(
                         fontSize = 11.sp,
                         fontFeatureSettings = "tnum",
@@ -1141,6 +1264,14 @@ private fun TrafficShareCard(
                     textColor = palette.textSecondary,
                 )
             }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                // HOME-08：连接关闭后字节即退出统计，占比会跳变；
+                // 与上方「流量」总量口径不同，特此标注不混同。
+                text = "仅当前活跃连接的累计字节，连接关闭后不计；与上方流量总量口径不同",
+                color = palette.textMuted,
+                fontSize = 10.sp,
+            )
         }
     }
 }
@@ -1186,13 +1317,20 @@ private fun PolicyGroupShortcutsCard(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                 )
-                Text(
-                    text = "查看全部",
-                    color = palette.amberSoftFg,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.clickable(onClick = onOpenProxyTab),
-                )
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clickable(role = Role.Button, onClick = onOpenProxyTab)
+                        .padding(horizontal = 8.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "查看全部",
+                        color = palette.amberSoftFg,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(10.dp))
             if (shortcuts.isEmpty()) {
@@ -1301,6 +1439,7 @@ private fun PolicyShortcutCell(
 private fun QuickNodeSelectDialog(
     palette: DashboardPalette,
     group: ProxyGroupInfo,
+    isRunning: Boolean,
     onSelect: (String) -> Unit,
     onOpenFullProxy: () -> Unit,
     onDismiss: () -> Unit,
@@ -1335,16 +1474,47 @@ private fun QuickNodeSelectDialog(
                         fontSize = 11.sp,
                     )
                 }
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clickable(role = Role.Button, onClick = onOpenFullProxy)
+                        .padding(horizontal = 8.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "在代理页查看",
+                        color = palette.blueSoftFg,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+            // HOME-12：不支持手动选的组/未运行时预先禁用并说明，
+            // 不让用户点完才发现没生效。
+            val manuallySelectable =
+                Proxy.Type.isManuallySelectableType(group.type)
+            val selectEnabled = isRunning && manuallySelectable
+            if (!selectEnabled) {
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "在代理页查看",
-                    color = palette.blueSoftFg,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.clickable(onClick = onOpenFullProxy),
+                    text = if (!isRunning) {
+                        "连接后才能切换节点"
+                    } else {
+                        "该组由核心自动选节点，不支持手动切换"
+                    },
+                    color = palette.textMuted,
+                    fontSize = 11.sp,
                 )
             }
             Spacer(modifier = Modifier.height(12.dp))
+            // HP-29：打开即定位到已选节点所在行，长列表不用从头滚找。
+            val selectedRow = group.proxies.indexOfFirst { it.name == group.now }
+                .takeIf { it >= 0 }?.div(2) ?: 0
+            val listState = rememberLazyListState(
+                initialFirstVisibleItemIndex = selectedRow,
+            )
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -1356,14 +1526,16 @@ private fun QuickNodeSelectDialog(
                         pair.forEach { proxy ->
                             val isSelected = proxy.name == group.now
                             val delay = proxy.delay
+                            // HP-22：65535 是失败哨兵，显示「失败」不显示 65535ms；
+                            // 未测速明确标「未测速」。
                             val delayLabel = when {
-                                delay == null || delay == 0 -> "--"
-                                delay < 0 -> "失效"
+                                delay == null || delay == 0 -> "未测速"
+                                delay < 0 || delay > 5000 -> "失败"
                                 else -> "${delay}ms"
                             }
                             val delayColor = when {
                                 delay == null || delay == 0 -> palette.textMuted
-                                delay < 0 -> palette.pinkSoftFg
+                                delay < 0 || delay > 5000 -> palette.pinkSoftFg
                                 delay < 150 -> palette.greenSoftFg
                                 delay < 400 -> palette.amberSoftFg
                                 else -> palette.pinkSoftFg
@@ -1373,7 +1545,7 @@ private fun QuickNodeSelectDialog(
                                     .weight(1f)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(if (isSelected) palette.blueSoftBg else palette.segmentTrack.copy(alpha = 0.65f))
-                                    .clickable { onSelect(proxy.name) }
+                                    .clickable(enabled = selectEnabled) { onSelect(proxy.name) }
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                             ) {
                                 Text(
@@ -1390,8 +1562,16 @@ private fun QuickNodeSelectDialog(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        text = proxy.type,
-                                        color = palette.textMuted,
+                                        text = if (isSelected) {
+                                            "✓ 已选 · ${proxy.type}"
+                                        } else {
+                                            proxy.type
+                                        },
+                                        color = if (isSelected) {
+                                            palette.blueSoftFg
+                                        } else {
+                                            palette.textMuted
+                                        },
                                         fontSize = 10.sp,
                                         maxLines = 1,
                                     )
@@ -1484,32 +1664,50 @@ private fun CustomizeDashboardDialog(
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.weight(1f),
                         )
-                        Text(
-                            text = "↑",
-                            color = if (index > 0) palette.textSecondary else palette.textMuted.copy(alpha = 0.3f),
-                            fontSize = 14.sp,
+                        // HP-17/30：↑↓ 热区 48dp，带上移/下移 contentDescription。
+                        Box(
                             modifier = Modifier
-                                .clickable(enabled = index > 0) {
+                                .size(48.dp)
+                                .clickable(enabled = index > 0, role = Role.Button) {
                                     val mutable = draftOrder.toMutableList()
                                     val item = mutable.removeAt(index)
                                     mutable.add(index - 1, item)
                                     draftOrder = mutable
                                 }
-                                .padding(horizontal = 8.dp),
-                        )
-                        Text(
-                            text = "↓",
-                            color = if (index < draftOrder.lastIndex) palette.textSecondary else palette.textMuted.copy(alpha = 0.3f),
-                            fontSize = 14.sp,
+                                .semantics {
+                                    contentDescription = "上移${cardLabel(id)}"
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "↑",
+                                color = if (index > 0) palette.textSecondary else palette.textMuted.copy(alpha = 0.3f),
+                                fontSize = 14.sp,
+                            )
+                        }
+                        Box(
                             modifier = Modifier
-                                .clickable(enabled = index < draftOrder.lastIndex) {
+                                .size(48.dp)
+                                .clickable(
+                                    enabled = index < draftOrder.lastIndex,
+                                    role = Role.Button,
+                                ) {
                                     val mutable = draftOrder.toMutableList()
                                     val item = mutable.removeAt(index)
                                     mutable.add(index + 1, item)
                                     draftOrder = mutable
                                 }
-                                .padding(horizontal = 8.dp),
-                        )
+                                .semantics {
+                                    contentDescription = "下移${cardLabel(id)}"
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "↓",
+                                color = if (index < draftOrder.lastIndex) palette.textSecondary else palette.textMuted.copy(alpha = 0.3f),
+                                fontSize = 14.sp,
+                            )
+                        }
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))

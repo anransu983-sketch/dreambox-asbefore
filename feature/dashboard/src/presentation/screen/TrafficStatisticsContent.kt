@@ -93,6 +93,12 @@ fun TrafficStatisticsContent(onBack: () -> Unit) {
     val tabLabels = remember { timeRanges.map { it.toLabel() } }
     val activeSummary = uiState.summary
     var viewMode by remember { mutableStateOf(StatsViewMode.DASHBOARD) }
+    var showClearConfirm by remember { mutableStateOf(false) }
+    // HOME-22: each aggregation's shares use its own total as denominator.
+    // Node/host rows previously divided by the per-app summary, which could
+    // exceed 100% when the aggregations cover different traffic.
+    val nodeTotal = remember(uiState.nodeUsages) { uiState.nodeUsages.sumOf { it.totalBytes } }
+    val hostTotal = remember(uiState.hostUsages) { uiState.hostUsages.sumOf { it.totalBytes } }
 
     Scaffold(
         topBar = {
@@ -102,11 +108,11 @@ fun TrafficStatisticsContent(onBack: () -> Unit) {
                 navigationIconPadding = 0.dp,
                 navigationIcon = { NavigationBackIcon(onNavigateBack = onBack) },
                 actions = {
+                    // HOME-21: clearing all statistics is irreversible and
+                    // needs confirmation; feedback must not claim success
+                    // the repository cannot confirm.
                     IconButton(
-                        onClick = {
-                            viewModel.clearAllStatistics()
-                            context.toast(FlyTxt.TrafficStatistics.Action.ClearSuccess)
-                        },
+                        onClick = { showClearConfirm = true },
                     ) {
                         Icon(
                             imageVector = MiuixIcons.Delete,
@@ -303,7 +309,7 @@ fun TrafficStatisticsContent(onBack: () -> Unit) {
                             ) {
                                 NodeTrafficRow(
                                     usage = usage,
-                                    total = activeSummary.total,
+                                    total = nodeTotal,
                                 )
                             }
                         }
@@ -348,7 +354,7 @@ fun TrafficStatisticsContent(onBack: () -> Unit) {
                             ) {
                                 HostTrafficRow(
                                     usage = usage,
-                                    total = activeSummary.total,
+                                    total = hostTotal,
                                 )
                             }
                         }
@@ -511,13 +517,29 @@ fun TrafficStatisticsContent(onBack: () -> Unit) {
                         }
                     } else {
                         item {
-                            FootprintHeatCard(days = uiState.footprintDays)
+                            // HOME-25: continuous calendar incl. zero days.
+                            FootprintHeatCard(days = uiState.heatDays.ifEmpty { uiState.footprintDays })
                         }
                     }
                 }
             }
         }
     }
+
+    com.suanran.dreambox.presentation.component.dialog.AppConfirmDialog(
+        show = showClearConfirm,
+        title = FlyTxt.TrafficStatistics.Action.Clear,
+        message = "将清除全部流量统计（应用/节点/域名），此操作不可恢复。确定清除？",
+        onDismissRequest = { showClearConfirm = false },
+        onConfirm = {
+            showClearConfirm = false
+            val requested = viewModel.clearAllStatistics()
+            context.toast(
+                if (requested) "已请求清除全部统计数据" else "清除请求失败，统计数据未清除",
+            )
+        },
+        confirmText = "清除",
+    )
 }
 
 // ---------- 仪表盘：环图主视觉 ----------
@@ -532,8 +554,13 @@ private data class DonutData(
     val peakValue: Long,
 )
 
+/**
+ * Share of [part] in [total], clamped to 0–100. Callers must pass the
+ * denominator from the same aggregation as [part] (HOME-22); the clamp is
+ * only a guard against inconsistent rows, not the fix itself.
+ */
 private fun trafficPct(part: Long, total: Long): Int =
-    if (total > 0L) (part * 100L / total).toInt() else 0
+    if (total > 0L) (part * 100L / total).toInt().coerceIn(0, 100) else 0
 
 private fun buildDonutData(state: TrafficStatisticsUiState): DonutData {
     val items = state.barChartItems
@@ -569,8 +596,29 @@ private fun TrafficDonutHero(uiState: TrafficStatisticsUiState) {
     val spacing = AppTheme.spacing
     val donut = remember(uiState) { buildDonutData(uiState) }
     var selectedKey by remember(uiState.selectedTimeRange) { mutableStateOf<String?>(null) }
-    val total = uiState.summary.total
+    // HOME-22: the donut's total is the sum of its own slices (DAY slices
+    // come from the time-slot aggregation, not the per-app summary), so
+    // slice shares always add up against the centre number.
+    val total = remember(donut) { donut.slices.sumOf { it.value } }
     val selected = donut.slices.firstOrNull { it.key == selectedKey }
+    // HOME-26: ranges are rolling windows, not calendar week/month.
+    val totalLabel = when (uiState.selectedTimeRange) {
+        StatisticsTimeRange.DAY -> "今天总流量"
+        StatisticsTimeRange.WEEK -> "近7天总流量"
+        StatisticsTimeRange.MONTH -> "近30天总流量"
+    }
+    // Up/down under the donut use the same aggregation as the centre total,
+    // so centre == down + up in every range.
+    val trioDownload = if (uiState.selectedTimeRange == StatisticsTimeRange.DAY) {
+        uiState.barChartItems.sumOf { it.download }
+    } else {
+        uiState.summary.totalDownload
+    }
+    val trioUpload = if (uiState.selectedTimeRange == StatisticsTimeRange.DAY) {
+        uiState.barChartItems.sumOf { it.upload }
+    } else {
+        uiState.summary.totalUpload
+    }
 
     BocchiCard(
         modifier = Modifier
@@ -592,7 +640,7 @@ private fun TrafficDonutHero(uiState: TrafficStatisticsUiState) {
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = selected?.label ?: "总流量",
+                        text = selected?.label ?: totalLabel,
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     )
@@ -659,12 +707,12 @@ private fun TrafficDonutHero(uiState: TrafficStatisticsUiState) {
             Row(modifier = Modifier.fillMaxWidth()) {
                 TrioCell(
                     modifier = Modifier.weight(1f),
-                    value = formatBytes(uiState.summary.totalDownload),
+                    value = formatBytes(trioDownload),
                     caption = "下行",
                 )
                 TrioCell(
                     modifier = Modifier.weight(1f),
-                    value = formatBytes(uiState.summary.totalUpload),
+                    value = formatBytes(trioUpload),
                     caption = "上行",
                 )
                 TrioCell(
@@ -715,14 +763,16 @@ private fun buildStories(state: TrafficStatisticsUiState): List<StoryCardData> {
     val total = state.summary.total
     if (total <= 0L) return emptyList()
     val cards = mutableListOf<StoryCardData>()
+    // HOME-26: WEEK/MONTH are rolling 7/30-day windows (rangeCutoff in the
+    // store), not calendar week/month — say so.
     val rangeWord = when (state.selectedTimeRange) {
         StatisticsTimeRange.DAY -> "今天"
-        StatisticsTimeRange.WEEK -> "本周"
-        StatisticsTimeRange.MONTH -> "本月"
+        StatisticsTimeRange.WEEK -> "近7天"
+        StatisticsTimeRange.MONTH -> "近30天"
     }
     cards += StoryCardData(
         "📊",
-        "${rangeWord}一共用了 ${formatBytes(total)} 流量，下行占 ${trafficPct(state.summary.totalDownload, total)}%。",
+        "${rangeWord}按应用统计一共用了 ${formatBytes(total)} 流量，下行占 ${trafficPct(state.summary.totalDownload, total)}%。",
     )
     val donut = buildDonutData(state)
     if (donut.peakValue > 0L && donut.peakLabel.isNotBlank()) {
@@ -738,13 +788,15 @@ private fun buildStories(state: TrafficStatisticsUiState): List<StoryCardData> {
     state.topApps.maxByOrNull { it.totalBytes }?.let { app ->
         cards += StoryCardData(
             "🏆",
-            "最耗流量的是 ${app.appName}，用了 ${formatBytes(app.totalBytes)}，占总量的 ${trafficPct(app.totalBytes, total)}%。",
+            "最耗流量的是 ${app.appName}，用了 ${formatBytes(app.totalBytes)}，占应用统计总量的 ${trafficPct(app.totalBytes, total)}%。",
         )
     }
     state.nodeUsages.maxByOrNull { it.totalBytes }?.let { node ->
+        // HOME-22: node share divides by the node aggregation total.
+        val nodeTotal = state.nodeUsages.sumOf { it.totalBytes }
         cards += StoryCardData(
             "🚀",
-            "出口主要走 ${node.nodeName}，占总量的 ${trafficPct(node.totalBytes, total)}%。",
+            "出口主要走 ${node.nodeName}，占节点统计的 ${trafficPct(node.totalBytes, nodeTotal)}%。",
         )
     }
     if (state.selectedTimeRange == StatisticsTimeRange.DAY) {
@@ -865,7 +917,7 @@ private fun AppTrafficRow(
     val spacing = AppTheme.spacing
     val componentSizes = AppTheme.sizes
 
-    val share = if (total > 0L) usage.totalBytes.toDouble() / total.toDouble() else 0.0
+    val share = if (total > 0L) (usage.totalBytes.toDouble() / total.toDouble()).coerceIn(0.0, 1.0) else 0.0
     BocchiCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -986,7 +1038,7 @@ private fun NodeTrafficRow(
     val spacing = AppTheme.spacing
     val componentSizes = AppTheme.sizes
 
-    val share = if (total > 0L) usage.totalBytes.toDouble() / total.toDouble() else 0.0
+    val share = if (total > 0L) (usage.totalBytes.toDouble() / total.toDouble()).coerceIn(0.0, 1.0) else 0.0
     BocchiCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1046,7 +1098,7 @@ private fun HostTrafficRow(
     val spacing = AppTheme.spacing
     val componentSizes = AppTheme.sizes
 
-    val share = if (total > 0L) usage.totalBytes.toDouble() / total.toDouble() else 0.0
+    val share = if (total > 0L) (usage.totalBytes.toDouble() / total.toDouble()).coerceIn(0.0, 1.0) else 0.0
     BocchiCard(
         modifier = Modifier.fillMaxWidth(),
     ) {

@@ -27,8 +27,10 @@ import com.suanran.dreambox.runtime.api.contract.ProxyControlContract
 import com.suanran.dreambox.runtime.api.contract.RuntimePhase
 import com.suanran.dreambox.runtime.api.contract.RuntimeSnapshot
 import com.suanran.dreambox.runtime.api.contract.VpnPermissionRequired
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,13 +61,37 @@ class VpnProxyController(private val scope: CoroutineScope, private val proxyFac
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
     val runtimeSnapshot: StateFlow<RuntimeSnapshot> = proxyFacade.runtimeSnapshot
+    // HOME-62：启动/停止协程引用 + 代次。停止抢占启动时必须取消并等待
+    // 启动协程结束再调核心停止，否则两者并发调核心，停止先完成、
+    // 启动后完成，代理在用户点停止后又自己开。
+    private var startJob: Job? = null
+    private val transitionGeneration = AtomicInteger(0)
     /**
      * Observes runtime phase changes and clears pending transitions when a
      * terminal phase is reached (Idle, Failed, Running).
      */
     fun observeRuntimeState() {
         scope.launch {
-            runtimeSnapshot.map { it.phase }.distinctUntilChanged().collect { phase -> if (phase == RuntimePhase.Idle || phase == RuntimePhase.Failed || phase == RuntimePhase.Running) { _pendingTransition.value = PendingTransition.None } }
+            runtimeSnapshot.map { it.phase }.distinctUntilChanged().collect { phase ->
+                // HOME-62：只清与阶段对应的 pending。停止进行中阶段仍是
+                // Running 时不能把 Stopping 清掉，否则又能并发启动；
+                // 启动/停止协程完成时也会自清，不再只依赖阶段事件。
+                when (phase) {
+                    RuntimePhase.Running -> {
+                        _pendingTransition.compareAndSet(
+                            PendingTransition.Starting, PendingTransition.None,
+                        )
+                        _pendingTransition.compareAndSet(
+                            PendingTransition.AwaitingPermission, PendingTransition.None,
+                        )
+                    }
+                    RuntimePhase.Idle, RuntimePhase.Failed ->
+                        _pendingTransition.compareAndSet(
+                            PendingTransition.Stopping, PendingTransition.None,
+                        )
+                    else -> Unit
+                }
+            }
         }
     }
     /**
@@ -81,18 +107,31 @@ class VpnProxyController(private val scope: CoroutineScope, private val proxyFac
         // 审计 1.201：此前先读值后赋值是非原子的，两次连点会同时放行，后一次启动会停掉刚起来的前一次。
         // compareAndSet 原子占位：只有空闲态能进 Starting，正在启动/停止/等授权时直接返回。
         if (!_pendingTransition.compareAndSet(PendingTransition.None, PendingTransition.Starting)) return
-        scope.launch {
+        val generation = transitionGeneration.get()
+        startJob = scope.launch {
             try {
                 onPreStart?.invoke()
+                // 已被停止抢占：不再调核心启动。
+                if (generation != transitionGeneration.get()) return@launch
                 proxyFacade.startProxy(mode)
+                if (generation != transitionGeneration.get()) return@launch
                 onSuccess?.invoke()
+                // HOME-62：启动成功自清 pending。阶段若不变（已是 Running
+                // 或远程接管），只靠阶段事件会让状态卡死在 Starting。
+                _pendingTransition.compareAndSet(
+                    PendingTransition.Starting, PendingTransition.None,
+                )
             } catch (error: VpnPermissionRequired) {
+                if (generation != transitionGeneration.get()) return@launch
                 _pendingTransition.value = PendingTransition.AwaitingPermission
                 _vpnPrepareIntent.emit(error.intent)
                 Timber.i("VPN permission required")
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                _pendingTransition.value = PendingTransition.None
+                if (generation != transitionGeneration.get()) return@launch
+                _pendingTransition.compareAndSet(
+                    PendingTransition.Starting, PendingTransition.None,
+                )
                 Timber.e(error, "Failed to start proxy")
                 _messages.emit(error.message ?: "Start failed")
             }
@@ -121,18 +160,30 @@ class VpnProxyController(private val scope: CoroutineScope, private val proxyFac
      * @param onPreStop Optional callback invoked before stopping
      */
     fun stopProxy(mode: RunMode? = null, onPreStop: (suspend () -> Unit)? = null) {
-        // 审计 1.201：同上原子占位；正在启动时也允许停（抢占 Starting），等授权/已在停止时返回。
+        // 审计 1.201：同上原子占位；正在启动/等授权时也允许停（抢占），已在停止时返回。
         val stopped = _pendingTransition.compareAndSet(PendingTransition.None, PendingTransition.Stopping) ||
-            _pendingTransition.compareAndSet(PendingTransition.Starting, PendingTransition.Stopping)
+            _pendingTransition.compareAndSet(PendingTransition.Starting, PendingTransition.Stopping) ||
+            _pendingTransition.compareAndSet(PendingTransition.AwaitingPermission, PendingTransition.Stopping)
         if (!stopped) return
+        // HOME-62：作废在途启动代次，取消并等待启动协程结束后再停核心，
+        // 启动与停止对核心的调用串行化，最终状态必为已停止。
+        // 等授权时抢占后，授权回调因 pending 已非 AwaitingPermission 被忽略。
+        transitionGeneration.incrementAndGet()
+        val jobToCancel = startJob
         scope.launch {
             try {
+                jobToCancel?.cancel()
+                jobToCancel?.join()
                 onPreStop?.invoke()
                 proxyFacade.stopProxy(mode)
-                _pendingTransition.value = PendingTransition.None
+                _pendingTransition.compareAndSet(
+                    PendingTransition.Stopping, PendingTransition.None,
+                )
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                _pendingTransition.value = PendingTransition.None
+                _pendingTransition.compareAndSet(
+                    PendingTransition.Stopping, PendingTransition.None,
+                )
                 Timber.e(error, "Failed to stop proxy")
                 _messages.emit(error.message ?: "Stop failed")
             }

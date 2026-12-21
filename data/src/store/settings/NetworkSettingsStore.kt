@@ -34,11 +34,46 @@ import com.tencent.mmkv.MMKV
 
 class NetworkSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = externalMmkv), NetworkSettingsReader {
     init {
-        // 一次性迁移：将旧版“服务”MMKV键中的值复制到“network_settings”MMKV中，以便从旧版存储布局升级的用户，其自定义的网络设置仍能在用户界面中正常显示。
+        migrateLegacyServiceKeys()
+        normalizeAccessControlMode()
+    }
+
+    /**
+     * D-27：存量 accessControlMode 归一化。旧值 RejectAll/DENY_ALL 以及
+     * AcceptAll 等旧拼写映射到 core 枚举名；未知非空值 fail-closed 到
+     * REJECT_ALL——绝不让 enumFlow 把不认识的值回退成 ALLOW_ALL，
+     * 那会把「拒绝全部」悄悄变成「允许全部」。每次启动都跑（不挂
+     * 一次性迁移标记），备份恢复写入的旧拼写也能被纠正。
+     */
+    private fun normalizeAccessControlMode() {
+        val raw = mmkv.decodeString("accessControlMode") ?: return
+        val mapped = when (raw) {
+            "ALLOW_ALL", "ALLOW_SPECIFIC", "DENY_SPECIFIC", "REJECT_ALL" -> raw
+            "AcceptAll" -> "ALLOW_ALL"
+            "AcceptSelected" -> "ALLOW_SPECIFIC"
+            "RejectSelected" -> "DENY_SPECIFIC"
+            "RejectAll", "DENY_ALL" -> "REJECT_ALL"
+            else -> "REJECT_ALL"
+        }
+        if (mapped != raw) mmkv.encode("accessControlMode", mapped)
+    }
+
+    /**
+     * 一次性迁移：将旧版“服务”MMKV键中的值复制到“network_settings”MMKV中，以便从旧版存储布局升级的用户，其自定义的网络设置仍能在用户界面中正常显示。
+     *
+     * C-27: the completion marker lives in the legacy store, not in network_settings, so
+     * clearing/resetting network settings does not resurrect legacy values on next launch.
+     * Legacy keys themselves are left in place: the service process still mirrors some of
+     * them (ServiceStore), so deleting them here could break it.
+     */
+    private fun migrateLegacyServiceKeys() {
         val legacy = MMKV.mmkvWithID("service", MMKV.MULTI_PROCESS_MODE)
+        if (legacy.decodeBool(KEY_LEGACY_MIGRATION_DONE, false)) return
+        var allCopied = true
+        fun put(ok: Boolean) { if (!ok) allCopied = false }
         fun migrateBool(newKey: String, legacyKey: String, default: Boolean) {
             if (!mmkv.containsKey(newKey) && legacy.containsKey(legacyKey)) {
-                mmkv.encode(newKey, legacy.decodeBool(legacyKey, default))
+                put(mmkv.encode(newKey, legacy.decodeBool(legacyKey, default)))
             }
         }
         migrateBool("bypassPrivateNetwork", "bypass_private_network", true)
@@ -54,37 +89,39 @@ class NetworkSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = e
         migrateBool("tunStrictRoute", "root_tun_strict_route", false)
         migrateBool("tunAutoRedirect", "root_tun_auto_redirect", true)
         if (!mmkv.containsKey("tunMtu") && legacy.containsKey("root_tun_mtu")) {
-            mmkv.encode("tunMtu", legacy.decodeInt("root_tun_mtu", 9000))
+            put(mmkv.encode("tunMtu", legacy.decodeInt("root_tun_mtu", 9000)))
         }
         if (!mmkv.containsKey("tunIfName") && legacy.containsKey("root_tun_if_name")) {
-            mmkv.encode("tunIfName", legacy.decodeString("root_tun_if_name", "FlyCat") ?: "FlyCat")
+            put(mmkv.encode("tunIfName", legacy.decodeString("root_tun_if_name", "FlyCat") ?: "FlyCat"))
         }
         if (!mmkv.containsKey("tunFakeIpRange") && legacy.containsKey("root_tun_fake_ip_range")) {
-            mmkv.encode(
+            put(mmkv.encode(
                 "tunFakeIpRange",
                 legacy.decodeString("root_tun_fake_ip_range", "198.18.0.1/16") ?: "198.18.0.1/16",
-            )
+            ))
         }
         if (!mmkv.containsKey("tunFakeIpRange6") && legacy.containsKey("root_tun_fake_ip_range6")) {
-            mmkv.encode(
+            put(mmkv.encode(
                 "tunFakeIpRange6",
                 legacy.decodeString("root_tun_fake_ip_range6", "fc00::/18") ?: "fc00::/18",
-            )
+            ))
         }
         if (!mmkv.containsKey("accessControlPackages") && legacy.containsKey("access_control_packages")) {
-            mmkv.encode(
+            put(mmkv.encode(
                 "accessControlPackages",
                 legacy.decodeStringSet("access_control_packages", emptySet()) ?: emptySet(),
-            )
+            ))
         }
         if (!mmkv.containsKey("accessControlMode") && legacy.containsKey("access_control_mode")) {
             val mapped = when (legacy.decodeString("access_control_mode", "AcceptAll")) {
-                "AcceptSelected" -> "ALLOW_SPECIFIC"
-                "RejectSelected" -> "DENY_SPECIFIC"
-                "AcceptAll" -> "ALLOW_ALL"
-                else -> null
+                "AcceptSelected", "ALLOW_SPECIFIC" -> "ALLOW_SPECIFIC"
+                "RejectSelected", "DENY_SPECIFIC" -> "DENY_SPECIFIC"
+                "AcceptAll", "ALLOW_ALL" -> "ALLOW_ALL"
+                "RejectAll", "DENY_ALL", "REJECT_ALL" -> "REJECT_ALL"
+                // D-27：未知旧值 fail-closed，不留空回退 ALLOW_ALL。
+                else -> "REJECT_ALL"
             }
-            if (mapped != null) mmkv.encode("accessControlMode", mapped)
+            put(mmkv.encode("accessControlMode", mapped))
         }
         if (!mmkv.containsKey("tunStack") && legacy.containsKey("tun_stack_mode")) {
             val raw = legacy.decodeString("tun_stack_mode", "system")?.lowercase() ?: "system"
@@ -94,8 +131,14 @@ class NetworkSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = e
                 "mips" -> "Mips"
                 else -> "System"
             }
-            mmkv.encode("tunStack", mapped)
+            put(mmkv.encode("tunStack", mapped))
         }
+        // Only mark done when every copy landed; otherwise retry on next launch.
+        if (allCopied) legacy.encode(KEY_LEGACY_MIGRATION_DONE, true)
+    }
+
+    private companion object {
+        const val KEY_LEGACY_MIGRATION_DONE = "_networkSettingsLegacyMigrated"
     }
     override val runMode by enumFlow(RunMode.VpnService)
     override val bypassPrivateNetwork by boolFlow(true)

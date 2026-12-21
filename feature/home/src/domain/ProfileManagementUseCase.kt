@@ -47,7 +47,8 @@ class ProfileManagementUseCase(
     } catch (error: Exception) {
         if (error is kotlinx.coroutines.CancellationException) throw error
         Timber.e(error, "Failed to query profiles")
-        ProfileSnapshot(loaded = true)
+        // HOME-60：读取失败带 error 返回，不再伪装成「已加载且无配置」。
+        ProfileSnapshot(loaded = true, error = error.message ?: "未知错误")
     }
 
     /** Switch the active profile; if proxy is running, restart with the new profile. */
@@ -58,21 +59,52 @@ class ProfileManagementUseCase(
         onSuccess: () -> Unit = {},
         onError: (String) -> Unit = {},
     ) {
+        var previousUuid: UUID? = null
+        var activeChanged = false
         try {
             val uuid = UUID.fromString(profileId)
             if (proxyFacade.currentProfile.value?.uuid == uuid) return
+            previousUuid = withContext(Dispatchers.IO) {
+                profilesRepository.queryActiveProfile()?.uuid
+            }
             withContext(Dispatchers.IO) { profilesRepository.setActiveProfile(uuid) }
-            onSuccess()
+            activeChanged = true
             if (isRunning) {
                 withContext(Dispatchers.IO) {
                     AutoStartSessionGate.clearManualPaused()
                     proxyFacade.startProxy(runMode)
                 }
             }
+            // HOME-61：重启成功后才报成功；先报成功再重启失败会让界面
+            // 宣称已切换、流量却仍走旧配置。
+            onSuccess()
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             Timber.e(error, "Failed to switch active profile")
-            onError(error.message ?: "Unknown error")
+            // HOME-61：已改活动配置但重启失败时回滚到原配置，
+            // 使持久化状态与仍在运行的旧配置一致。
+            val prevUuid = previousUuid
+            val rollbackNote = if (activeChanged && prevUuid != null) {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        profilesRepository.setActiveProfile(prevUuid)
+                    }
+                }.fold(
+                    onSuccess = { "，已回滚到原配置" },
+                    onFailure = { rollbackError ->
+                        if (rollbackError is kotlinx.coroutines.CancellationException) {
+                            throw rollbackError
+                        }
+                        Timber.e(rollbackError, "Failed to roll back active profile")
+                        "，且回滚原配置失败，请手动切回"
+                    },
+                )
+            } else if (activeChanged) {
+                "，活动配置已变更但未生效，请重试连接"
+            } else {
+                ""
+            }
+            onError((error.message ?: "Unknown error") + rollbackNote)
         }
     }
 
@@ -84,10 +116,13 @@ class ProfileManagementUseCase(
         onError: (String) -> Unit = {},
     ) {
         try {
-            onSuccess()
-            if (isRunning) {
-                withContext(Dispatchers.IO) { proxyFacade.startProxy(runMode) }
+            if (!isRunning) {
+                // HOME-61：未运行时什么都没重载，不报成功假装已生效。
+                onError("代理未运行，未重载；下次连接时将使用当前配置")
+                return
             }
+            withContext(Dispatchers.IO) { proxyFacade.startProxy(runMode) }
+            onSuccess()
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             Timber.e(error, "Failed to reload profile")
@@ -99,5 +134,7 @@ class ProfileManagementUseCase(
         val profiles: List<Profile> = emptyList(),
         val recommendedProfile: Profile? = null,
         val loaded: Boolean = false,
+        /** HOME-60：非空表示读取失败，profiles 为空不代表没有配置。 */
+        val error: String? = null,
     )
 }

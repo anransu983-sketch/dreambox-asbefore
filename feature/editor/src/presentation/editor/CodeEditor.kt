@@ -37,9 +37,16 @@ import com.suanran.dreambox.feature.editor.presentation.theme.EditorThemeManager
 import io.github.rosemoe.sora.event.ContentChangeEvent
 import io.github.rosemoe.sora.widget.CodeEditor
 import io.github.rosemoe.sora.widget.subscribeAlways
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 
 private const val EDITOR_DEFAULT_TEXT_SIZE_SP = 14f
+
+// ED-18: diagnostics parse the full content (JSON/YAML), so they are
+// debounced instead of running on every keystroke.
+private const val DIAGNOSTICS_DEBOUNCE_MS = 300L
 
 @Suppress("TooGenericExceptionCaught")
 @Composable
@@ -94,6 +101,17 @@ fun CodeEditor(
         }
     }
 
+    // ED-18: debounced diagnostics. Keying on content cancels the pending
+    // run on every keystroke, and leaving composition cancels it outright,
+    // so no parse outlives the editor. The full-content parse runs on
+    // Dispatchers.Default; if content changes mid-parse the cancelled
+    // withContext discards the stale result instead of applying it.
+    LaunchedEffect(state.content, state.language) {
+        delay(DIAGNOSTICS_DEBOUNCE_MS)
+        val diagnostics = withContext(Dispatchers.Default) { state.computeDiagnostics() }
+        state.applyDiagnostics(diagnostics)
+    }
+
     AndroidView(
         factory = { ctx ->
             createCodeEditor(ctx, state, editorThemeState.isDark, onTextChange).also { editor ->
@@ -146,7 +164,7 @@ private fun createCodeEditor(
 
         TextMateInitializer.setLanguage(this, state.language)
 
-        EditorThemeManager.applyTheme(this)
+        EditorThemeManager.applyTheme(this, isDark)
         EditorThemeManager.updateTheme(this, isDark)
 
         setText(state.content)
@@ -154,12 +172,10 @@ private fun createCodeEditor(
         subscribeAlways<ContentChangeEvent> {
             state.syncContentFromEditor()
 
-            state.updateDiagnostics()
-
+            // Diagnostics are debounced in the composable (ED-18), not run
+            // synchronously per keystroke here.
             onTextChange?.invoke(state.content)
         }
-
-        state.updateDiagnostics()
 
         Timber.d("CodeEditor created: language=${state.language}, readOnly=${state.readOnly}")
     }

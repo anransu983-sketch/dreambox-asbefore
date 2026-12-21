@@ -93,7 +93,7 @@ import com.suanran.dreambox.presentation.component.navigation.TopBar
 import com.suanran.dreambox.presentation.icon.FlyCat
 import com.suanran.dreambox.presentation.icon.flycat.BadgePlus
 import com.suanran.dreambox.presentation.icon.flycat.Delete
-import com.suanran.dreambox.presentation.icon.flycat.Diff
+import com.suanran.dreambox.presentation.icon.flycat.Copy
 import com.suanran.dreambox.presentation.icon.flycat.Edit
 import com.suanran.dreambox.presentation.icon.flycat.Share
 import com.suanran.dreambox.presentation.icon.flycat.ShieldCheck
@@ -102,7 +102,10 @@ import com.suanran.dreambox.presentation.theme.AnimationSpecs
 import com.suanran.dreambox.presentation.theme.Spacing
 import com.suanran.dreambox.presentation.theme.UiDp
 import com.suanran.dreambox.presentation.util.toast
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.ReorderableCollectionItemScope
 import sh.calvin.reorderable.ReorderableItem
@@ -118,7 +121,6 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.preference.WindowSpinnerPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
-import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.graphics.Color
 import com.suanran.dreambox.presentation.component.help.ModuleHelpAction
@@ -136,6 +138,12 @@ import com.suanran.dreambox.presentation.component.misc.BocchiTextGray
 
 private val overrideConfigItemGap = Spacing().space12
 
+// ED-05 (defence in depth): the module aggregate override is managed by
+// ModuleOverrideBridge; if it ever leaks into either list it must not be
+// shown with edit/delete/apply actions, so it is filtered out here as well
+// as in the ViewModel/store.
+private const val AGGREGATE_OVERRIDE_ID = "dreambox-modules"
+
 @Composable
 fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideConfig) -> Unit) {
     val viewModel: OverrideConfigViewModel = koinViewModel()
@@ -145,7 +153,14 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
     val pendingRevealConfigId by viewModel.pendingRevealConfigId.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val visibleUserConfigs =
+        remember(userConfigs) { userConfigs.filterNot { it.id == AGGREGATE_OVERRIDE_ID } }
+    val visibleBuiltInConfigs =
+        remember(builtInConfigs) { builtInConfigs.filterNot { it.id == AGGREGATE_OVERRIDE_ID } }
+    var isDuplicating by remember { mutableStateOf(false) }
+    var isDeleting by remember { mutableStateOf(false) }
     val scrollBehavior = MiuixScrollBehavior()
 
     val showCreateDialog = remember { mutableStateOf(false) }
@@ -160,8 +175,8 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
     val listState = rememberLazyListState()
     val createFabController = rememberOverrideFabController()
     val configItems =
-        remember(userConfigs, usageCountMap) {
-            userConfigs.map { config ->
+        remember(visibleUserConfigs, usageCountMap) {
+            visibleUserConfigs.map { config ->
                 OverrideConfigListItem(
                     config = config,
                     isInUse = (usageCountMap[config.id] ?: 0) > 0,
@@ -170,8 +185,36 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
         }
     val reorderState =
         rememberReorderableLazyListState(listState) { from, to ->
-            viewModel.reorderUserConfigs(from.index, to.index)
+            // ED-15: LazyColumn item 0 is the tab bar, cards start at 1, so
+            // convert to userConfigs indices before reordering. The reorder
+            // also syncs every profile binding chain to the new order and
+            // reapplies the active profile (see OverrideCrudUseCase), so
+            // dragging changes the runtime apply priority, not just the list.
+            if (from.index < 1 || to.index < 1) return@rememberReorderableLazyListState
+            scope.launch {
+                viewModel
+                    .reorderUserConfigs(from.index - 1, to.index - 1)
+                    .onFailure { context.toast(FlyTxt.Override.Error.ReorderFailed) }
+            }
         }
+
+    // ED-04: built-ins cannot be edited in place (saving one always failed);
+    // copy to a user-owned override and open the copy in the editor instead.
+    // User configs get the same copy entry point.
+    fun duplicateAndEdit(config: OverrideConfig) {
+        if (isDuplicating) return
+        isDuplicating = true
+        scope.launch {
+            viewModel
+                .duplicateConfig(config.id)
+                .onSuccess { copy ->
+                    tabIndex = 1
+                    onOpenCodeEditor(copy)
+                }
+                .onFailure { context.toast(FlyTxt.Override.Error.CopyFailed) }
+            isDuplicating = false
+        }
+    }
 
     val exportConfigLauncher =
         rememberLauncherForActivityResult(
@@ -184,21 +227,42 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
                 return@rememberLauncherForActivityResult
             }
 
-            runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { output ->
-                        output.write(targetConfig.content.toByteArray())
-                        output.flush()
-                    } ?: error(FlyTxt.Override.Export.Failed.format(targetConfig.name))
-                }
-                .onSuccess {
+            // ED-19: export the latest stored content (not the list
+            // snapshot) and do the stream write on IO, not the main thread.
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val latestContent =
+                            viewModel.getConfigContent(targetConfig.id)
+                                ?: error("Override content unavailable")
+                        context.contentResolver.openOutputStream(uri)?.use { output ->
+                            output.write(latestContent.toByteArray())
+                            output.flush()
+                        } ?: error("Cannot open export destination")
+                    }
                     context.toast(FlyTxt.Override.Export.Success.format(targetConfig.name))
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    context.toast(FlyTxt.Override.Export.Failed.format(targetConfig.name))
+                } finally {
+                    exportTargetConfig.value = null
                 }
-                .onFailure { error ->
-                    context.toast(FlyTxt.Override.Export.Failed.format(error.message))
-                }
-
-            exportTargetConfig.value = null
+            }
         }
+
+    fun launchExport(config: OverrideConfig) {
+        exportTargetConfig.value = config
+        exportConfigLauncher.launch(
+            Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = config.contentType.exportMimeType
+                // ED-19: imported names can contain '/' etc.; sanitize so
+                // EXTRA_TITLE is always a legal file name.
+                putExtra(Intent.EXTRA_TITLE, sanitizeExportFileName(config))
+            },
+        )
+    }
 
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
@@ -215,7 +279,7 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
         tabIndex = 1
         val targetIndex = configItems.indexOfFirst { it.config.id == targetId }
         if (targetIndex < 0) return@LaunchedEffect
-        listState.animateScrollToItem((targetIndex - 1).coerceAtLeast(0))
+        listState.animateScrollToItem(targetIndex + 1) // +1: item 0 is the tab bar
         viewModel.consumePendingRevealConfig(targetId)
     }
 
@@ -245,7 +309,7 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
                 OverrideTabBar(selected = tabIndex, onSelect = { tabIndex = it })
             }
             when {
-                userConfigs.isEmpty() && builtInConfigs.isEmpty() -> {
+                visibleUserConfigs.isEmpty() && visibleBuiltInConfigs.isEmpty() -> {
                     item(key = "override-empty", contentType = "override-empty") {
                         CenteredText(
                             firstLine = FlyTxt.Override.Empty.Title,
@@ -258,27 +322,15 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
 
                 tabIndex == 0 -> {
                     items(
-                        items = builtInConfigs,
+                        items = visibleBuiltInConfigs,
                         key = { it.id },
                         contentType = { "builtin-override-card" },
                     ) { config ->
                         OverrideBuiltInConfigCard(
                             config = config,
-                            onExport = {
-                                exportTargetConfig.value = config
-                                exportConfigLauncher.launch(
-                                    Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                                        addCategory(Intent.CATEGORY_OPENABLE)
-                                        type = config.contentType.exportMimeType
-                                        putExtra(
-                                            Intent.EXTRA_TITLE,
-                                            "${config.name}.${config.contentType.extension}",
-                                        )
-                                    },
-                                )
-                            },
+                            onExport = { launchExport(config) },
                             onApply = { applyTargetConfig.value = config },
-                            onEdit = { onOpenCodeEditor(config) },
+                            onDuplicate = { duplicateAndEdit(config) },
                         )
                     }
                 }
@@ -287,8 +339,8 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
                     if (configItems.isEmpty()) {
                         item(key = "user-empty", contentType = "user-empty") {
                             CenteredText(
-                                firstLine = "还没有导入的覆写",
-                                secondLine = "点右下角 + 新建，或从文件 / 链接 / 剪贴板导入",
+                                firstLine = FlyTxt.Override.Empty.UserTitle,
+                                secondLine = FlyTxt.Override.Empty.UserHint,
                                 modifier = Modifier.fillParentMaxSize(),
                             )
                         }
@@ -304,19 +356,8 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
                                     config = config,
                                     isDragging = isDragging,
                                     isInUse = item.isInUse,
-                                    onExport = {
-                                        exportTargetConfig.value = config
-                                        exportConfigLauncher.launch(
-                                            Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                                                addCategory(Intent.CATEGORY_OPENABLE)
-                                                type = config.contentType.exportMimeType
-                                                putExtra(
-                                                    Intent.EXTRA_TITLE,
-                                                    "${config.name}.${config.contentType.extension}",
-                                                )
-                                            },
-                                        )
-                                    },
+                                    onExport = { launchExport(config) },
+                                    onDuplicate = { duplicateAndEdit(config) },
                                     onDelete = {
                                         deleteTargetConfig.value = config
                                         showDeleteDialog.value = true
@@ -335,16 +376,22 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
             show = showCreateDialog,
             initialMode = createDialogMode,
             onConfirmCreate = { name, contentType ->
-                viewModel.createConfig(name = name, contentType = contentType)
-                showCreateDialog.value = false
+                viewModel
+                    .createConfig(name = name, contentType = contentType)
+                    .onFailure { context.toast(FlyTxt.Override.Error.CreateFailed) }
+                    .isSuccess
             },
             onConfirmImport = { content, sourceName ->
                 viewModel
                     .importConfig(content, sourceName)
-                    .onSuccess { showCreateDialog.value = false }
-                    .onFailure { error ->
-                        context.toast(error.message ?: FlyTxt.Override.Import.ReadError)
+                    .onFailure {
+                        // ED-22: never surface raw error.message (it may embed
+                        // a credential-bearing URL or file path).
+                        context.toast(
+                            FlyTxt.Override.Import.Failed.format(FlyTxt.Util.Error.UnknownError)
+                        )
                     }
+                    .isSuccess
             },
             onConfirmNetworkImport = viewModel::importConfigFromUrl,
             onDismiss = { showCreateDialog.value = false },
@@ -355,9 +402,22 @@ fun OverrideListScreen(onNavigateBack: () -> Unit, onOpenCodeEditor: (OverrideCo
             config = deleteTargetConfig.value,
             viewModel = viewModel,
             onConfirm = {
-                deleteTargetConfig.value?.id?.let(viewModel::deleteConfig)
-                deleteTargetConfig.value = null
-                showDeleteDialog.value = false
+                // ED-16: only close on confirmed deletion; failure (including
+                // a false result from the store) stays visible to the user.
+                val targetId = deleteTargetConfig.value?.id
+                if (targetId != null && !isDeleting) {
+                    isDeleting = true
+                    scope.launch {
+                        viewModel
+                            .deleteConfig(targetId)
+                            .onSuccess {
+                                deleteTargetConfig.value = null
+                                showDeleteDialog.value = false
+                            }
+                            .onFailure { context.toast(FlyTxt.Override.Error.DeleteFailed) }
+                        isDeleting = false
+                    }
+                }
             },
             onDismiss = {
                 deleteTargetConfig.value = null
@@ -379,6 +439,7 @@ private fun ReorderableCollectionItemScope.OverrideConfigCard(
     isDragging: Boolean,
     isInUse: Boolean,
     onExport: () -> Unit,
+    onDuplicate: () -> Unit,
     onApply: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -441,6 +502,17 @@ private fun ReorderableCollectionItemScope.OverrideConfigCard(
                 }
                 BocchiCircleButton(
                     pink = false,
+                    onClick = onDuplicate,
+                ) {
+                    Icon(
+                        imageVector = FlyCat.Copy,
+                        contentDescription = FlyTxt.Override.Card.Copy,
+                        tint = Color.White,
+                        modifier = Modifier.size(UiDp.dp18),
+                    )
+                }
+                BocchiCircleButton(
+                    pink = false,
                     onClick = onDelete,
                 ) {
                     Icon(
@@ -497,7 +569,7 @@ private fun OverrideBuiltInConfigCard(
     config: OverrideConfig,
     onExport: () -> Unit,
     onApply: () -> Unit,
-    onEdit: () -> Unit,
+    onDuplicate: () -> Unit,
 ) {
     BocchiCard(
         modifier = Modifier.fillMaxWidth().padding(vertical = overrideConfigItemGap / 2),
@@ -559,9 +631,11 @@ private fun OverrideBuiltInConfigCard(
                 pink = false,
                 modifier = Modifier.padding(end = UiDp.dp8),
             )
+            // ED-04: no direct edit for built-ins (it could never save);
+            // copy to "my overrides" and edit the copy.
             BocchiStickerButton(
-                text = FlyTxt.Override.Card.EditButton,
-                onClick = onEdit,
+                text = FlyTxt.Override.Card.Copy,
+                onClick = onDuplicate,
                 pink = true,
             )
         }
@@ -589,8 +663,10 @@ private fun OverrideBuiltInIndicator() {
 private fun CreateConfigDialog(
     show: MutableState<Boolean>,
     initialMode: OverrideConfigInputMode,
-    onConfirmCreate: (String, OverrideContentType) -> Unit,
-    onConfirmImport: (String, String) -> Unit,
+    // Return true only once the create/import actually succeeded, so the
+    // dialog stays open (with a toast) on failure instead of closing first.
+    onConfirmCreate: suspend (String, OverrideContentType) -> Boolean,
+    onConfirmImport: suspend (String, String) -> Boolean,
     onConfirmNetworkImport: suspend (String) -> Result<OverrideConfig>,
     onDismiss: () -> Unit,
 ) {
@@ -604,14 +680,14 @@ private fun CreateConfigDialog(
     var selectedImportUri by remember(show.value) { mutableStateOf<Uri?>(null) }
     var selectedImportFileName by remember(show.value) { mutableStateOf("") }
     var networkImportUrl by remember(show.value) { mutableStateOf("") }
-    var isNetworkImporting by remember(show.value) { mutableStateOf(false) }
+    var isBusy by remember(show.value) { mutableStateOf(false) }
     var stableContentHeightPx by remember(show.value) { mutableStateOf(0) }
     val canConfirm =
         when (inputMode) {
             OverrideConfigInputMode.CreateNew -> nameTextFieldValueState.value.text.isNotBlank()
             OverrideConfigInputMode.LocalFile ->
                 selectedImportUri != null && selectedImportFileName.isNotBlank()
-            OverrideConfigInputMode.NetworkUrl -> networkImportUrl.isNotBlank() && !isNetworkImporting
+            OverrideConfigInputMode.NetworkUrl -> networkImportUrl.isNotBlank() && !isBusy
         }
     val stableContentHeight =
         remember(stableContentHeightPx, density) {
@@ -624,16 +700,14 @@ private fun CreateConfigDialog(
     val importConfigLauncher =
         rememberLauncherForActivityResult(contract = ActivityResultContracts.GetContent()) { uri ->
             selectedImportUri = uri
-            selectedImportFileName =
-                uri?.let { selectedUri ->
+            selectedImportFileName = ""
+            if (uri == null) return@rememberLauncherForActivityResult
+            // ED-07: ContentResolver query is IPC/IO; keep it off the main thread.
+            scope.launch {
+                selectedImportFileName =
+                    withContext(Dispatchers.IO) {
                         context.contentResolver
-                            .query(
-                                selectedUri,
-                                arrayOf(OpenableColumns.DISPLAY_NAME),
-                                null,
-                                null,
-                                null,
-                            )
+                            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                             ?.use { cursor ->
                                 val columnIndex =
                                     cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -645,13 +719,13 @@ private fun CreateConfigDialog(
                             }
                             .orEmpty()
                             .ifBlank {
-                                selectedUri.lastPathSegment
+                                uri.lastPathSegment
                                     ?.substringAfterLast('/')
                                     ?.substringAfterLast('\\')
                                     .orEmpty()
                             }
                     }
-                    .orEmpty()
+            }
         }
 
     AppActionBottomSheet(
@@ -660,49 +734,71 @@ private fun CreateConfigDialog(
         startAction = { AppBottomSheetCloseAction(onClick = onDismiss) },
         endAction = {
             AppBottomSheetConfirmAction(
-                enabled = canConfirm && !isNetworkImporting,
+                enabled = canConfirm && !isBusy,
                 contentDescription = FlyTxt.Override.Action.Create,
                 onClick = {
-                    if (!canConfirm) return@AppBottomSheetConfirmAction
+                    if (!canConfirm || isBusy) return@AppBottomSheetConfirmAction
                     keyboardController?.hide()
                     when (inputMode) {
                         OverrideConfigInputMode.CreateNew -> {
-                            onConfirmCreate(nameTextFieldValueState.value.text, contentType)
+                            val name = nameTextFieldValueState.value.text
+                            scope.launch {
+                                isBusy = true
+                                if (onConfirmCreate(name, contentType)) show.value = false
+                                isBusy = false
+                            }
                         }
 
                         OverrideConfigInputMode.LocalFile -> {
                             val importUri = selectedImportUri ?: return@AppBottomSheetConfirmAction
-                            runCatching {
-                                    context.contentResolver
-                                        .openInputStream(importUri)
-                                        ?.bufferedReader()
-                                        ?.use { reader -> reader.readText() }
-                                        ?: error(FlyTxt.Override.Import.ReadError)
-                                }
-                                .onSuccess { content ->
-                                    onConfirmImport(content, selectedImportFileName)
-                                }
-                                .onFailure { error ->
+                            val fileName = selectedImportFileName
+                            scope.launch {
+                                isBusy = true
+                                // ED-07: read the picked file on IO, not main.
+                                val content =
+                                    try {
+                                        withContext(Dispatchers.IO) {
+                                            context.contentResolver
+                                                .openInputStream(importUri)
+                                                ?.bufferedReader()
+                                                ?.use { reader -> reader.readText() }
+                                        }
+                                    } catch (error: CancellationException) {
+                                        throw error
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                if (content == null) {
+                                    // ED-22: fixed text, no raw error.message.
                                     context.toast(
-                                        FlyTxt.Override.Import.FileError.format(error.message)
+                                        FlyTxt.Override.Import.FileError.format(
+                                            FlyTxt.Util.Error.UnknownError
+                                        )
                                     )
+                                } else if (onConfirmImport(content, fileName)) {
+                                    show.value = false
                                 }
+                                isBusy = false
+                            }
                         }
 
                         OverrideConfigInputMode.NetworkUrl -> {
                             val url = networkImportUrl.trim()
                             scope.launch {
-                                isNetworkImporting = true
+                                isBusy = true
+                                // ED-07: ViewModel/use case run the fetch on IO.
+                                // ED-22: fixed text; error.message may embed a
+                                // credential-bearing URL.
                                 onConfirmNetworkImport(url)
                                     .onSuccess { show.value = false }
-                                    .onFailure { error ->
+                                    .onFailure {
                                         context.toast(
                                             FlyTxt.Override.Import.NetworkError.format(
-                                                error.message ?: FlyTxt.Util.Error.UnknownError
+                                                FlyTxt.Util.Error.UnknownError
                                             )
                                         )
                                     }
-                                isNetworkImporting = false
+                                isBusy = false
                             }
                         }
                     }
@@ -772,7 +868,7 @@ private fun CreateConfigDialog(
                                             maxOf(stableContentHeightPx, it.height)
                                     },
                                 url = networkImportUrl,
-                                enabled = !isNetworkImporting,
+                                enabled = !isBusy,
                                 onUrlChange = { networkImportUrl = it },
                             )
                         }
@@ -922,6 +1018,26 @@ private enum class OverrideConfigInputMode {
     NetworkUrl,
 }
 
+/**
+ * ED-19: config names (especially imported ones) may contain path separators
+ * or other characters that are illegal in a file name; replace them so the
+ * document picker gets a usable EXTRA_TITLE.
+ */
+private fun sanitizeExportFileName(config: OverrideConfig): String {
+    val sanitized =
+        config.name
+            .map { char ->
+                if (char in "\\/:*?\"<>|" || char.isISOControl()) '_' else char
+            }
+            .joinToString("")
+            .trim()
+            .trimEnd('.', ' ')
+            .take(100)
+            .trimEnd('.', ' ')
+            .ifBlank { "override" }
+    return "$sanitized.${config.contentType.extension}"
+}
+
 private val OverrideContentType.label: String
     get() =
         when (this) {
@@ -946,7 +1062,7 @@ private val OverrideConfigInputMode.label: String
 
 @Composable
 private fun OverrideTabBar(selected: Int, onSelect: (Int) -> Unit) {
-    val labels = listOf("自带", "导入")
+    val labels = listOf(FlyTxt.Override.Section.BuiltIn, FlyTxt.Override.Section.User)
     Row(
         modifier = Modifier
             .fillMaxWidth()

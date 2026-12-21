@@ -28,9 +28,25 @@ import java.nio.charset.StandardCharsets
 private const val OFFICIAL_MRS_RULE_PROVIDER_INTERVAL = 86400
 private const val OFFICIAL_MRS_URL_TEST_INTERVAL = 300
 private const val OFFICIAL_MRS_URL_TEST_URL = "https://www.gstatic.com/generate_204"
-private const val OFFICIAL_MRS_EXCLUDE_FILTER = "(?i)GB|Traffic|Expire|Premium|频道|订阅|ISP|流量|到期|重置"
+// HOME-39: 地区代码用 ASCII 词边界包裹（mihomo 过滤器是 Go RE2，不支持
+// lookahead/lookbehind，故用消费式边界 (^|[^A-Za-z])…([^A-Za-z]|$)），
+// 避免 US 命中 Russia/Australia/Plus、TW 命中 Network 等裸子串误选。
+// 代码后跟数字仍命中（HK01、US-01）；USA 单列。英文全称用  包裹。
+private const val REGION_FILTER_HK =
+    "(?i)(香港|\\bHong Kong\\b|(^|[^A-Za-z])HK([^A-Za-z]|$)|\\x{1F1ED}\\x{1F1F0})"
+private const val REGION_FILTER_TW =
+    "(?i)(台湾|\\bTaiwan\\b|(^|[^A-Za-z])TW([^A-Za-z]|$)|\\x{1F1F9}\\x{1F1FC})"
+private const val REGION_FILTER_JP =
+    "(?i)(日本|东京|大阪|\\bJapan\\b|(^|[^A-Za-z])JP([^A-Za-z]|$)|\\x{1F1EF}\\x{1F1F5})"
+private const val REGION_FILTER_SG =
+    "(?i)(新加坡|狮城|\\bSingapore\\b|(^|[^A-Za-z])SG([^A-Za-z]|$)|\\x{1F1F8}\\x{1F1EC})"
+private const val REGION_FILTER_US =
+    "(?i)(美国|洛杉矶|硅谷|\\bUnited States\\b|\\bAmerica\\b|(^|[^A-Za-z])(USA|US)([^A-Za-z]|$)|\\x{1F1FA}\\x{1F1F8})"
+// HOME-39: GB 只在流量语境排除（100GB / GB流量），不再裸子串误杀含 GB 的节点名；ISP 加词边界。
+private const val OFFICIAL_MRS_EXCLUDE_FILTER =
+    "(?i)(\\d\\s*GB\\b|GB\\s*(流量|剩余|可用)|Traffic|Expire|Premium|频道|订阅|\\bISP\\b|流量|到期|重置)"
 private const val OFFICIAL_MRS_POPULAR_REGION_EXCLUDE_FILTER =
-    "(?i)(香港|HK|Hong Kong|\\x{1F1ED}\\x{1F1F0}|台湾|TW|Taiwan|\\x{1F1F9}\\x{1F1FC}|日本|JP|Japan|东京|大阪|\\x{1F1EF}\\x{1F1F5}|新加坡|SG|Singapore|狮城|\\x{1F1F8}\\x{1F1EC}|美国|US|United States|America|洛杉矶|硅谷|\\x{1F1FA}\\x{1F1F8})"
+    "(?i)(香港|\\bHong Kong\\b|(^|[^A-Za-z])HK([^A-Za-z]|$)|\\x{1F1ED}\\x{1F1F0}|台湾|\\bTaiwan\\b|(^|[^A-Za-z])TW([^A-Za-z]|$)|\\x{1F1F9}\\x{1F1FC}|日本|东京|大阪|\\bJapan\\b|(^|[^A-Za-z])JP([^A-Za-z]|$)|\\x{1F1EF}\\x{1F1F5}|新加坡|狮城|\\bSingapore\\b|(^|[^A-Za-z])SG([^A-Za-z]|$)|\\x{1F1F8}\\x{1F1EC}|美国|洛杉矶|硅谷|\\bUnited States\\b|\\bAmerica\\b|(^|[^A-Za-z])(USA|US)([^A-Za-z]|$)|\\x{1F1FA}\\x{1F1F8})"
 private const val OFFICIAL_MRS_GEOSITE_URL =
     "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/%s.mrs"
 private const val OFFICIAL_MRS_GEOIP_URL =
@@ -69,7 +85,7 @@ enum class OverridePresetRegion(
         displayName = "香港自动组",
         groupName = "HK Auto",
         fallbackGroupName = "HK Fallback",
-        filter = "(?i)(香港|HK|Hong Kong|\\x{1F1ED}\\x{1F1F0})",
+        filter = REGION_FILTER_HK,
         icon = officialMrsCatalogIconUrl("HK").orEmpty(),
     ),
     TW(
@@ -77,7 +93,7 @@ enum class OverridePresetRegion(
         displayName = "台湾自动组",
         groupName = "TW Auto",
         fallbackGroupName = "TW Fallback",
-        filter = "(?i)(台湾|TW|Taiwan|\\x{1F1F9}\\x{1F1FC})",
+        filter = REGION_FILTER_TW,
         icon = officialMrsCatalogIconUrl("TW").orEmpty(),
     ),
     JP(
@@ -85,7 +101,7 @@ enum class OverridePresetRegion(
         displayName = "日本自动组",
         groupName = "JP Auto",
         fallbackGroupName = "JP Fallback",
-        filter = "(?i)(日本|JP|Japan|东京|大阪|\\x{1F1EF}\\x{1F1F5})",
+        filter = REGION_FILTER_JP,
         icon = officialMrsCatalogIconUrl("JP").orEmpty(),
     ),
     SG(
@@ -93,7 +109,7 @@ enum class OverridePresetRegion(
         displayName = "新加坡自动组",
         groupName = "SG Auto",
         fallbackGroupName = "SG Fallback",
-        filter = "(?i)(新加坡|SG|Singapore|狮城|\\x{1F1F8}\\x{1F1EC})",
+        filter = REGION_FILTER_SG,
         icon = officialMrsCatalogIconUrl("SG").orEmpty(),
     ),
     US(
@@ -101,7 +117,7 @@ enum class OverridePresetRegion(
         displayName = "美国自动组",
         groupName = "US Auto",
         fallbackGroupName = "US Fallback",
-        filter = "(?i)(美国|US|United States|America|洛杉矶|硅谷|\\x{1F1FA}\\x{1F1F8})",
+        filter = REGION_FILTER_US,
         icon = officialMrsCatalogIconUrl("US").orEmpty(),
     ),
     Other(
@@ -1024,7 +1040,9 @@ fun analyzePresetTemplateContent(content: String?): OverridePresetTemplateConten
 
     return OverridePresetTemplateContentAnalysis(
         selection = selection,
-        matchesTemplateExactly = generatedDocument != null && document == generatedDocument,
+        // 旧版模板（旧 filter 写法/空 proxies）归一后再比，避免升级后被误判为手动改过而锁开关。
+        matchesTemplateExactly =
+            generatedDocument != null && normalizeLegacyTemplateDocument(document) == generatedDocument,
     )
 }
 
@@ -1067,7 +1085,7 @@ private fun inferPresetTemplateSelection(
                 )
             }
             .toCollection(linkedSetOf())
-            .ifEmpty { defaultEnabledPresetItems() }
+            // HOME-40: 全关就是全关，不回填默认项（旧版全关存的是 MATCH，回读为 {Match}）。
 
     return OverridePresetTemplateSelection(
         urlTestRegions = inferredUrlTestRegions,
@@ -1083,7 +1101,8 @@ private fun inferPresetTemplateSelection(
 }
 
 fun buildPresetTemplateYaml(selection: OverridePresetTemplateSelection): String {
-    val normalizedEnabledItems = normalizeEnabledItems(selection.enabledItems)
+    // HOME-40: 空集保持空集，不强制 {Match}——全关后重开不应 MATCH 又自己打开。
+    val normalizedEnabledItems = selection.enabledItems
     val selectedUrlTestRegions = orderedRegions.filter { it in selection.urlTestRegions }
     val selectedFallbackRegions = orderedRegions.filter { it in selection.fallbackRegions }
     val document =
@@ -1120,11 +1139,6 @@ fun buildPresetTemplateYaml(selection: OverridePresetTemplateSelection): String 
         }
     return yamlContent
 }
-
-private fun normalizeEnabledItems(items: Set<OverridePresetItem>): Set<OverridePresetItem> =
-    items.ifEmpty {
-        linkedSetOf(OverridePresetItem.Match)
-    }
 
 private fun buildRuleProviders(
     enabledItems: Set<OverridePresetItem>
@@ -1236,10 +1250,9 @@ private fun buildRules(enabledItems: Set<OverridePresetItem>): List<String> {
             .mapNotNull(itemById::get)
             .filter { it.id in enabledItemIds }
             .forEach { item -> addAll(item.detectionRules) }
-        if ("match" in enabledItemIds || isEmpty()) {
-            if ("MATCH,Proxy" !in this) {
-                add("MATCH,Proxy")
-            }
+        // HOME-40: 只有用户启用 MATCH 项才追加兜底；全关时 rules 为空。
+        if ("match" in enabledItemIds && "MATCH,Proxy" !in this) {
+            add("MATCH,Proxy")
         }
     }
 }
@@ -1328,8 +1341,49 @@ private fun buildSelectableGroupNames(
                 add(OFFICIAL_MRS_FALLBACK_GROUP_NAME)
             }
             addAll(regionNames)
+            // HOME-40: 两组类型都关时 proxies 不能是空列表（核心合法性无保证），
+            // 至少保留 DIRECT；include-all 仍会把全部节点纳入可选。
+            if (isEmpty()) {
+                add("DIRECT")
+            }
         }
         .distinct()
+
+/**
+ * HOME-39/40 升级兼容：把旧版模板写出的裸子串 filter / 空 proxies 归一成
+ * 当前生成值，仅用于 analyze 的精确匹配判定，不改写用户文件本身。
+ * 用户下次保存预设时自然写入新 filter。
+ */
+private val legacyFilterReplacements: Map<String, String> = mapOf(
+    "(?i)(香港|HK|Hong Kong|\\x{1F1ED}\\x{1F1F0})" to REGION_FILTER_HK,
+    "(?i)(台湾|TW|Taiwan|\\x{1F1F9}\\x{1F1FC})" to REGION_FILTER_TW,
+    "(?i)(日本|JP|Japan|东京|大阪|\\x{1F1EF}\\x{1F1F5})" to REGION_FILTER_JP,
+    "(?i)(新加坡|SG|Singapore|狮城|\\x{1F1F8}\\x{1F1EC})" to REGION_FILTER_SG,
+    "(?i)(美国|US|United States|America|洛杉矶|硅谷|\\x{1F1FA}\\x{1F1F8})" to REGION_FILTER_US,
+    "(?i)GB|Traffic|Expire|Premium|频道|订阅|ISP|流量|到期|重置" to OFFICIAL_MRS_EXCLUDE_FILTER,
+    "(?i)(香港|HK|Hong Kong|\\x{1F1ED}\\x{1F1F0}|台湾|TW|Taiwan|\\x{1F1F9}\\x{1F1FC}|日本|JP|Japan|东京|大阪|\\x{1F1EF}\\x{1F1F5}|新加坡|SG|Singapore|狮城|\\x{1F1F8}\\x{1F1EC}|美国|US|United States|America|洛杉矶|硅谷|\\x{1F1FA}\\x{1F1F8})" to
+        OFFICIAL_MRS_POPULAR_REGION_EXCLUDE_FILTER,
+    // Other 组的 exclude-filter 是两段以 | 拼接的组合值。
+    "(?i)GB|Traffic|Expire|Premium|频道|订阅|ISP|流量|到期|重置|(?i)(香港|HK|Hong Kong|\\x{1F1ED}\\x{1F1F0}|台湾|TW|Taiwan|\\x{1F1F9}\\x{1F1FC}|日本|JP|Japan|东京|大阪|\\x{1F1EF}\\x{1F1F5}|新加坡|SG|Singapore|狮城|\\x{1F1F8}\\x{1F1EC}|美国|US|United States|America|洛杉矶|硅谷|\\x{1F1FA}\\x{1F1F8})" to
+        combineOfficialMrsExcludeFilters(OFFICIAL_MRS_POPULAR_REGION_EXCLUDE_FILTER),
+)
+
+private fun normalizeLegacyTemplateDocument(value: Any?): Any? = when (value) {
+    is Map<*, *> -> value.entries.associate { (key, entryValue) ->
+        val keyText = key.toString()
+        val normalized = when {
+            (keyText == "filter" || keyText == "exclude-filter") && entryValue is String ->
+                legacyFilterReplacements[entryValue] ?: entryValue
+            // HOME-40: 旧版双组类型关时 Proxy.proxies 为空列表，现生成 [DIRECT]。
+            keyText == "proxies" && entryValue is List<*> && entryValue.isEmpty() ->
+                listOf("DIRECT")
+            else -> normalizeLegacyTemplateDocument(entryValue)
+        }
+        keyText to normalized
+    }
+    is List<*> -> value.map(::normalizeLegacyTemplateDocument)
+    else -> value
+}
 
 private fun combineOfficialMrsExcludeFilters(extraExcludeFilter: String?): String =
     listOf(OFFICIAL_MRS_EXCLUDE_FILTER, extraExcludeFilter).filterNotNull().joinToString("|")

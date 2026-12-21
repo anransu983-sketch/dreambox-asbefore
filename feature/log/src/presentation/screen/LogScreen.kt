@@ -57,8 +57,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.suanran.dreambox.core.model.LogEntry
 import com.suanran.dreambox.core.model.LogFileInfo
 import com.suanran.dreambox.core.model.LogMessage
+import com.suanran.dreambox.feature.log.domain.LogSanitizer
 import com.suanran.dreambox.feature.log.presentation.viewmodel.LogViewModel
 import com.suanran.dreambox.locale.FlyTxt
+import com.suanran.dreambox.presentation.component.dialog.DialogButtonRow
 import com.suanran.dreambox.presentation.component.misc.BocchiCard
 import com.suanran.dreambox.presentation.component.layout.ScreenLazyColumn
 import com.suanran.dreambox.presentation.component.misc.CenteredText
@@ -87,7 +89,9 @@ import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.icon.extended.Download
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.layout.DialogDefaults
 import top.yukonga.miuix.kmp.utils.pressable
+import top.yukonga.miuix.kmp.window.WindowDialog
 import top.yukonga.miuix.kmp.utils.SinkFeedback
 
 @Composable
@@ -100,12 +104,15 @@ fun LogScreen(navigator: Navigator) {
 
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
+    // HOME-41/44：导出与清空都先确认，不再一键原样外发/一键删光。
+    var showExportConfirm by remember { mutableStateOf(false) }
+    var showDeleteAllConfirm by remember { mutableStateOf(false) }
     val saveRecentLogsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain"),
     ) { targetUri ->
         if (targetUri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val success = viewModel.exportRecentLogsToUri(targetUri)
+            val success = viewModel.exportRecentLogsToUri(context, targetUri)
             if (success) {
                 context.toast(FlyTxt.Log.Message.RecentLogSaved)
             } else {
@@ -119,7 +126,7 @@ fun LogScreen(navigator: Navigator) {
     DisposableEffect(viewModel.logDir) {
         val observer = object : FileObserver(
             viewModel.logDir,
-            CREATE or DELETE or MOVED_TO or MOVED_FROM
+            CREATE or DELETE or MOVED_TO or MOVED_FROM or MODIFY or CLOSE_WRITE
         ) {
             override fun onEvent(event: Int, path: String?) {
                 logDirChangeChannel.trySend(Unit)
@@ -143,6 +150,14 @@ fun LogScreen(navigator: Navigator) {
     LaunchedEffect(logScreenResumed) {
         if (!logScreenResumed) return@LaunchedEffect
         viewModel.refreshLogFiles()
+        // HOME-45：FileObserver 在部分机型/轮转场景会丢事件，
+        // 前台期间 2 秒轮询兜底，录制中大小与新文件不靠运气刷新。
+        launch {
+            while (true) {
+                delay(2000)
+                viewModel.refreshLogFiles()
+            }
+        }
         for (change in logDirChangeChannel) {
             viewModel.refreshLogFiles()
         }
@@ -165,10 +180,7 @@ fun LogScreen(navigator: Navigator) {
             ) {
                 BocchiCircleButton(
                     pink = false,
-                    onClick = {
-                        val ts = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-                        saveRecentLogsLauncher.launch("flycat_log_$ts.log")
-                    },
+                    onClick = { showExportConfirm = true },
                 ) {
                     Icon(
                         imageVector = MiuixIcons.Download,
@@ -197,7 +209,7 @@ fun LogScreen(navigator: Navigator) {
                 }
                 BocchiCircleButton(
                     pink = false,
-                    onClick = { viewModel.deleteAllLogs() },
+                    onClick = { showDeleteAllConfirm = true },
                 ) {
                     Icon(
                         imageVector = MiuixIcons.Delete,
@@ -232,6 +244,39 @@ fun LogScreen(navigator: Navigator) {
             }
         }
     }
+    if (showExportConfirm) {
+        LogConfirmDialog(
+            title = FlyTxt.Log.Action.SaveRecentLogs,
+            message = "导出的日志会先脱敏（IP、URL 凭据、密码/令牌等会被掩码），但仍可能包含节点名、域名等信息。确认导出前请自行检查，勿随意转发。",
+            confirmText = FlyTxt.Log.Action.Save,
+            onDismiss = { showExportConfirm = false },
+            onConfirm = {
+                showExportConfirm = false
+                val ts = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+                saveRecentLogsLauncher.launch("flycat_log_$ts.log")
+            },
+        )
+    }
+    if (showDeleteAllConfirm) {
+        LogConfirmDialog(
+            title = FlyTxt.Log.Action.ClearLogs,
+            message = if (isRecording) {
+                "将删除全部日志文件。正在录制，清空后会自动恢复录制到新文件。此操作不可恢复。"
+            } else {
+                "将删除全部日志文件，此操作不可恢复。"
+            },
+            confirmText = FlyTxt.Log.Action.Delete,
+            onDismiss = { showDeleteAllConfirm = false },
+            onConfirm = {
+                showDeleteAllConfirm = false
+                viewModel.deleteAllLogs { success ->
+                    context.toast(
+                        if (success) "日志已清空" else "清空失败，仍有日志文件残留",
+                    )
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -243,12 +288,14 @@ fun LogDetailScreen(
     val scrollBehavior = MiuixScrollBehavior()
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
+    var showExportConfirm by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain"),
     ) { targetUri ->
         if (targetUri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val success = viewModel.exportLogToUri(fileName, targetUri)
+            val success = viewModel.exportLogToUri(context, fileName, targetUri)
             if (success) {
                 context.toast(FlyTxt.Log.Message.Saved.format(fileName))
             } else {
@@ -260,18 +307,19 @@ fun LogDetailScreen(
     val isCurrentFileRecording = viewModel.isCurrentFileRecording(fileName) && isRecording
     var logEntries by remember { mutableStateOf<List<LogEntry>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
-    LaunchedEffect(fileName) {
-        logEntries = viewModel.readLogContent(fileName).asReversed()
-        isLoading = false
-    }
-    // 详情页：FileObserver 监听当前日志文件变化，替代 1s 轮询
+    // HOME-45：监听日志目录而非具体文件，轮转换 inode 后仍能收到事件；
+    // 只关心当前文件名的事件（path 为空时保守刷新）。
     val fileChangeChannel = remember { Channel<Unit>(Channel.CONFLATED) }
     DisposableEffect(isCurrentFileRecording, fileName) {
         if (!isCurrentFileRecording) return@DisposableEffect onDispose {}
-        val filePath = java.io.File(viewModel.logDir, fileName)
-        val observer = object : FileObserver(filePath, MODIFY or CLOSE_WRITE) {
+        val observer = object : FileObserver(
+            viewModel.logDir,
+            MODIFY or CLOSE_WRITE or CREATE or DELETE or MOVED_TO or MOVED_FROM,
+        ) {
             override fun onEvent(event: Int, path: String?) {
-                fileChangeChannel.trySend(Unit)
+                if (path == null || path == fileName) {
+                    fileChangeChannel.trySend(Unit)
+                }
             }
         }
         observer.startWatching()
@@ -289,10 +337,31 @@ fun LogDetailScreen(
     DisposableEffect(fileName) {
         onDispose { viewModel.setLogDetailVisible(fileName, false) }
     }
+    // HOME-43：首读与增量在同一协程顺序执行，增量结果不会被较旧的首读覆盖；
+    // 首读同时给增量读取器播种 offset。录制/前台状态变化时重跑并重新尾读。
     LaunchedEffect(isCurrentFileRecording, fileName, detailResumed) {
+        logEntries = viewModel.readLogContent(fileName).asReversed()
+        isLoading = false
         if (!isCurrentFileRecording || !detailResumed) return@LaunchedEffect
+        // 代际守卫：轮询与文件事件两路增量结果不倒序覆盖。
+        val generation = java.util.concurrent.atomic.AtomicLong(0)
+        suspend fun refreshIncremental() {
+            val entries = viewModel.readLogContentIncremental(fileName)
+            // 读完后在主线程原子地领代际并赋值，赋值序即读完成序。
+            val mine = generation.incrementAndGet()
+            if (generation.get() == mine) {
+                logEntries = entries
+            }
+        }
+        launch {
+            // HOME-45：观察者丢事件时 2 秒轮询兜底，不假装实时却停更。
+            while (true) {
+                delay(2000)
+                refreshIncremental()
+            }
+        }
         for (change in fileChangeChannel) {
-            logEntries = viewModel.readLogContentIncremental(fileName)
+            refreshIncremental()
         }
     }
     Scaffold(
@@ -324,13 +393,9 @@ fun LogDetailScreen(
                 }
                 BocchiCircleButton(
                     pink = false,
-                    onClick = {
-                        val ts = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-                        val baseName = fileName.removeSuffix(".log")
-                        exportLauncher.launch("${baseName}_$ts.log")
-                    },
+                    onClick = { showExportConfirm = true },
                 ) { Icon(imageVector = MiuixIcons.Download, contentDescription = FlyTxt.Log.Action.Save, tint = Color.White, modifier = Modifier.size(20.dp)) }
-                BocchiCircleButton(pink = false, onClick = { viewModel.deleteLogFile(fileName); navigator.navigateUp() }) { Icon(imageVector = MiuixIcons.Delete, contentDescription = FlyTxt.Log.Action.Delete, tint = Color.White, modifier = Modifier.size(20.dp)) }
+                BocchiCircleButton(pink = false, onClick = { showDeleteConfirm = true }) { Icon(imageVector = MiuixIcons.Delete, contentDescription = FlyTxt.Log.Action.Delete, tint = Color.White, modifier = Modifier.size(20.dp)) }
             }
         },
     ) { innerPadding ->
@@ -340,6 +405,76 @@ fun LogDetailScreen(
             else -> {
                 ScreenLazyColumn(scrollBehavior = scrollBehavior, innerPadding = innerPadding, topPadding = 20.dp) { items(logEntries.size, key = { idx -> "${logEntries[idx].time}_${logEntries[idx].level}_${idx}" }) { index -> LogEntryCard(entry = logEntries[index], index = index, isNewEntry = isCurrentFileRecording && index < 3) } }
             }
+        }
+    }
+    if (showExportConfirm) {
+        LogConfirmDialog(
+            title = FlyTxt.Log.Action.Save,
+            message = "导出的日志会先脱敏（IP、URL 凭据、密码/令牌等会被掩码），但仍可能包含节点名、域名等信息。确认导出前请自行检查，勿随意转发。",
+            confirmText = FlyTxt.Log.Action.Save,
+            onDismiss = { showExportConfirm = false },
+            onConfirm = {
+                showExportConfirm = false
+                val ts = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+                val baseName = fileName.removeSuffix(".log")
+                exportLauncher.launch("${baseName}_$ts.log")
+            },
+        )
+    }
+    if (showDeleteConfirm) {
+        LogConfirmDialog(
+            title = FlyTxt.Log.Action.Delete,
+            message = if (isCurrentFileRecording) {
+                "该文件正在录制，删除后会自动恢复录制到新文件。此操作不可恢复。"
+            } else {
+                "将删除该日志文件，此操作不可恢复。"
+            },
+            confirmText = FlyTxt.Log.Action.Delete,
+            onDismiss = { showDeleteConfirm = false },
+            onConfirm = {
+                showDeleteConfirm = false
+                // HOME-44：等删除结果再返回，失败留在本页并提示。
+                viewModel.deleteLogFile(fileName) { success ->
+                    if (success) {
+                        navigator.navigateUp()
+                    } else {
+                        context.toast("删除失败，文件可能仍在被占用")
+                    }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun LogConfirmDialog(
+    title: String,
+    message: String,
+    confirmText: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    WindowDialog(
+        show = true,
+        title = title,
+        titleColor = DialogDefaults.titleColor(),
+        summary = null,
+        summaryColor = DialogDefaults.summaryColor(),
+        backgroundColor = DialogDefaults.backgroundColor(),
+        enableWindowDim = true,
+        onDismissRequest = onDismiss,
+        outsideMargin = DialogDefaults.outsideMargin,
+        insideMargin = DialogDefaults.insideMargin,
+        defaultWindowInsetsPadding = true,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(text = message, style = MiuixTheme.textStyles.body1)
+            Spacer(modifier = Modifier.size(12.dp))
+            DialogButtonRow(
+                onCancel = onDismiss,
+                onConfirm = onConfirm,
+                confirmText = confirmText,
+            )
         }
     }
 }
@@ -371,7 +506,7 @@ private fun LogEntryCard(entry: LogEntry, index: Int = 0, isNewEntry: Boolean = 
                     Text(text = entry.level.name.uppercase().take(1), style = MiuixTheme.textStyles.body2.copy(fontSize = 11.sp, fontFamily = FontFamily.Monospace), color = levelColor)
                 }
                 Spacer(modifier = Modifier.size(6.dp))
-                Text(text = entry.message, style = MiuixTheme.textStyles.body2.copy(fontSize = 12.sp, fontFamily = FontFamily.Monospace), color = MiuixTheme.colorScheme.onSurface, modifier = Modifier.fillMaxWidth())
+                Text(text = LogSanitizer.sanitize(entry.message), style = MiuixTheme.textStyles.body2.copy(fontSize = 12.sp, fontFamily = FontFamily.Monospace), color = MiuixTheme.colorScheme.onSurface, modifier = Modifier.fillMaxWidth())
             }
         }
     }

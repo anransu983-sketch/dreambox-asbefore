@@ -31,6 +31,18 @@ interface ProfileBindingProvider {
 
     suspend fun setBinding(binding: ProfileBinding)
 
+    /**
+     * ED-13: atomically read-modify-write one profile's binding under the
+     * store lock. [transform] receives the current binding (or null) and
+     * returns the replacement, or null to remove the entry. It must be pure:
+     * it runs inside the metadata index lock. Prefer this over
+     * getBinding()+setBinding(), which races concurrent writers.
+     */
+    suspend fun updateBinding(
+        profileId: String,
+        transform: (ProfileBinding?) -> ProfileBinding?,
+    ): ProfileBinding?
+
     suspend fun removeBinding(profileId: String)
 
     suspend fun getAllBindings(): List<ProfileBinding>
@@ -53,4 +65,13 @@ interface ProfileBindingProvider {
 
     /** Refresh in-memory cache from the given snapshot. Used after MetadataIndexStore direct mutations. */
     suspend fun refreshFromMetadata(chains: Map<String, ProfileBinding>)
+
+    /**
+     * C-05: drop every in-memory binding cache and reload from disk.
+     * Must be called after the `overrides/` directory is replaced
+     * externally (backup restore); otherwise the next binding write
+     * persists the pre-restore table over the restored one. Default is a
+     * no-op for providers without a cache.
+     */
+    suspend fun invalidateCache() {}
 }

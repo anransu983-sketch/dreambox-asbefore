@@ -25,8 +25,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.suanran.dreambox.feature.editor.presentation.diagnostic.JsonDiagnosticsProvider
+import com.suanran.dreambox.feature.editor.presentation.diagnostic.SyntaxDiagnosticsProvider
 import com.suanran.dreambox.feature.editor.presentation.format.CodeFormatter
+import com.suanran.dreambox.feature.editor.presentation.format.FormatOutcome
 import com.suanran.dreambox.presentation.editor.LanguageScope
+import io.github.rosemoe.sora.lang.diagnostic.DiagnosticsContainer
 import io.github.rosemoe.sora.widget.CodeEditor
 
 class CodeEditorState(
@@ -45,38 +48,33 @@ class CodeEditorState(
     var content: String by mutableStateOf(initialContent)
         private set
 
-    var isModified: Boolean by mutableStateOf(false)
-        private set
+    /**
+     * ED-20: the last saved (or initially loaded) content. [isModified] is
+     * derived from it, so editing back to the original text — including via
+     * undo — clears the modified flag instead of leaving Save lit forever.
+     */
+    private var baselineContent: String by mutableStateOf(initialContent)
 
-    fun updateContent(newContent: String) {
-        if (content != newContent) {
-            content = newContent
-            isModified = true
-            editor?.setText(newContent)
-        }
-    }
-
-    fun loadContent(newContent: String) {
-        if (content != newContent) {
-            content = newContent
-            editor?.setText(newContent)
-        }
-        isModified = false
-        refreshHistoryState()
-    }
+    val isModified: Boolean
+        get() = content != baselineContent
 
     fun syncContentFromEditor() {
         editor?.text?.toString()?.let { editorContent ->
             if (content != editorContent) {
                 content = editorContent
-                isModified = true
             }
         }
         refreshHistoryState()
     }
 
-    fun resetModified() {
-        isModified = false
+    /**
+     * ED-11: mark exactly [savedContent] (the snapshot handed to onSave) as
+     * saved. Anything typed while the save was in flight still differs from
+     * the new baseline, so it stays modified instead of being swallowed by
+     * an unconditional reset.
+     */
+    fun markSaved(savedContent: String) {
+        baselineContent = savedContent
     }
 
     fun undo() {
@@ -98,36 +96,32 @@ class CodeEditorState(
         canRedoState = editor?.canRedo() == true
     }
 
-    fun format(): Boolean {
-        val formatted = CodeFormatter.format(content, language)
-        return if (formatted != null && formatted != content) {
-            content = formatted
-            editor?.setText(formatted)
-            isModified = true
-            true
-        } else {
-            false
+    /** ED-09: returns a distinguishable outcome so the UI can give feedback. */
+    fun format(): FormatOutcome {
+        val outcome = CodeFormatter.format(content, language)
+        if (outcome is FormatOutcome.Formatted) {
+            content = outcome.content
+            editor?.setText(outcome.content)
         }
+        return outcome
     }
 
     fun validate(): Boolean = CodeFormatter.validate(content, language)
 
-    fun updateDiagnostics() {
-        val editor = editor ?: return
-
-        when (language) {
-            LanguageScope.Json -> {
-                editor.diagnostics = JsonDiagnosticsProvider.analyze(content)
-            }
-            LanguageScope.Yaml,
-            LanguageScope.JavaScript,
-            LanguageScope.Text -> {
-                editor.diagnostics = null
-            }
-        }
+    /**
+     * ED-10: every language gets diagnostics now — JSON via org.json, YAML
+     * via a real YamlCodec parse, JavaScript via a balance check. This
+     * parses the full content, so callers debounce it and run it off the
+     * main thread (see CodeEditor, ED-18), then [applyDiagnostics] on main.
+     */
+    fun computeDiagnostics(): DiagnosticsContainer? = when (language) {
+        LanguageScope.Json -> JsonDiagnosticsProvider.analyze(content)
+        LanguageScope.Yaml -> SyntaxDiagnosticsProvider.analyzeYaml(content)
+        LanguageScope.JavaScript -> SyntaxDiagnosticsProvider.analyzeJavaScript(content)
+        LanguageScope.Text -> null
     }
 
-    fun clearDiagnostics() {
-        editor?.diagnostics = null
+    fun applyDiagnostics(diagnostics: DiagnosticsContainer?) {
+        editor?.diagnostics = diagnostics
     }
 }

@@ -57,7 +57,11 @@ abstract class TrafficStatisticsDao {
         // --- 合并前应用变更（按 dateMillis, appKey, slotIndex）---
         val mergedApp = LinkedHashMap<AppKey, AppTrafficDailyEntity>()
         for (delta in appDeltas) {
-            if (delta.uploadDelta <= 0L && delta.downloadDelta <= 0L) continue
+            // 单边负增量钳制为 0：只过滤双边非正会让负数直达
+            // ON CONFLICT 累加、扣减甚至扣负历史总量。
+            val uploadDelta = delta.uploadDelta.coerceAtLeast(0L)
+            val downloadDelta = delta.downloadDelta.coerceAtLeast(0L)
+            if (uploadDelta <= 0L && downloadDelta <= 0L) continue
             val key = AppKey(delta.dateMillis, delta.appKey, delta.slotIndex)
             val existing = mergedApp[key]
             if (existing == null) {
@@ -68,15 +72,15 @@ abstract class TrafficStatisticsDao {
                         slotIndex = delta.slotIndex,
                         packageName = delta.packageName,
                         appName = delta.appName,
-                        totalUpload = delta.uploadDelta,
-                        totalDownload = delta.downloadDelta,
+                        totalUpload = uploadDelta,
+                        totalDownload = downloadDelta,
                         lastActiveAt = delta.lastActiveAt,
                     )
             } else {
                 mergedApp[key] =
                     existing.copy(
-                        totalUpload = existing.totalUpload + delta.uploadDelta,
-                        totalDownload = existing.totalDownload + delta.downloadDelta,
+                        totalUpload = existing.totalUpload + uploadDelta,
+                        totalDownload = existing.totalDownload + downloadDelta,
                         packageName = existing.packageName ?: delta.packageName,
                         appName = if (existing.appName.isNotBlank()) existing.appName else delta.appName,
                         lastActiveAt = maxOf(existing.lastActiveAt, delta.lastActiveAt),
@@ -87,7 +91,9 @@ abstract class TrafficStatisticsDao {
         // --- 合并路由差异按 (dateMillis, appKey, routeKey, slotIndex) ---
         val mergedRoute = LinkedHashMap<RouteKey, RouteTrafficDailyEntity>()
         for (delta in routeDeltas) {
-            if (delta.uploadDelta <= 0L && delta.downloadDelta <= 0L) continue
+            val uploadDelta = delta.uploadDelta.coerceAtLeast(0L)
+            val downloadDelta = delta.downloadDelta.coerceAtLeast(0L)
+            if (uploadDelta <= 0L && downloadDelta <= 0L) continue
             val key = RouteKey(delta.dateMillis, delta.appKey, delta.routeKey, delta.slotIndex)
             val existing = mergedRoute[key]
             if (existing == null) {
@@ -98,15 +104,15 @@ abstract class TrafficStatisticsDao {
                         routeKey = delta.routeKey,
                         slotIndex = delta.slotIndex,
                         routeLabel = delta.routeLabel,
-                        totalUpload = delta.uploadDelta,
-                        totalDownload = delta.downloadDelta,
+                        totalUpload = uploadDelta,
+                        totalDownload = downloadDelta,
                         lastActiveAt = delta.lastActiveAt,
                     )
             } else {
                 mergedRoute[key] =
                     existing.copy(
-                        totalUpload = existing.totalUpload + delta.uploadDelta,
-                        totalDownload = existing.totalDownload + delta.downloadDelta,
+                        totalUpload = existing.totalUpload + uploadDelta,
+                        totalDownload = existing.totalDownload + downloadDelta,
                         routeLabel = if (existing.routeLabel.isNotBlank()) existing.routeLabel else delta.routeLabel,
                         lastActiveAt = maxOf(existing.lastActiveAt, delta.lastActiveAt),
                     )
@@ -182,7 +188,9 @@ abstract class TrafficStatisticsDao {
     open suspend fun recordHostBatch(hostDeltas: List<HostTrafficDelta>) {
         val merged = LinkedHashMap<HostKey, HostTrafficDailyEntity>()
         for (delta in hostDeltas) {
-            if (delta.uploadDelta <= 0L && delta.downloadDelta <= 0L) continue
+            val uploadDelta = delta.uploadDelta.coerceAtLeast(0L)
+            val downloadDelta = delta.downloadDelta.coerceAtLeast(0L)
+            if (uploadDelta <= 0L && downloadDelta <= 0L) continue
             val key = HostKey(delta.dateMillis, delta.hostKey, delta.slotIndex)
             val existing = merged[key]
             if (existing == null) {
@@ -191,15 +199,15 @@ abstract class TrafficStatisticsDao {
                         dateMillis = delta.dateMillis,
                         hostKey = delta.hostKey,
                         slotIndex = delta.slotIndex,
-                        totalUpload = delta.uploadDelta,
-                        totalDownload = delta.downloadDelta,
+                        totalUpload = uploadDelta,
+                        totalDownload = downloadDelta,
                         lastActiveAt = delta.lastActiveAt,
                     )
             } else {
                 merged[key] =
                     existing.copy(
-                        totalUpload = existing.totalUpload + delta.uploadDelta,
-                        totalDownload = existing.totalDownload + delta.downloadDelta,
+                        totalUpload = existing.totalUpload + uploadDelta,
+                        totalDownload = existing.totalDownload + downloadDelta,
                         lastActiveAt = maxOf(existing.lastActiveAt, delta.lastActiveAt),
                     )
             }
@@ -387,6 +395,10 @@ abstract class TrafficStatisticsDao {
     abstract fun getHostUsagesFlow(cutoffMillis: Long): Flow<List<HostTrafficUsage>>
 
     // 结束区域
+
+    /** 某天已入表的域名集合，供门面做单日种类封顶的准入判断。 */
+    @Query("SELECT DISTINCT host_key FROM host_traffic_daily WHERE date_millis = :dateMillis")
+    abstract suspend fun getHostKeysForDay(dateMillis: Long): List<String>
 
     // 区域保留与清除
 

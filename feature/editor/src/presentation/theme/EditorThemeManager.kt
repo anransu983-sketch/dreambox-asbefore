@@ -44,12 +44,15 @@ object EditorThemeManager {
     }
 
     @Suppress("TooGenericExceptionCaught")
-    fun applyTheme(editor: CodeEditor) {
+    fun applyTheme(editor: CodeEditor, isDark: Boolean) {
         try {
             val themeRegistry = ThemeRegistry.getInstance()
             editor.colorScheme = TextMateColorScheme.create(themeRegistry)
         } catch (_: Exception) { // fault barrier: TextMate/tm4e throws unspecified exceptions, fall back
-            editor.colorScheme = EditorColorSynchronizer.createColorScheme(false)
+            // ED-23: fall back to the current theme, not always light; the
+            // old constant false was only masked by the updateTheme call
+            // that happened to follow at the single call site.
+            editor.colorScheme = EditorColorSynchronizer.createColorScheme(isDark)
         }
     }
 

@@ -31,11 +31,14 @@ class ProfileLinksStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = exte
 
     val linkOpenMode by enumFlow(LinkOpenMode.IN_APP)
 
+    // C-03: link URLs commonly embed subscription tokens; whole list encrypted at rest,
+    // legacy plaintext JSON migrates on first read.
     val links by
-        jsonListFlow(
+        encryptedJsonListFlow(
             default = emptyList(),
             decode = { str -> decodeFromString<List<ProfileLink>>(str) },
             encode = { value -> encodeToString(value) },
+            key = "links",
         )
 
     val defaultLinkId by strFlow(default = "")

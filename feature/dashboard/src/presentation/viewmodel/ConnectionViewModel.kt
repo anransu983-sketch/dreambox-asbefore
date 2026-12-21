@@ -25,15 +25,11 @@ import androidx.lifecycle.viewModelScope
 import com.suanran.dreambox.core.contract.AppIdentityReader
 import com.suanran.dreambox.core.contract.ConnectionRepository
 import com.suanran.dreambox.core.model.AppIdentity
-import com.suanran.dreambox.core.model.ConnectionInfo
 import com.suanran.dreambox.core.model.ConnectionSnapshot
 import com.suanran.dreambox.core.util.ConnectionHistoryManager
-import com.suanran.dreambox.core.util.format.formatBytes
-import com.suanran.dreambox.core.util.format.formatSpeed
 import com.suanran.dreambox.feature.dashboard.domain.ConnectionCardData
 import com.suanran.dreambox.feature.dashboard.domain.ConnectionPollingUseCase
 import com.suanran.dreambox.feature.dashboard.domain.ConnectionSortMode
-import com.suanran.dreambox.locale.FlyTxt
 import com.suanran.dreambox.presentation.viewmodel.BaseViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,7 +42,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import timber.log.Timber
 
 // Re-export domain types for backward compatibility with Screen files
@@ -85,6 +80,14 @@ class ConnectionViewModel(
 
     private var pollingJob: Job? = null
 
+    /**
+     * nanoTime of the last successful poll, for per-second speed math
+     * (HOME-14). 0 = no usable previous sample (start/resume), so the first
+     * snapshot reports speed 0 instead of dividing by a stale interval.
+     */
+    @Volatile
+    private var lastSuccessfulPollNanos: Long = 0L
+
     val state: StateFlow<ConnectionState> get() = uiState
 
     fun resolveIdentity(metadata: JsonObject): AppIdentity = appIdentityResolver.resolve(metadata)
@@ -114,14 +117,22 @@ class ConnectionViewModel(
             initialValue = emptyList(),
         )
 
+    /**
+     * HOME-17: entering the connection page must not wipe the closed-
+     * connection history — it is scoped to the app process (see the hint on
+     * the Closed tab), not to one visit of this page. Only the polling
+     * snapshot cache is reset here.
+     */
     fun resetHistory() {
-        ConnectionHistoryManager.clear()
         pollingUseCase.resetCache()
+        lastSuccessfulPollNanos = 0L
     }
 
     @Suppress("TooGenericExceptionCaught")
     fun startPolling() {
         if (pollingJob?.isActive == true) return
+        // First snapshot after (re)start has no valid speed baseline.
+        lastSuccessfulPollNanos = 0L
 
         pollingJob = viewModelScope.launch(Dispatchers.IO) {
             while (true) {
@@ -129,8 +140,19 @@ class ConnectionViewModel(
                 runCatching {
                     val previousConnections = currentState.snapshot?.connections.orEmpty()
                     val snapshot = pollingUseCase.queryPollingSnapshot(currentState.snapshot)
+                    val nowNanos = System.nanoTime()
+                    val elapsedMs = if (lastSuccessfulPollNanos == 0L) {
+                        0L
+                    } else {
+                        (nowNanos - lastSuccessfulPollNanos) / 1_000_000L
+                    }
+                    lastSuccessfulPollNanos = nowNanos
                     nextDelayMs = pollingUseCase.computePollIntervalMs(snapshot.connections.size)
-                    val speedDeltas = pollingUseCase.computeSpeedDeltas(snapshot.connections, previousConnections)
+                    val speedDeltas = pollingUseCase.computeSpeedDeltas(
+                        snapshot.connections,
+                        previousConnections,
+                        elapsedMs,
+                    )
                     val connectionSpeeds = speedDeltas.mapValues { (_, v) ->
                         ConnectionSpeed(uploadPerSecond = v.first, downloadPerSecond = v.second)
                     }
@@ -148,7 +170,17 @@ class ConnectionViewModel(
                     if (error is kotlinx.coroutines.CancellationException) throw error
                     Timber.w(error, "Failed to poll connections")
                     nextDelayMs = ConnectionPollingUseCase.POLL_INTERVAL_SLOW_MS
-                    updateState { it.copy(error = error.message, isRefreshing = false) }
+                    // HOME-15: a failed poll must end the loading state and
+                    // surface an error; the screen renders state.error and
+                    // marks any retained snapshot as possibly stale.
+                    updateState {
+                        it.copy(
+                            error = error.message?.takeIf { msg -> msg.isNotBlank() }
+                                ?: "连接查询失败，核心可能未运行",
+                            isLoading = false,
+                            isRefreshing = false,
+                        )
+                    }
                 }
                 delay(nextDelayMs)
             }
@@ -158,6 +190,7 @@ class ConnectionViewModel(
     fun pausePolling() {
         pollingJob?.cancel()
         pollingJob = null
+        lastSuccessfulPollNanos = 0L
     }
 
     fun resumePolling() {
@@ -168,6 +201,7 @@ class ConnectionViewModel(
     fun stopPolling() {
         pollingJob?.cancel()
         pollingJob = null
+        lastSuccessfulPollNanos = 0L
         pollingUseCase.resetCache()
     }
 
@@ -192,7 +226,12 @@ class ConnectionViewModel(
             runCatching { connectionRepository.closeConnection(id) }
                 .onFailure { error ->
                     Timber.w(error, "Failed to close connection: %s", id)
-                    updateState { it.copy(error = error.message) }
+                    updateState {
+                        it.copy(
+                            error = error.message?.takeIf { msg -> msg.isNotBlank() }
+                                ?: "关闭连接失败",
+                        )
+                    }
                 }
                 .getOrDefault(false)
         }
@@ -205,7 +244,12 @@ class ConnectionViewModel(
                 true
             }.onFailure { error ->
                 Timber.w(error, "Failed to close all connections")
-                updateState { it.copy(error = error.message) }
+                updateState {
+                    it.copy(
+                        error = error.message?.takeIf { msg -> msg.isNotBlank() }
+                            ?: "关闭全部连接失败",
+                    )
+                }
             }.getOrDefault(false)
         }
     }

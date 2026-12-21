@@ -79,7 +79,8 @@ class AppSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = exter
     // 探针面板服务器地址
     override val probeServerUrl by strFlow("https://probe.suanran9527.com")
     // s-ui 面板地址（用户自建）
-    override val suiPanelUrl by strFlow("")
+    // C-03: user panel address encrypted at rest (legacy plaintext migrates on read).
+    override val suiPanelUrl by encryptedStrFlow("", key = "suiPanelUrl")
     // 高武门派插件（HostSect）
     override val sectPathId by strFlow("")
     override val sectJoinedAt by longFlow(0L)
@@ -116,10 +117,15 @@ class AppSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = exter
      * upgrading users keep their saved quote, author, wallpaper and crop framing.
      */
     private fun migrateLegacyHomeKeys() {
-        if (mmkv.decodeBool("_legacyHomeKeysMigrated", false)) return
-        fun moveString(old: String, new: String) { if (mmkv.containsKey(old) && !mmkv.containsKey(new)) { mmkv.decodeString(old)?.let { mmkv.encode(new, it) } } }
-        fun moveFloat(old: String, new: String) { if (mmkv.containsKey(old) && !mmkv.containsKey(new)) { mmkv.encode(new, mmkv.decodeFloat(old, 0f)) } }
-        fun moveBool(old: String, new: String) { if (mmkv.containsKey(old) && !mmkv.containsKey(new)) { mmkv.encode(new, mmkv.decodeBool(old, false)) } }
+        // C-27: once migrated, still sweep residual acg* keys left by older builds.
+        if (mmkv.decodeBool("_legacyHomeKeysMigrated", false)) {
+            LEGACY_HOME_KEYS.forEach { if (mmkv.containsKey(it)) mmkv.removeValueForKey(it) }
+            return
+        }
+        var allCopied = true
+        fun moveString(old: String, new: String) { if (mmkv.containsKey(old) && !mmkv.containsKey(new)) { val v = mmkv.decodeString(old); if (v == null || !mmkv.encode(new, v)) allCopied = false } }
+        fun moveFloat(old: String, new: String) { if (mmkv.containsKey(old) && !mmkv.containsKey(new)) { if (!mmkv.encode(new, mmkv.decodeFloat(old, 0f))) allCopied = false } }
+        fun moveBool(old: String, new: String) { if (mmkv.containsKey(old) && !mmkv.containsKey(new)) { if (!mmkv.encode(new, mmkv.decodeBool(old, false))) allCopied = false } }
         moveString("acgWallpaperUri", "moeWallpaperUri")
         moveString("acgWallpaperSourceUri", "moeWallpaperSourceUri")
         moveString("acgHomeQuote", "moeHomeQuote")
@@ -128,7 +134,17 @@ class AppSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = exter
         moveFloat("acgWallpaperBiasX", "moeWallpaperBiasX")
         moveFloat("acgWallpaperBiasY", "moeWallpaperBiasY")
         moveBool("acgSidebarExpanded", "moeSidebarExpanded")
-        mmkv.encode("_legacyHomeKeysMigrated", true)
+        if (!allCopied) return // keep legacy keys and retry next launch; never lose values
+        if (mmkv.encode("_legacyHomeKeysMigrated", true)) {
+            LEGACY_HOME_KEYS.forEach { if (mmkv.containsKey(it)) mmkv.removeValueForKey(it) }
+        }
+    }
+
+    private companion object {
+        val LEGACY_HOME_KEYS = listOf(
+            "acgWallpaperUri", "acgWallpaperSourceUri", "acgHomeQuote", "acgHomeQuoteAuthor",
+            "acgWallpaperZoom", "acgWallpaperBiasX", "acgWallpaperBiasY", "acgSidebarExpanded",
+        )
     }
 }
 
@@ -138,7 +154,8 @@ class AppSettingsStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = exter
 class WebDavSettings(mmkv: MMKV) : MMKVPreference(externalMmkv = mmkv), WebDavSettingsReader {
     override val webDavUrl by strFlow("")
     override val webDavAccount by strFlow("")
-    override val webDavPassword by strFlow("")
+    // C-03: encrypted at rest via KeyVault; legacy plaintext migrates on first read.
+    override val webDavPassword by encryptedStrFlow("", key = "webDavPassword")
     override val webDavDir by strFlow("FlyCat")
 }
 

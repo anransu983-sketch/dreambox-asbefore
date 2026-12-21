@@ -21,55 +21,75 @@
 
 package com.suanran.dreambox.feature.dashboard.domain
 
+import com.suanran.dreambox.core.contract.ConnectionRepository
 import com.suanran.dreambox.core.contract.RuntimeRuleRepository
 import com.suanran.dreambox.core.model.RuntimeRule
+import kotlinx.coroutines.flow.StateFlow
 import timber.log.Timber
 
 /**
  * Encapsulates the rule toggle business logic: debounce, optimistic update,
- * rollback on failure, and silent calibration after settling.
+ * and rollback on failure.
  *
- * Extracted from RulesViewModel to separate domain concerns from UI state management.
+ * HOME-31: queryRules 类调用在核心侧有断代理副作用的风险，dashboard 侧做门控——
+ * 代理未运行时绝不查询；开关成功后也不再无条件「校准重查」，一致性靠乐观更新
+ * 与失败回滚维护，用户手动刷新时才重新查询。
  */
 class RuleToggleUseCase(
     private val runtimeRuleRepository: RuntimeRuleRepository,
+    private val connectionRepository: ConnectionRepository,
 ) {
     companion object {
         const val TOGGLE_DEBOUNCE_MS = 250L
-        const val SILENT_CALIBRATION_MS = 2_500L
     }
 
-    /** Query all rules from the runtime. */
-    suspend fun queryRules(): List<RuntimeRule> = runtimeRuleRepository.queryRules()
+    /** 代理运行状态（来自连接仓库的运行时快照，不触发规则查询）。 */
+    val isProxyRunning: StateFlow<Boolean> get() = connectionRepository.isRunning
 
     /**
-     * Apply a debounced toggle to the runtime.
-     * Returns [ToggleResult.Success] if the toggle was applied, or
-     * [ToggleResult.Failed] with the original rule for rollback.
+     * 仅当代理运行时查询规则；未运行返回 null 且不发出任何查询（HOME-31）。
+     * 查询失败抛异常，由调用方区分「查询失败」与「未运行」，不得互相冒充。
      */
-    suspend fun applyToggle(index: Int, desiredEnabled: Boolean): ToggleResult {
+    suspend fun queryRulesIfRunning(): List<RuntimeRule>? {
+        if (!connectionRepository.isRunning.value) return null
+        return runtimeRuleRepository.queryRules()
+    }
+
+    /**
+     * Apply a debounced toggle to the runtime. 未运行时不发出调用直接失败。
+     * [expected] 为拨动时看到的规则身份（type/payload/proxy），仅用于日志与
+     * 调用方在发出前做身份核对；核心接口只按 index 寻址，身份竞态的残余风险
+     * 需核心侧支持带身份校验的接口才能彻底消除。
+     */
+    suspend fun applyToggle(
+        index: Int,
+        desiredEnabled: Boolean,
+        expected: RuntimeRule? = null,
+    ): ToggleResult {
+        if (!connectionRepository.isRunning.value) {
+            return ToggleResult.Failed(IllegalStateException("核心未运行，未发送规则开关"))
+        }
         val disabled = !desiredEnabled
         return runCatching { runtimeRuleRepository.setRuleDisabled(index, disabled) }
             .fold(
                 onSuccess = { ok ->
-                    if (ok) ToggleResult.Success
-                    else ToggleResult.Failed(IllegalStateException("setRuleDisabled returned false"))
+                    if (ok) {
+                        ToggleResult.Success
+                    } else {
+                        ToggleResult.Failed(IllegalStateException("setRuleDisabled returned false"))
+                    }
                 },
                 onFailure = { error ->
-                    Timber.w(error, "Failed to toggle rule index=%s", index)
+                    Timber.w(
+                        error,
+                        "Failed to toggle rule index=%s type=%s payload=%s",
+                        index,
+                        expected?.type,
+                        expected?.payload,
+                    )
                     ToggleResult.Failed(error)
                 },
             )
-    }
-
-    /**
-     * Perform silent calibration: re-query rules and return them if they differ
-     * from the current set. Returns null if no update is needed or on failure.
-     */
-    suspend fun calibrateIfNeeded(currentRules: List<RuntimeRule>): List<RuntimeRule>? {
-        return runCatching { runtimeRuleRepository.queryRules() }
-            .getOrNull()
-            ?.takeIf { it != currentRules }
     }
 
     /** Filter rules by search query. */

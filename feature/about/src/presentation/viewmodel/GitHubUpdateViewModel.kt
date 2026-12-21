@@ -30,6 +30,20 @@ class GitHubUpdateViewModel(
     val uiState: StateFlow<GitHubUpdateUiState> = _uiState.asStateFlow()
     val downloadProgress: StateFlow<UpdateDownloadProgress> = updateManager.downloadProgress
     private var downloadJob: Job? = null
+
+    init {
+        // HOME-49：自动检查挂起的候选在这里消费展示；用户关闭弹窗前
+        // 不 markPrompted，提示机会不会被后台检查烧掉。
+        viewModelScope.launch {
+            updateManager.pendingCandidate.collect { candidate ->
+                if (candidate != null && _uiState.value.candidate == null &&
+                    !_uiState.value.isChecking
+                ) {
+                    _uiState.value = _uiState.value.copy(candidate = candidate)
+                }
+            }
+        }
+    }
     fun checkForUpdate() {
         if (_uiState.value.isChecking) return
         val source = FixedUpdateSource
@@ -68,6 +82,7 @@ class GitHubUpdateViewModel(
         downloadJob = viewModelScope.launch {
             updateManager.downloadAndInstall(candidate, selectedPackage)
                 .onSuccess {
+                    updateManager.acknowledgeCandidate(candidate)
                     _uiState.value = _uiState.value.copy(
                         candidate = null,
                         message = FlyTxt.Component.Update.Message.InstallPromptOpened,
@@ -81,7 +96,12 @@ class GitHubUpdateViewModel(
                             throwable.message ?: FlyTxt.Util.Error.UnknownError,
                         )
                     }
-                    _uiState.value = _uiState.value.copy(message = message)
+                    // HOME-53：失败/取消保留候选，弹窗不关、可直接重试；
+                    // 旧实现弹窗关闭后候选不重弹，只能重新检查。
+                    _uiState.value = _uiState.value.copy(
+                        candidate = candidate,
+                        message = message,
+                    )
                 }
         }
     }
@@ -89,6 +109,8 @@ class GitHubUpdateViewModel(
         updateManager.cancelDownload()
     }
     fun dismissCandidate() {
+        // 用户真正看到并关闭后才记录已提示（HOME-49）。
+        _uiState.value.candidate?.let { updateManager.acknowledgeCandidate(it) }
         _uiState.value = _uiState.value.copy(candidate = null)
     }
     fun consumeMessage() {

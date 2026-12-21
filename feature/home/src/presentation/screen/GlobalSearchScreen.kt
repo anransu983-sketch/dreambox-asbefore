@@ -19,6 +19,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.suanran.dreambox.core.contract.NetworkSettingsReader
 import com.suanran.dreambox.core.contract.ProxyGroupRepository
 import com.suanran.dreambox.core.model.profile.Profile
 import com.suanran.dreambox.core.model.proxy.Proxy
@@ -31,6 +32,8 @@ import com.suanran.dreambox.presentation.navigation.Route
 import com.suanran.dreambox.presentation.theme.AppTheme
 import com.suanran.dreambox.presentation.util.toast
 import com.suanran.dreambox.runtime.api.contract.ProfileRepositoryContract
+import com.suanran.dreambox.runtime.api.contract.ProxyControlContract
+import com.suanran.dreambox.runtime.api.contract.RuntimeStateMapper
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -70,6 +73,8 @@ fun GlobalSearchScreen(navigator: Navigator) {
     val scrollBehavior = MiuixScrollBehavior()
     val groupRepo = koinInject<ProxyGroupRepository>()
     val profileRepo = koinInject<ProfileRepositoryContract>()
+    val proxyControl = koinInject<ProxyControlContract>()
+    val networkSettings = koinInject<NetworkSettingsReader>()
     val groups by groupRepo.proxyGroups.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -78,7 +83,13 @@ fun GlobalSearchScreen(navigator: Navigator) {
     val focusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
-        profiles = runCatching { profileRepo.queryAllProfiles() }.getOrDefault(emptyList())
+        // HOME-60：读取失败明确提示，不伪装成没有配置。
+        runCatching { profileRepo.queryAllProfiles() }
+            .onSuccess { profiles = it }
+            .onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                context.toast("读取配置失败：${error.message ?: "未知错误"}")
+            }
         runCatching { focusRequester.requestFocus() }
     }
 
@@ -165,9 +176,14 @@ fun GlobalSearchScreen(navigator: Navigator) {
                     val (group, node) = matchedNodes[index]
                     SearchRow(
                         title = node.name,
-                        subtitle = "${group.name} · ${if (node.delay > 0) "${node.delay}ms" else "未测速"}",
+                        // HOME-04：65535 等哨兵不是延迟，标失败不报假数。
+                        subtitle = "${group.name} · ${when {
+                            node.delay in 1..5000 -> "${node.delay}ms"
+                            node.delay > 5000 || node.delay < 0 -> "测速失败"
+                            else -> "未测速"
+                        }}",
                         onClick = {
-                            if (group.type == Proxy.Type.Selector) {
+                            if (Proxy.Type.canonicalGroupType(group.type) == Proxy.Type.Selector) {
                                 scope.launch {
                                     val ok = groupRepo.selectProxy(group.name, node.name)
                                     context.toast(if (ok) "已切换到 ${node.name}" else "切换失败，看看核心是不是在运行")
@@ -188,9 +204,50 @@ fun GlobalSearchScreen(navigator: Navigator) {
                         subtitle = "点按设为当前配置",
                         onClick = {
                             scope.launch {
-                                runCatching { profileRepo.setActiveProfile(profile.uuid) }
-                                    .onSuccess { context.toast("当前配置已切换为 ${profile.name}") }
-                                    .onFailure { context.toast("切换失败：${it.message ?: "未知错误"}") }
+                                // HOME-61：运行中切配置必须重启核心才生效，
+                                // 只 setActiveProfile 就报「已切换」是假成功；
+                                // 重启失败回滚活动配置。未运行则如实说明
+                                // 下次连接生效。
+                                val previousUuid = runCatching {
+                                    profileRepo.queryActiveProfile()?.uuid
+                                }.getOrNull()
+                                val running = RuntimeStateMapper.isActuallyRunning(
+                                    proxyControl.runtimeSnapshot.value,
+                                )
+                                var activeChanged = false
+                                runCatching {
+                                    profileRepo.setActiveProfile(profile.uuid)
+                                    activeChanged = true
+                                    if (running) {
+                                        proxyControl.startProxy(networkSettings.runMode.value)
+                                    }
+                                }.onSuccess {
+                                    context.toast(
+                                        if (running) {
+                                            "当前配置已切换为 ${profile.name}"
+                                        } else {
+                                            "已设为当前配置：${profile.name}，下次连接生效"
+                                        },
+                                    )
+                                }.onFailure { error ->
+                                    if (error is kotlinx.coroutines.CancellationException) {
+                                        throw error
+                                    }
+                                    val rollbackNote =
+                                        if (activeChanged && previousUuid != null) {
+                                            runCatching {
+                                                profileRepo.setActiveProfile(previousUuid)
+                                            }.fold(
+                                                onSuccess = { "，已回滚到原配置" },
+                                                onFailure = { "，且回滚原配置失败，请手动切回" },
+                                            )
+                                        } else {
+                                            ""
+                                        }
+                                    context.toast(
+                                        "切换失败：${error.message ?: "未知错误"}$rollbackNote",
+                                    )
+                                }
                             }
                         },
                     )

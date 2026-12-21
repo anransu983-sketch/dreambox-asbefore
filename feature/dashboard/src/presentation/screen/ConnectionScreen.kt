@@ -127,9 +127,10 @@ fun ConnectionScreen(navigator: Navigator) {
         mutableStateOf<com.suanran.dreambox.core.model.ConnectionInfo?>(null)
     }
     var showDetailSheet by remember { mutableStateOf(false) }
+    var showCloseAllConfirm by remember { mutableStateOf(false) }
     // 一键加规则：长按连接卡 → 把域名设为直连/代理/拦截（写入「快速规则」覆写）。
     val quickRulesRepo = org.koin.compose.koinInject<com.suanran.dreambox.core.contract.QuickRulesRepository>()
-    val quickRuleContext = androidx.compose.ui.platform.LocalContext.current
+    val screenContext = androidx.compose.ui.platform.LocalContext.current
     var quickRuleTarget by remember { mutableStateOf<ConnectionCardItem?>(null) }
 
     // 1.254：按出口过滤最近请求（Surge 请求列表按策略分组的借鉴）：null = 全部，
@@ -164,6 +165,8 @@ fun ConnectionScreen(navigator: Navigator) {
     val emptyStateText =
         when {
             state.isLoading -> FlyTxt.Connection.Loading
+            // HOME-15: a query failure is not "no connections".
+            state.error != null -> "连接查询失败：${state.error}"
             state.searchQuery.isNotEmpty() -> FlyTxt.Connection.NoResults
             else -> FlyTxt.Connection.Empty
         }
@@ -207,33 +210,21 @@ fun ConnectionScreen(navigator: Navigator) {
             viewModel.stopPolling()
         }
     }
-    // Stop polling when app goes to background, resume on foreground (unless detail sheet is open)
+    // Stop polling when app goes to background, resume on foreground.
+    // HOME-16: opening the detail sheet no longer pauses polling — the
+    // snapshot effect above refreshes the open detail (bytes/duration)
+    // from each new snapshot, which only works while polling continues.
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, showDetailSheet) {
-        var wasPollingBeforePause = false
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> {
-                    wasPollingBeforePause = !showDetailSheet
-                    viewModel.pausePolling()
-                }
-                Lifecycle.Event.ON_RESUME -> {
-                    if (wasPollingBeforePause) {
-                        viewModel.resumePolling()
-                    }
-                }
+                Lifecycle.Event.ON_PAUSE -> viewModel.pausePolling()
+                Lifecycle.Event.ON_RESUME -> viewModel.resumePolling()
                 else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-    LaunchedEffect(showDetailSheet) {
-        if (showDetailSheet) {
-            viewModel.pausePolling()
-        } else {
-            viewModel.resumePolling()
-        }
     }
 
     Scaffold(
@@ -276,15 +267,9 @@ fun ConnectionScreen(navigator: Navigator) {
                             }
                         }
                     }
-                    IconButton(onClick = {
-                        scope.launch {
-                            val closed = viewModel.closeAllConnections()
-                            if (closed) {
-                                showDetailSheet = false
-                                selectedConnection = null
-                            }
-                        }
-                    }) {
+                    // HOME-18: closing every connection needs confirmation;
+                    // a stray tap must not drop all traffic.
+                    IconButton(onClick = { showCloseAllConfirm = true }) {
                         Icon(
                             imageVector = MiuixIcons.Delete,
                             contentDescription = FlyTxt.Connection.CloseAll,
@@ -324,6 +309,40 @@ fun ConnectionScreen(navigator: Navigator) {
                     selectedTabIndex = selectedTabIndex,
                     onTabSelected = { selectedTabIndex = it },
                 )
+            }
+
+            // HOME-15: surface polling/close failures; a retained list under
+            // an error is stale data, not live state.
+            state.error?.let { errorText ->
+                item {
+                    Text(
+                        text = if (state.snapshot == null) {
+                            "连接查询失败：$errorText"
+                        } else {
+                            "刷新失败，下方为上次数据（可能已过期）：$errorText"
+                        },
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.error,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { viewModel.clearError() }
+                            .padding(top = spacing.space12),
+                    )
+                }
+            }
+
+            // HOME-17: state the scope of the closed list honestly.
+            if (state.selectedTab == ConnectionTab.CLOSED) {
+                item {
+                    Text(
+                        text = "仅记录本次运行期间观察到的已关闭连接（最多 100 条），重启应用后清空。",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = spacing.space12),
+                    )
+                }
             }
 
             if (exits.isNotEmpty()) {
@@ -384,9 +403,13 @@ fun ConnectionScreen(navigator: Navigator) {
                         onClose = {
                             scope.launch {
                                 val closed = viewModel.closeConnection(connection.connectionInfo.id)
-                                if (closed && selectedConnection?.id == connection.connectionInfo.id) {
-                                    showDetailSheet = false
-                                    selectedConnection = null
+                                if (closed) {
+                                    if (selectedConnection?.id == connection.connectionInfo.id) {
+                                        showDetailSheet = false
+                                        selectedConnection = null
+                                    }
+                                } else {
+                                    screenContext.toast("关闭连接失败，连接可能已结束或核心未运行")
                                 }
                             }
                         },
@@ -396,9 +419,38 @@ fun ConnectionScreen(navigator: Navigator) {
             }
         }
 
+        com.suanran.dreambox.presentation.component.dialog.AppConfirmDialog(
+            show = showCloseAllConfirm,
+            title = FlyTxt.Connection.CloseAll,
+            message = "将立即断开当前全部 ${state.totalConnections} 条连接，正在进行的下载/通话会被中断。确定关闭？",
+            onDismissRequest = { showCloseAllConfirm = false },
+            onConfirm = {
+                showCloseAllConfirm = false
+                scope.launch {
+                    val closed = viewModel.closeAllConnections()
+                    if (closed) {
+                        showDetailSheet = false
+                        selectedConnection = null
+                    } else {
+                        // HOME-15: failure must be visible, not silent.
+                        screenContext.toast("关闭全部连接失败，核心可能未运行")
+                    }
+                }
+            },
+            confirmText = "全部关闭",
+        )
+
         // 一键加规则弹窗
         val qrTarget = quickRuleTarget
         val qrHost = remember(qrTarget) { qrTarget?.let { quickRuleHostOf(it.connectionInfo.metadata) } }
+        // HOME-19: an unparseable/invalid target host must not silently do
+        // nothing on long-press, and must never reach the rule file.
+        LaunchedEffect(qrTarget, qrHost) {
+            if (qrTarget != null && qrHost == null) {
+                screenContext.toast("无法识别该连接的目标主机，未添加规则")
+                quickRuleTarget = null
+            }
+        }
         com.suanran.dreambox.presentation.component.dialog.AppDialog(
             show = qrTarget != null && qrHost != null,
             title = qrHost ?: "",
@@ -406,7 +458,12 @@ fun ConnectionScreen(navigator: Navigator) {
         ) {
             if (qrTarget != null && qrHost != null) {
                 val isIp = isIpLiteral(qrHost)
-                val proxyTarget = qrTarget.connectionInfo.chains.lastOrNull()?.takeIf { it.isNotBlank() }
+                // HOME-19: a policy name containing a comma/newline would
+                // corrupt the comma-separated rule line, so it is not
+                // offered as a target at all.
+                val rawProxyTarget = qrTarget.connectionInfo.chains.lastOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                val proxyTarget = rawProxyTarget?.takeIf { isSafeRulePolicy(it) }
                 Column(modifier = Modifier.fillMaxWidth()) {
                     listOfNotNull(
                         "设为直连" to "DIRECT",
@@ -423,20 +480,34 @@ fun ConnectionScreen(navigator: Navigator) {
                                     val line = quickRuleLine(qrHost, isIp, policy)
                                     quickRuleTarget = null
                                     scope.launch {
-                                        val added = quickRulesRepo.addQuickRule(line)
-                                        quickRuleContext.toast(
-                                            if (added) "已加入快速规则：$line" else "这条快速规则已经有了",
+                                        val added = runCatching {
+                                            quickRulesRepo.addQuickRule(line)
+                                        }.getOrNull()
+                                        screenContext.toast(
+                                            when (added) {
+                                                true -> "已写入快速规则：$line"
+                                                false -> "这条快速规则已经有了"
+                                                null -> "写入快速规则失败，未添加"
+                                            },
                                         )
                                     }
                                 }
                                 .padding(vertical = spacing.space12),
                         )
                     }
+                    if (rawProxyTarget != null && proxyTarget == null) {
+                        Text(
+                            text = "当前出口名称含逗号等字符，无法安全写入规则，已隐藏「设为代理」选项。",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = spacing.space6),
+                        )
+                    }
                     Text(
                         text = if (isIp) {
-                            "按 IP-CIDR 精确匹配这一个地址，立即对当前配置生效（写入「快速规则」覆写）。"
+                            "按 IP 精确匹配这一个地址，写入「快速规则」覆写并请求重新应用到当前配置。"
                         } else {
-                            "按域名后缀匹配，包含全部子域名，立即对当前配置生效（写入「快速规则」覆写）。"
+                            "按域名后缀匹配，包含全部子域名，写入「快速规则」覆写并请求重新应用到当前配置。"
                         },
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -667,23 +738,148 @@ private fun formatStartTimeHms(start: String): String {
 }
 
 
-/** 连接的目标主机：嗅探域名优先，其次 host，再次目标 IP。 */
+/**
+ * 连接的目标主机：嗅探域名优先，其次 host，再次目标 IP。
+ *
+ * HOME-19: the result is validated before it can reach a rule line.
+ * - IPv6 literals are kept whole (the old substringBefore(':') turned
+ *   2001:db8::1 into "2001"); a port is only stripped from bracketed
+ *   "[v6]:port" or single-colon "host:port" forms.
+ * - IPv4 must be four 0–255 octets (999.999.999.999 is rejected, not
+ *   turned into an illegal IP-CIDR).
+ * - Domains are IDN-normalized and label-checked; commas, whitespace,
+ *   newlines, slashes etc. are rejected instead of being spliced into
+ *   the comma-separated rule.
+ * Returns null when nothing usable is present.
+ */
 private fun quickRuleHostOf(metadata: kotlinx.serialization.json.JsonObject): String? {
     fun field(key: String): String? =
-        metadata[key]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }?.trim()?.takeIf { it.isNotBlank() }
+        metadata[key]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+            ?.trim()?.takeIf { it.isNotBlank() }
     val raw = field("sniffHost") ?: field("host") ?: field("destinationIP") ?: return null
-    return raw.substringBefore(':').lowercase().trimEnd('.').takeIf { it.isNotBlank() }
+    return normalizeQuickRuleHost(raw)
 }
 
-private fun isIpLiteral(host: String): Boolean =
-    host.contains(':') || (host.count { it == '.' } == 3 && host.all { it.isDigit() || it == '.' })
+private fun normalizeQuickRuleHost(raw: String): String? {
+    var host = raw.trim()
+    if (host.isEmpty() || host.any { it.isWhitespace() || it.isISOControl() }) return null
+    if (host.contains("://") || host.contains('/') || host.contains('@') ||
+        host.contains(',') || host.contains('#') || host.contains('?')
+    ) {
+        return null
+    }
+    if (host.startsWith("[")) {
+        // [IPv6] or [IPv6]:port
+        val close = host.indexOf(']')
+        if (close < 0) return null
+        val inside = host.substring(1, close)
+        val rest = host.substring(close + 1)
+        if (rest.isNotEmpty() && !(rest.startsWith(":") && isValidPort(rest.drop(1)))) return null
+        return inside.lowercase().takeIf { isValidIpv6(it) }
+    }
+    val colonCount = host.count { it == ':' }
+    if (colonCount >= 2) {
+        // Bare IPv6 literal (no port): keep whole, validate strictly.
+        // Zone ids (%eth0) are not valid in rules.
+        if (host.contains('%')) return null
+        return host.lowercase().takeIf { isValidIpv6(it) }
+    }
+    if (colonCount == 1) {
+        val port = host.substringAfter(':')
+        if (!isValidPort(port)) return null
+        host = host.substringBefore(':')
+    }
+    host = host.lowercase().trimEnd('.')
+    if (host.isEmpty()) return null
+    if (host.all { it.isDigit() || it == '.' }) {
+        return host.takeIf { isValidIpv4(it) }
+    }
+    return normalizeDomain(host)
+}
+
+private fun isValidPort(port: String): Boolean {
+    if (port.isEmpty() || port.length > 5 || !port.all { it.isDigit() }) return false
+    return port.toInt() in 1..65535
+}
+
+private fun isValidIpv4(host: String): Boolean {
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    return parts.all { part ->
+        part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+            // Reject leading zeros ("010") — parsers disagree on octal.
+            (part.length == 1 || part[0] != '0') &&
+            part.toInt() in 0..255
+    }
+}
+
+private fun isValidIpv6(host: String): Boolean {
+    if (host.isEmpty() || host.contains(":::")) return false
+    val doubleColon = host.indexOf("::")
+    if (doubleColon >= 0 && host.indexOf("::", doubleColon + 2) >= 0) return false
+    if (doubleColon < 0 && (host.startsWith(":") || host.endsWith(":"))) return false
+
+    fun groupCount(part: String): Int? {
+        if (part.isEmpty()) return 0
+        val groups = part.split(':')
+        var count = 0
+        for ((index, group) in groups.withIndex()) {
+            when {
+                group.contains('.') -> {
+                    // Embedded IPv4 tail counts as two groups, must be last.
+                    if (index != groups.lastIndex || !isValidIpv4(group)) return null
+                    count += 2
+                }
+                group.length in 1..4 && group.all {
+                    it.isDigit() || it in 'a'..'f' || it in 'A'..'F'
+                } -> count += 1
+                else -> return null
+            }
+        }
+        return count
+    }
+
+    return if (doubleColon >= 0) {
+        val left = groupCount(host.substring(0, doubleColon)) ?: return false
+        val right = groupCount(host.substring(doubleColon + 2)) ?: return false
+        // "::" must compress at least one group of zeros.
+        left + right < 8
+    } else {
+        groupCount(host) == 8
+    }
+}
+
+private fun normalizeDomain(host: String): String? {
+    val ascii = runCatching { java.net.IDN.toASCII(host) }.getOrNull() ?: return null
+    if (ascii.length > 253) return null
+    val labels = ascii.split('.')
+    if (labels.isEmpty()) return null
+    // An all-numeric final label is a malformed IP, not a domain.
+    if (labels.last().all { it.isDigit() }) return null
+    val labelOk = labels.all { label ->
+        label.length in 1..63 &&
+            !label.startsWith("-") && !label.endsWith("-") &&
+            label.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+    }
+    return if (labelOk) ascii.lowercase() else null
+}
+
+private fun isIpLiteral(host: String): Boolean = isValidIpv4(host) || isValidIpv6(host)
+
+/**
+ * HOME-19: policy names are spliced into a comma-separated rule line, so
+ * commas, quotes and control characters (incl. newlines) are unsafe.
+ * Leading/trailing whitespace would also change the referenced name.
+ */
+private fun isSafeRulePolicy(policy: String): Boolean =
+    policy.isNotBlank() && policy == policy.trim() &&
+        policy.none { it == ',' || it == '"' || it == '\'' || it.isISOControl() }
 
 private fun quickRuleLine(host: String, isIp: Boolean, policy: String): String =
-    if (isIp) {
-        val cidr = if (host.contains(':')) "$host/128" else "$host/32"
-        "IP-CIDR,$cidr,$policy"
-    } else {
-        "DOMAIN-SUFFIX,$host,$policy"
+    when {
+        isIp && host.contains(':') -> "IP-CIDR6,$host/128,$policy"
+        isIp -> "IP-CIDR,$host/32,$policy"
+        else -> "DOMAIN-SUFFIX,$host,$policy"
     }
 
 /** 按出口过滤用的小芯片（1.254）：选中实心主色、未选描边。 */

@@ -31,21 +31,23 @@ import com.suanran.dreambox.core.model.traffic.FootprintDay
 import com.suanran.dreambox.core.model.traffic.HostTrafficUsage
 import com.suanran.dreambox.core.model.traffic.NodeTrafficUsage
 import com.suanran.dreambox.core.model.traffic.StatisticsTimeRange
-import com.suanran.dreambox.core.model.traffic.TimeSlotTraffic
 import com.suanran.dreambox.presentation.component.chart.TimeSlotTrafficItem
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
-import java.util.Calendar
-import java.util.Date
-import java.util.Locale
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import timber.log.Timber
 
 enum class AppSortMode { NAME, UPLOAD, DOWNLOAD, TOTAL }
 
@@ -60,23 +62,86 @@ class TrafficStatisticsViewModel(private val trafficStatisticsStore: TrafficStat
             appSortAscending.value = !appSortAscending.value
         } else {
             appSortMode.value = mode
-            appSortAscending.value = true
+            // HOME-25: name defaults to A→Z (↑); numeric modes default to
+            // largest-first, which is descending (↓). The arrow in the UI
+            // must describe the actual order.
+            appSortAscending.value = mode == AppSortMode.NAME
         }
     }
 
+    fun setTimeRange(range: StatisticsTimeRange) {
+        selectedTimeRange.value = range
+    }
+
+    /**
+     * HOME-21: request clearing all statistics.
+     *
+     * The repository contract is fire-and-forget (`clearAll(): Unit`, the
+     * store launches the actual delete internally), so success of the
+     * underlying delete cannot be confirmed here. Returns false only when
+     * the request itself throws; callers must word the feedback as
+     * "已请求清除", not "清除成功".
+     */
+    fun clearAllStatistics(): Boolean =
+        runCatching { trafficStatisticsStore.clearAll() }
+            .onFailure { Timber.w(it, "Failed to request clearing traffic statistics") }
+            .isSuccess
+
+    /**
+     * HOME-23: emits the current local date, re-checked every minute, so a
+     * process that stays alive across midnight re-subscribes the store
+     * flows with a fresh range cutoff instead of pinning "today" to the
+     * day the page/process started.
+     */
+    private val currentDayFlow: Flow<LocalDate> = flow {
+        while (true) {
+            emit(LocalDate.now())
+            delay(DAY_CHECK_INTERVAL_MS)
+        }
+    }.distinctUntilChanged()
+
+    /**
+     * HOME-24: all range-dependent flows are subscribed inside one
+     * flatMapLatest keyed by (range, day). Switching range cancels the old
+     * inner flows and combine() waits for every new flow's first emission,
+     * so the UI never shows a new range label over the previous range's
+     * numbers. The sort mode/ascending travel with the sorted list itself
+     * instead of being re-read from the StateFlows at build time.
+     */
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val sortedAppsFlow = selectedTimeRange.flatMapLatest { range ->
+    val uiState: StateFlow<TrafficStatisticsUiState> =
+        combine(selectedTimeRange, currentDayFlow) { range, day -> range to day }
+            .flatMapLatest { (range, _) ->
+                combine(
+                    sortedAppsFlow(range),
+                    barChartFlow(range),
+                    footprintFlow(),
+                    trafficStatisticsStore.getRouteUsagesFlow(range),
+                    trafficStatisticsStore.getHostUsagesFlow(range),
+                ) { sortedApps, barChart, footprint, nodes, hosts ->
+                    buildUiState(range, sortedApps, barChart, footprint, nodes, hosts)
+                }
+            }
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5000),
+                TrafficStatisticsUiState(),
+            )
+
+    private fun sortedAppsFlow(
+        range: StatisticsTimeRange,
+    ): Flow<Triple<List<AppTrafficUsage>, AppSortMode, Boolean>> =
         combine(
             trafficStatisticsStore.getAppUsagesFlow(range),
             appSortMode,
             appSortAscending,
         ) { apps, mode, ascending ->
-            sortApps(apps, mode, ascending)
-        }
-    }.distinctUntilChanged()
+            Triple(sortApps(apps, mode, ascending), mode, ascending)
+        }.distinctUntilChanged()
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private val barChartFlow = selectedTimeRange.flatMapLatest { range ->
+    private fun barChartFlow(
+        range: StatisticsTimeRange,
+    ): Flow<Pair<List<TimeSlotTrafficItem>, List<String>>> =
         when (range) {
             StatisticsTimeRange.DAY -> {
                 trafficStatisticsStore.getTimeSlotTrafficFlow(range).map { slots ->
@@ -94,31 +159,41 @@ class TrafficStatisticsViewModel(private val trafficStatisticsStore: TrafficStat
             StatisticsTimeRange.WEEK, StatisticsTimeRange.MONTH -> {
                 trafficStatisticsStore.getDailyTrafficFlow(range).map { days ->
                     val dayMap = days.associateBy { it.dateMillis }
-                    val calendar = checkNotNull(dayStartCalendar.get())
-                    val todayMillis = calendar.timeInMillis
-                    val dayCount = range.days
-                    val allDays = (dayCount - 1 downTo 0).map { offset ->
-                        val millis = todayMillis - offset * DAY_MS
+                    // HOME-23: walk calendar dates and convert each local
+                    // midnight to millis. Subtracting fixed 24h steps from
+                    // a cached "today" misaligns the dateMillis keys across
+                    // DST transitions (23h/25h days) and after midnight.
+                    val zone = ZoneId.systemDefault()
+                    val today = LocalDate.now(zone)
+                    val allDays = (range.days - 1 downTo 0).map { offset ->
+                        val date = today.minusDays(offset.toLong())
+                        val millis = date.atStartOfDay(zone).toInstant().toEpochMilli()
                         dayMap[millis] ?: DailyTraffic(millis, 0L, 0L)
                     }
                     val items = allDays.map { d ->
                         TimeSlotTrafficItem(slotIndex = 0, upload = d.totalUpload, download = d.totalDownload)
                     }
                     val labels = allDays.map { d ->
-                        checkNotNull(dateFormat.get()).format(java.time.Instant.ofEpochMilli(d.dateMillis).atZone(java.time.ZoneId.systemDefault()).toLocalDate())
+                        DATE_LABEL_FORMATTER.format(
+                            java.time.Instant.ofEpochMilli(d.dateMillis).atZone(zone).toLocalDate(),
+                        )
                     }
                     items to labels
                 }
             }
-        }
-    }.distinctUntilChanged()
+        }.distinctUntilChanged()
 
-    /** 流量足迹：近30天每天的小结（倒序），每天取流量最高的应用。 */
-    private val footprintFlow: StateFlow<List<FootprintDay>> =
+    /**
+     * 流量足迹：近30天每天的小结，每天取流量最高的应用。
+     * Returns (activeDays for the timeline, continuousDays for the heat wall).
+     * HOME-25: the heat wall needs a continuous calendar — zero-traffic days
+     * are filled in instead of being dropped and spliced together.
+     */
+    private fun footprintFlow(): Flow<Pair<List<FootprintDay>, List<FootprintDay>>> =
         trafficStatisticsStore.getDailyAppBreakdownFlow(StatisticsTimeRange.MONTH)
             .map { rows ->
-                rows.groupBy { it.dateMillis }
-                    .map { (dateMillis, apps) ->
+                val byDate = rows.groupBy { it.dateMillis }
+                    .mapValues { (dateMillis, apps) ->
                         val topApp = apps.maxByOrNull { it.totalBytes }
                         FootprintDay(
                             dateMillis = dateMillis,
@@ -128,99 +203,51 @@ class TrafficStatisticsViewModel(private val trafficStatisticsStore: TrafficStat
                             topAppKey = topApp?.appKey.orEmpty(),
                         )
                     }
+                val zone = ZoneId.systemDefault()
+                val today = LocalDate.now(zone)
+                val continuous = (StatisticsTimeRange.MONTH.days - 1 downTo 0).map { offset ->
+                    val date = today.minusDays(offset.toLong())
+                    val millis = date.atStartOfDay(zone).toInstant().toEpochMilli()
+                    byDate[millis] ?: FootprintDay(millis, 0L, 0L, "", "")
+                }
+                val active = byDate.values
                     .filter { it.total > 0L }
                     .sortedByDescending { it.dateMillis }
+                active to continuous
             }
-            .stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5000),
-                emptyList(),
-            )
-
-    /**
-     * 按节点（出口）聚合的流量：跟随当前所选时间范围，按总量倒序。
-     * 注意：必须声明在 [uiState] 之前——Kotlin 属性按文本顺序初始化，
-     * [uiState] 的 combine 参数会在其初始化器执行时求值，读到未初始化的 val 会得到 null
-     * 从而在 kotlinx.coroutines 的参数非空检查处抛 IllegalArgumentException。
-     */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val nodeUsages: StateFlow<List<NodeTrafficUsage>> =
-        selectedTimeRange.flatMapLatest { range ->
-            trafficStatisticsStore.getRouteUsagesFlow(range)
-        }
             .distinctUntilChanged()
-            .stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5000),
-                emptyList(),
-            )
-
-    /** 按目标域名/IP 聚合的流量：跟随所选时间范围，总量倒序（分域名排行）。 */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val hostUsages: StateFlow<List<HostTrafficUsage>> =
-        selectedTimeRange.flatMapLatest { range ->
-            trafficStatisticsStore.getHostUsagesFlow(range)
-        }
-            .distinctUntilChanged()
-            .stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5000),
-                emptyList(),
-            )
-
-    private val nodeHostFlow =
-        combine(nodeUsages, hostUsages) { nodes, hosts -> nodes to hosts }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val uiState: StateFlow<TrafficStatisticsUiState> =
-        combine(
-            selectedTimeRange,
-            sortedAppsFlow,
-            barChartFlow,
-            footprintFlow,
-            nodeHostFlow,
-        ) { range, sortedApps, (barItems, barLabels), footprint, (nodes, hosts) ->
-            buildUiState(range, sortedApps, barItems, barLabels, footprint, nodes, hosts)
-        }
-            .stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5000),
-                TrafficStatisticsUiState(),
-            )
-
-    fun setTimeRange(range: StatisticsTimeRange) {
-        selectedTimeRange.value = range
-    }
-
-    fun clearAllStatistics() {
-        viewModelScope.launch { trafficStatisticsStore.clearAll() }
-    }
 
     private fun sortApps(
         apps: List<AppTrafficUsage>,
         mode: AppSortMode,
         ascending: Boolean,
     ): List<AppTrafficUsage> {
+        // HOME-25: ascending means ascending for every mode.
         val sorted = when (mode) {
             AppSortMode.NAME -> apps.sortedBy { it.appName.lowercase() }
-            AppSortMode.UPLOAD -> apps.sortedByDescending { it.totalUpload }
-            AppSortMode.DOWNLOAD -> apps.sortedByDescending { it.totalDownload }
-            AppSortMode.TOTAL -> apps.sortedByDescending { it.totalBytes }
+            AppSortMode.UPLOAD -> apps.sortedBy { it.totalUpload }
+            AppSortMode.DOWNLOAD -> apps.sortedBy { it.totalDownload }
+            AppSortMode.TOTAL -> apps.sortedBy { it.totalBytes }
         }
         return if (ascending) sorted else sorted.reversed()
     }
 
     private fun buildUiState(
         range: StatisticsTimeRange,
-        sortedApps: List<AppTrafficUsage>,
-        barItems: List<TimeSlotTrafficItem>,
-        barLabels: List<String>,
-        footprint: List<FootprintDay>,
+        sortedApps: Triple<List<AppTrafficUsage>, AppSortMode, Boolean>,
+        barChart: Pair<List<TimeSlotTrafficItem>, List<String>>,
+        footprint: Pair<List<FootprintDay>, List<FootprintDay>>,
         nodes: List<NodeTrafficUsage>,
         hosts: List<HostTrafficUsage>,
     ): TrafficStatisticsUiState {
-        val totalUpload = sortedApps.sumOf(AppTrafficUsage::totalUpload)
-        val totalDownload = sortedApps.sumOf(AppTrafficUsage::totalDownload)
+        val (apps, sortMode, sortAscending) = sortedApps
+        val (barItems, barLabels) = barChart
+        val (footprintDays, heatDays) = footprint
+        // Summary is the per-app aggregation total. Node/host shares must
+        // use their own aggregation totals as denominators (HOME-22, done
+        // in the content layer), not this number.
+        val totalUpload = apps.sumOf(AppTrafficUsage::totalUpload)
+        val totalDownload = apps.sumOf(AppTrafficUsage::totalDownload)
 
         return TrafficStatisticsUiState(
             selectedTimeRange = range,
@@ -230,30 +257,22 @@ class TrafficStatisticsViewModel(private val trafficStatisticsStore: TrafficStat
                     totalUpload = totalUpload,
                     totalDownload = totalDownload,
                 ),
-            topApps = sortedApps,
+            topApps = apps,
             barChartItems = barItems,
             barChartLabels = barLabels,
-            footprintDays = footprint,
+            footprintDays = footprintDays,
+            heatDays = heatDays,
             nodeUsages = nodes,
             hostUsages = hosts,
-            appSortMode = appSortMode.value,
-            appSortAscending = appSortAscending.value,
+            appSortMode = sortMode,
+            appSortAscending = sortAscending,
         )
     }
 
     companion object {
-        private const val DAY_MS = 24 * 60 * 60 * 1000L
-        private val dateFormat = ThreadLocal.withInitial {
-            java.time.format.DateTimeFormatter.ofPattern("M/d")
-        }
-        private val dayStartCalendar = ThreadLocal.withInitial {
-            Calendar.getInstance().apply {
-                set(Calendar.HOUR_OF_DAY, 0)
-                set(Calendar.MINUTE, 0)
-                set(Calendar.SECOND, 0)
-                set(Calendar.MILLISECOND, 0)
-            }
-        }
+        private const val DAY_CHECK_INTERVAL_MS = 60_000L
+        private val DATE_LABEL_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("M/d")
     }
 }
 
@@ -264,6 +283,8 @@ data class TrafficStatisticsUiState(
     val barChartItems: List<TimeSlotTrafficItem> = emptyList(),
     val barChartLabels: List<String> = emptyList(),
     val footprintDays: List<FootprintDay> = emptyList(),
+    /** Continuous last-30-days calendar (zero days filled) for the heat wall. */
+    val heatDays: List<FootprintDay> = emptyList(),
     val nodeUsages: List<NodeTrafficUsage> = emptyList(),
     val hostUsages: List<HostTrafficUsage> = emptyList(),
     val appSortMode: AppSortMode = AppSortMode.NAME,
