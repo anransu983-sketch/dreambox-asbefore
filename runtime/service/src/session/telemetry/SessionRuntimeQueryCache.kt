@@ -44,8 +44,9 @@ internal class SessionRuntimeQueryCache {
         synchronized(lock) {
             snapshot =
                 SessionRuntimeQuerySnapshot(
-                    providers = providers,
-                    proxyGroups = proxyGroups,
+                    // Defensive copies: callers may retain and mutate the lists they passed.
+                    providers = providers.toList(),
+                    proxyGroups = proxyGroups.toList(),
                     trafficNow = trafficNow,
                     trafficTotal = trafficTotal,
                 )
@@ -61,7 +62,7 @@ internal class SessionRuntimeQueryCache {
     }
 
     fun replaceProxyGroups(proxyGroups: List<ProxyGroup>) {
-        synchronized(lock) { snapshot = snapshot.copy(proxyGroups = proxyGroups) }
+        synchronized(lock) { snapshot = snapshot.copy(proxyGroups = proxyGroups.toList()) }
     }
 
     fun upsertProxyGroup(name: String, proxyGroup: ProxyGroup) {
@@ -75,7 +76,7 @@ internal class SessionRuntimeQueryCache {
                             currentGroups.toMutableList().also { it[index] = proxyGroup }
                         } else {
                             currentGroups + proxyGroup
-                        },
+                        }.toList(),
                 )
         }
     }

@@ -75,11 +75,17 @@ class WifiSsidObserver(
         }
         val manager = connectivity ?: run {
             emit(WifiSsidObservation.Unavailable)
+            resetStarted()
             return
         }
         runCatching { manager.registerNetworkCallback(request, callback) }
             .onSuccess { emitInitialObservation() }
-            .onFailure { emit(WifiSsidObservation.Unavailable) }
+            .onFailure {
+                emit(WifiSsidObservation.Unavailable)
+                // D-40: do not latch `started` on failure; a later start()
+                // must be able to retry registration.
+                resetStarted()
+            }
     }
 
     fun stop() {
@@ -95,6 +101,13 @@ class WifiSsidObserver(
             }
         if (shouldUnregister) {
             runCatching { connectivity?.unregisterNetworkCallback(callback) }
+        }
+    }
+
+    private fun resetStarted() {
+        synchronized(lock) {
+            started = false
+            hasObservation = false
         }
     }
 
@@ -164,8 +177,9 @@ class WifiSsidObserver(
             connectivity
                 ?.allNetworks
                 ?.firstOrNull { network ->
-                    connectivity.getNetworkCapabilities(network)
-                        ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    val capabilities = connectivity.getNetworkCapabilities(network)
+                    capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 }
         if (wifiNetwork == null) {
             emit(WifiSsidObservation.NoWifi)
@@ -226,7 +240,11 @@ class WifiSsidObserver(
                     continuation.invokeOnCancellation { observer.stop() }
                     observer.start()
                 }
-            } ?: WifiSsidObservation.NoWifi
+            }
+            // D-40: a timeout means "unknown", not "no Wi-Fi". Returning
+            // NoWifi here could fire the no-Wi-Fi fallback action (which may
+            // stop the VPN) on a mere slow callback.
+            ?: WifiSsidObservation.Unavailable
 
         /** Removes Android's legacy display quotes but preserves every other SSID byte/character. */
         fun normalizeSsid(raw: String?): String? =

@@ -46,7 +46,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -239,7 +238,26 @@ fun ProfileCard(
         val totalBytesValue = profile.totalBytes
         val usedBytesValue = profile.usedBytes
         if (totalBytesValue != null && totalBytesValue > 0) {
-            val percent = (usedBytesValue * 100 / totalBytesValue).toInt().coerceIn(0, 100)
+            // A-15/PM-21: float ratio clamped before any Int conversion
+            // (a malformed tiny total used to overflow toInt() to a
+            // negative percent); bar keeps a minimum visible width for
+            // <1% usage and the label keeps one decimal so 99.x% does
+            // not read as 99%.
+            val usageFraction = ((profile.upload.toDouble() + profile.download.toDouble()) /
+                totalBytesValue.toDouble()).coerceIn(0.0, 1.0)
+            val percent = usageFraction * 100.0
+            val percentText = when {
+                percent <= 0.0 -> "0%"
+                percent < 0.1 -> "<0.1%"
+                percent % 1.0 == 0.0 -> "${percent.toInt()}%"
+                // Cap below 100 while any quota remains (99.96% must not
+                // round up to a misleading 100.0%).
+                else -> String.format(
+                    java.util.Locale.getDefault(),
+                    "%.1f%%",
+                    if (usageFraction < 1.0) percent.coerceAtMost(99.9) else percent,
+                )
+            }
             val barColor = if (percent < 50) BocchiPink else if (percent < 80) BocchiBlue else BocchiStar
             Column(modifier = Modifier.padding(top = spacing.space8)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -252,14 +270,20 @@ fun ProfileCard(
                     ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(percent / 100f)
+                                .fillMaxWidth(
+                                    if (usageFraction > 0.0) {
+                                        usageFraction.toFloat().coerceIn(0.02f, 1f)
+                                    } else {
+                                        0f
+                                    }
+                                )
                                 .clip(androidx.compose.foundation.shape.RoundedCornerShape(50))
                                 .background(barColor)
                                 .padding(vertical = 3.dp),
                         )
                     }
                     Text(
-                        text = "$percent%",
+                        text = percentText,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = barColor,
@@ -290,10 +314,15 @@ fun ProfileCard(
             val expireDate = java.time.Instant.ofEpochMilli(expireAt)
                 .atZone(java.time.ZoneId.systemDefault())
                 .toLocalDate()
-            val daysLeft = java.time.temporal.ChronoUnit.DAYS.between(java.time.LocalDate.now(), expireDate).toInt()
+            // A-14: ceil of remaining duration, matching the profile list.
+            val remainingMs = expireAt - System.currentTimeMillis()
+            val daysLeft = if (remainingMs > 0L) {
+                ((remainingMs + 86_399_999L) / 86_400_000L).toInt()
+            } else {
+                0
+            }
             val expireLabel = when {
-                daysLeft > 0 -> "📅 $expireDate · 剩余${daysLeft}天"
-                daysLeft == 0 -> "📅 $expireDate · 今天到期"
+                remainingMs > 0L -> "📅 $expireDate · 剩余${daysLeft}天"
                 else -> "📅 $expireDate · 已过期"
             }
             val badgeBg = if (daysLeft > 30) BocchiBlueBg else BocchiPinkBg

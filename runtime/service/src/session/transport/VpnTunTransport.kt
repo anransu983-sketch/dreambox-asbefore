@@ -27,6 +27,7 @@ import android.net.IpPrefix
 import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import com.suanran.dreambox.core.Clash.startHttp
 import com.suanran.dreambox.core.Clash.startTun
 import com.suanran.dreambox.core.util.AppBindingStore
@@ -39,12 +40,13 @@ import com.suanran.dreambox.runtime.service.R
 import com.suanran.dreambox.runtime.service.config.AccessControlMode
 import com.suanran.dreambox.runtime.service.config.ServiceStore
 import com.suanran.dreambox.runtime.service.config.SocketOwnerResolver
+import com.suanran.dreambox.runtime.service.session.spec.CompiledTunPackages
 import com.suanran.dreambox.runtime.service.session.telemetry.RuntimeStartupLogStore
 import com.suanran.dreambox.runtime.service.util.buildIncludedRoutesFromExcludedCidrs
 import com.suanran.dreambox.runtime.service.util.parseCIDR
-import com.suanran.dreambox.runtime.service.util.pendingIntentFlags
 import java.net.InetAddress
 import java.security.SecureRandom
+import timber.log.Timber
 
 class VpnTunTransport(
     private val vpnService: VpnService,
@@ -67,82 +69,103 @@ class VpnTunTransport(
                 .toSet()
         val isolationActive = boundPackages.isNotEmpty()
         val ipv6Enabled = store.allowIpv6 || isolationActive
-        val device =
-            with(vpnService.Builder()) {
-                val explicitRouteExcludes =
-                    store.tunRouteExcludeAddress.map(String::trim).filter(String::isNotEmpty)
-                val hasExplicitRouteExcludes = explicitRouteExcludes.isNotEmpty()
+        // A-32: configureHttpProxy starts the HTTP listener before establish(); if anything
+        // after that fails (establish rejected, startTun native failure) the listener and a
+        // detached TUN fd must be released here, not left for an upper-layer rollback that
+        // may not run on every path.
+        var detachedFd: Int? = null
+        try {
+            val device =
+                with(vpnService.Builder()) {
+                    val explicitRouteExcludes =
+                        store.tunRouteExcludeAddress.map(String::trim).filter(String::isNotEmpty)
+                    val hasExplicitRouteExcludes = explicitRouteExcludes.isNotEmpty()
 
-                addAddress(TUN_GATEWAY, TUN_SUBNET_PREFIX)
-                if (ipv6Enabled) {
-                    addAddress(TUN_GATEWAY6, TUN_SUBNET_PREFIX6)
-                }
+                    addAddress(TUN_GATEWAY, TUN_SUBNET_PREFIX)
+                    if (ipv6Enabled) {
+                        addAddress(TUN_GATEWAY6, TUN_SUBNET_PREFIX6)
+                    }
 
-                configureRoutes(explicitRouteExcludes, ipv6Enabled)
-                configurePerAppRouting(boundPackages)
+                    configureRoutes(explicitRouteExcludes, ipv6Enabled)
+                    configurePerAppRouting(boundPackages)
 
-                setBlocking(false)
-                setMtu(TUN_MTU)
-                setSession("FlyCat")
-                addDnsServer(TUN_DNS)
-                if (ipv6Enabled) {
-                    addDnsServer(TUN_DNS6)
-                }
-                setConfigureIntent(
-                    PendingIntent.getActivity(
-                        vpnService,
-                        R.id.nf_vpn_status,
-                        Intent()
-                            .setComponent(Components.PROXY_SHEET_ACTIVITY)
-                            .addFlags(
-                                Intent.FLAG_ACTIVITY_NEW_TASK or
-                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                    Intent.FLAG_ACTIVITY_NO_ANIMATION
-                            ),
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    setBlocking(false)
+                    setMtu(TUN_MTU)
+                    setSession("FlyCat")
+                    addDnsServer(TUN_DNS)
+                    if (ipv6Enabled) {
+                        addDnsServer(TUN_DNS6)
+                    }
+                    setConfigureIntent(
+                        PendingIntent.getActivity(
+                            vpnService,
+                            R.id.nf_vpn_status,
+                            Intent()
+                                .setComponent(Components.PROXY_SHEET_ACTIVITY)
+                                .addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                        Intent.FLAG_ACTIVITY_NO_ANIMATION
+                                ),
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        )
                     )
-                )
 
-                if (Build.VERSION.SDK_INT >= 29) {
-                    setMetered(false)
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        setMetered(false)
+                    }
+
+                    // 隔离启用时不设系统 HTTP 代理：代理入站的进程识别不可靠，绑定应用的流量
+                    // 必须走 TUN 入站才能命中 PROCESS-NAME 规则。
+                    if (!isolationActive) {
+                        configureHttpProxy(hasExplicitRouteExcludes)
+                    }
+
+                    if (store.allowBypass && !isolationActive) {
+                        allowBypass()
+                    }
+
+                    TunDevice(
+                        fd =
+                            (establish()?.detachFd() ?: error("Establish VPN rejected by system"))
+                                .also { detachedFd = it },
+                        stack = store.tunStackMode,
+                        gateway =
+                            "$TUN_GATEWAY/$TUN_SUBNET_PREFIX" +
+                                if (ipv6Enabled) ",$TUN_GATEWAY6/$TUN_SUBNET_PREFIX6" else "",
+                        portal = TUN_PORTAL + if (ipv6Enabled) ",$TUN_PORTAL6" else "",
+                        dns =
+                            if (store.dnsHijacking) {
+                                NET_ANY
+                            } else {
+                                (TUN_DNS + if (ipv6Enabled) ",$TUN_DNS6" else "")
+                            },
+                    )
                 }
 
-                // 隔离启用时不设系统 HTTP 代理：代理入站的进程识别不可靠，绑定应用的流量
-                // 必须走 TUN 入站才能命中 PROCESS-NAME 规则。
-                if (!isolationActive) {
-                    configureHttpProxy(hasExplicitRouteExcludes)
-                }
-
-                if (store.allowBypass && !isolationActive) {
-                    allowBypass()
-                }
-
-                TunDevice(
-                    fd = establish()?.detachFd() ?: error("Establish VPN rejected by system"),
-                    stack = store.tunStackMode,
-                    gateway =
-                        "$TUN_GATEWAY/$TUN_SUBNET_PREFIX" +
-                            if (ipv6Enabled) ",$TUN_GATEWAY6/$TUN_SUBNET_PREFIX6" else "",
-                    portal = TUN_PORTAL + if (ipv6Enabled) ",$TUN_PORTAL6" else "",
-                    dns =
-                        if (store.dnsHijacking) {
-                            NET_ANY
-                        } else {
-                            (TUN_DNS + if (ipv6Enabled) ",$TUN_DNS6" else "")
-                        },
-                )
+            startTun(
+                fd = device.fd,
+                stack = device.stack,
+                gateway = device.gateway,
+                portal = device.portal,
+                dns = device.dns,
+                markSocket = vpnService::protect,
+                querySocketOwner = ownerResolver::queryOwner,
+            )
+            // Native side owns the fd from here; a later failure must not close it under it.
+            detachedFd = null
+            startupLogStore.append("LOCAL_TUN transport start: done")
+        } catch (error: Throwable) {
+            detachedFd?.let { fd ->
+                runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+                    .onFailure { Timber.w(it, "closing detached TUN fd after failed start") }
             }
-
-        startTun(
-            fd = device.fd,
-            stack = device.stack,
-            gateway = device.gateway,
-            portal = device.portal,
-            dns = device.dns,
-            markSocket = vpnService::protect,
-            querySocketOwner = ownerResolver::queryOwner,
-        )
-        startupLogStore.append("LOCAL_TUN transport start: done")
+            runCatching { stopHttp() }
+                .onFailure { Timber.w(it, "stopHttp after failed transport start") }
+            runCatching { stopTun() }
+                .onFailure { Timber.w(it, "stopTun after failed transport start") }
+            throw error
+        }
     }
 
     /**
@@ -170,9 +193,15 @@ class VpnTunTransport(
             if (ipv6Enabled) {
                 addRoute(NET_ANY6, 0)
             }
-            explicitRouteExcludes.map(::parseCIDR).forEach {
+            parseValidCidrs(explicitRouteExcludes, "tun route exclude").forEach {
                 runCatching {
                     excludeRoute(IpPrefix(InetAddress.getByName(it.ip), it.prefix))
+                }.onFailure { error ->
+                    // A silently dropped exclude captures traffic the user asked to bypass.
+                    Timber.w(error, "excludeRoute failed for %s/%d", it.ip, it.prefix)
+                    startupLogStore.append(
+                        "LOCAL_TUN excludeRoute failed: ${it.ip}/${it.prefix} ${error.message}"
+                    )
                 }
             }
             addRoute(TUN_DNS, 32)
@@ -189,14 +218,16 @@ class VpnTunTransport(
                 addRoute(TUN_DNS6, 128)
             }
         } else if (store.bypassPrivateNetwork) {
-            vpnService.resources
-                .getStringArray(R.array.bypass_private_route)
-                .map(::parseCIDR)
+            parseValidCidrs(
+                    vpnService.resources.getStringArray(R.array.bypass_private_route).toList(),
+                    "bypass_private_route",
+                )
                 .forEach { addRoute(it.ip, it.prefix) }
             if (ipv6Enabled) {
-                vpnService.resources
-                    .getStringArray(R.array.bypass_private_route6)
-                    .map(::parseCIDR)
+                parseValidCidrs(
+                        vpnService.resources.getStringArray(R.array.bypass_private_route6).toList(),
+                        "bypass_private_route6",
+                    )
                     .forEach { addRoute(it.ip, it.prefix) }
             }
             addRoute(TUN_DNS, 32)
@@ -212,35 +243,135 @@ class VpnTunTransport(
     }
 
     /**
-     * Per-app routing based on UI access control settings, with one override: app-isolation
+     * A-33: one malformed CIDR must not abort the whole start with an error that does not name
+     * the entry (parseCIDR throws bare), nor vanish silently like the runCatching paths did.
+     * Invalid entries are skipped and logged by value; valid ones still apply.
+     */
+    private fun parseValidCidrs(cidrs: List<String>, label: String) =
+        cidrs.mapNotNull { cidr ->
+            val parsed = runCatching { parseCIDR(cidr.trim()) }.getOrNull()
+            val valid =
+                parsed != null &&
+                    if (parsed.ip.contains(':')) {
+                        parsed.prefix in 0..128 &&
+                            parsed.ip.all {
+                                it.isDigit() ||
+                                    it in 'a'..'f' ||
+                                    it in 'A'..'F' ||
+                                    it == ':' ||
+                                    it == '.'
+                            }
+                    } else {
+                        parsed.prefix in 0..32 &&
+                            parsed.ip.split('.').let { parts ->
+                                parts.size == 4 &&
+                                    parts.all {
+                                        it.toIntOrNull()?.let { octet -> octet in 0..255 } == true
+                                    }
+                            }
+                    }
+            if (!valid) {
+                Timber.w("Skipping invalid CIDR in %s: %s", label, cidr)
+                startupLogStore.append("LOCAL_TUN invalid CIDR skipped ($label): $cidr")
+                null
+            } else {
+                parsed
+            }
+        }
+
+    /**
+     * Per-app routing: UI access control merged with the compiled config's
+     * `tun.include-package` / `tun.exclude-package` ([CompiledTunPackages], published by
+     * compileAndLoad which runs before transport start), with one override: app-isolation
      * bound packages are always captured. A binding is an explicit "this app must never leave
-     * except through its node" decision, so access control must not silently exclude the app
-     * from the VPN and turn the binding into a direct-connection leak. Config-level
-     * `tun.include-package` / `tun.exclude-package` remain ignored here.
+     * except through its node" decision, so neither access control nor config package lists
+     * may silently exclude the app from the VPN and turn the binding into a direct leak.
+     *
+     * Merge rules: a non-empty compiled include list is an allowlist restriction (intersected
+     * with the UI selection, bound/self always added); compiled excludes are removed from any
+     * allowlist / added to any denylist (bound/self exempt). RejectAll is the user's most
+     * restrictive UI choice and is not widened by a compiled include list.
      */
     private fun VpnService.Builder.configurePerAppRouting(boundPackages: Set<String>) {
+        val self = vpnService.packageName
+        // A-31：include/exclude 必须取同一次 snapshot 成对读，分开读可能
+        // 配到两次编译的列表。
+        val compiledSnapshot = CompiledTunPackages.snapshot()
+        val compiledInclude =
+            compiledSnapshot.includePackages.map(String::trim).filter(String::isNotEmpty).toSet()
+        val compiledExclude =
+            compiledSnapshot.excludePackages.map(String::trim).filter(String::isNotEmpty).toSet()
         startupLogStore.append(
             "LOCAL_TUN per-app routing: ui mode=${store.accessControlMode}" +
                 " packages=${store.accessControlPackages.size}" +
-                " bound=${boundPackages.size}"
+                " bound=${boundPackages.size}" +
+                " compiledInclude=${compiledInclude.size}" +
+                " compiledExclude=${compiledExclude.size}"
         )
+
+        // null allowlist = capture everything except the denylist.
+        var allowlist: Set<String>? = null
+        var denylist: Set<String> = emptySet()
         when (store.accessControlMode) {
-            AccessControlMode.AcceptSelected -> {
-                (store.accessControlPackages + vpnService.packageName + boundPackages).forEach {
-                    runCatching { addAllowedApplication(it) }
-                }
-            }
-            AccessControlMode.RejectSelected -> {
-                (store.accessControlPackages - vpnService.packageName - boundPackages).forEach {
-                    runCatching { addDisallowedApplication(it) }
-                }
-            }
+            AccessControlMode.AcceptSelected ->
+                allowlist = store.accessControlPackages.toSet()
+            AccessControlMode.RejectSelected ->
+                denylist = store.accessControlPackages.toSet()
             AccessControlMode.AcceptAll -> Unit
             // RejectAll: only the VPN service itself and isolation-bound apps route through VPN.
-            AccessControlMode.RejectAll -> {
-                (boundPackages + vpnService.packageName).forEach {
-                    runCatching { addAllowedApplication(it) }
-                }
+            AccessControlMode.RejectAll -> allowlist = emptySet()
+        }
+        if (compiledInclude.isNotEmpty() && store.accessControlMode != AccessControlMode.RejectAll) {
+            allowlist =
+                (allowlist?.intersect(compiledInclude) ?: compiledInclude) - denylist
+            denylist = emptySet()
+        }
+        if (allowlist != null) {
+            allowlist = (allowlist - compiledExclude) + boundPackages + self
+        } else {
+            denylist = (denylist + compiledExclude) - boundPackages - self
+        }
+
+        if (allowlist != null) {
+            var added = 0
+            val failedBound = mutableListOf<String>()
+            allowlist.forEach { pkg ->
+                runCatching { addAllowedApplication(pkg) }
+                    .onSuccess { added++ }
+                    .onFailure { error ->
+                        Timber.w(error, "addAllowedApplication failed for %s", pkg)
+                        startupLogStore.append("LOCAL_TUN addAllowedApplication failed: $pkg")
+                        // An uninstalled bound package cannot leak; an installed one that
+                        // cannot be captured (e.g. other user profile) would.
+                        if (
+                            pkg in boundPackages &&
+                                runCatching {
+                                        vpnService.packageManager.getPackageUid(pkg, 0)
+                                    }
+                                    .isSuccess
+                        ) {
+                            failedBound += pkg
+                        }
+                    }
+            }
+            // A-33 fail-closed: an allowlist where nothing could be added would leave the
+            // Builder with no allowed list, which Android treats as "capture every app" —
+            // the exact opposite of the user's selection. A bound package that cannot be
+            // captured would leak direct. Both must fail the start, not silently proceed.
+            check(added > 0) {
+                "Per-app routing: no allowed application could be added " +
+                    "(intended=${allowlist.size}); refusing to capture all apps"
+            }
+            check(failedBound.isEmpty()) {
+                "Per-app routing: isolation-bound packages could not be captured: $failedBound"
+            }
+        } else {
+            denylist.forEach { pkg ->
+                runCatching { addDisallowedApplication(pkg) }
+                    .onFailure { error ->
+                        Timber.w(error, "addDisallowedApplication failed for %s", pkg)
+                        startupLogStore.append("LOCAL_TUN addDisallowedApplication failed: $pkg")
+                    }
             }
         }
     }
@@ -265,8 +396,11 @@ class VpnTunTransport(
     }
 
     override fun stop() {
-        stopHttp()
-        stopTun()
+        // Independent cleanups: stopHttp throwing must not skip stopTun (A-32).
+        runCatching { stopHttp() }
+            .onFailure { Timber.w(it, "stopHttp failed during transport stop") }
+        runCatching { stopTun() }
+            .onFailure { Timber.w(it, "stopTun failed during transport stop") }
     }
 
     override fun onNetworkChanged() {

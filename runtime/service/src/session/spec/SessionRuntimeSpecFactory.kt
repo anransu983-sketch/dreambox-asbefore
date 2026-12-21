@@ -45,7 +45,6 @@ import com.suanran.dreambox.runtime.service.session.GlobalUaOverride
 import com.suanran.dreambox.runtime.service.session.NodeFilterOverride
 import com.suanran.dreambox.runtime.service.session.TempRuleOverride
 import com.suanran.dreambox.runtime.service.session.transport.TunOverride
-import com.suanran.dreambox.runtime.service.util.directoryLastModified
 import java.io.File
 import java.security.MessageDigest
 
@@ -63,36 +62,41 @@ class SessionRuntimeSpecFactory(
         val profileDir = context.importedDir.resolve(profile.uuid.toString())
         val disableAllUserOverrides = store.disableAllOverride
         val runMode = RunMode.VpnService
-        val userOverrides =
-            if (disableAllUserOverrides) {
-                emptyList()
-            } else {
-                compiledConfigPipeline.resolveOverrideSpecs(profile.uuid.toString())
-            }
-        val overrideSpecs =
-            listOf(delayTuningOverrideSpec(profileDir)) + userOverrides + GlobalUaOverride.materialize(profileDir) +
-                listOfNotNull(
-                    NodeFilterOverride.materialize(profileDir),
-                    ChainGroupOverride.materialize(context.filesDir, profileDir),
-                    AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
-                    TempRuleOverride.materialize(context.filesDir, profileDir),
-                    ExternalControllerOverride.materialize(profileDir),
-                )
-        val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
-        return RuntimeSpec(
-            owner = RuntimeOwner.LocalTun,
-            profileUuid = profile.uuid.toString(),
-            profileName = profile.name,
-            profileDir = profileDir.absolutePath,
-            runtimeConfigPath = profileDir.resolve("runtime.yaml").absolutePath,
-            ageSecretKey = ageSecretKey,
-            overrideSpecs = overrideSpecs,
-            runMode = runMode,
-            skipRuntimePatches = disableAllUserOverrides,
-            effectiveFingerprint =
-                buildEffectiveFingerprint(profile.uuid.toString(), overrideSpecs, ageSecretKey, disableAllUserOverrides),
-            profileFingerprint = buildProfileFingerprint(profile.uuid.toString()),
-        )
+        // Building a spec materializes the whole override file set as a side effect (A-17):
+        // hold the materialize lock so a concurrent native compile never reads a
+        // mixed-generation set and two spec creations never interleave their writes.
+        return OverrideFileLock.withMaterializeLock {
+            val userOverrides =
+                if (disableAllUserOverrides) {
+                    emptyList()
+                } else {
+                    compiledConfigPipeline.resolveOverrideSpecs(profile.uuid.toString())
+                }
+            val overrideSpecs =
+                listOf(delayTuningOverrideSpec(profileDir)) + userOverrides + GlobalUaOverride.materialize(profileDir) +
+                    listOfNotNull(
+                        NodeFilterOverride.materialize(profileDir),
+                        ChainGroupOverride.materialize(context.filesDir, profileDir),
+                        AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
+                        TempRuleOverride.materialize(context.filesDir, profileDir),
+                        ExternalControllerOverride.materialize(profileDir),
+                    )
+            val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
+            RuntimeSpec(
+                owner = RuntimeOwner.LocalTun,
+                profileUuid = profile.uuid.toString(),
+                profileName = profile.name,
+                profileDir = profileDir.absolutePath,
+                runtimeConfigPath = profileDir.resolve("runtime.yaml").absolutePath,
+                ageSecretKey = ageSecretKey,
+                overrideSpecs = overrideSpecs,
+                runMode = runMode,
+                skipRuntimePatches = disableAllUserOverrides,
+                effectiveFingerprint =
+                    buildEffectiveFingerprint(profile.uuid.toString(), overrideSpecs, ageSecretKey, disableAllUserOverrides),
+                profileFingerprint = buildProfileFingerprint(profile.uuid.toString()),
+            )
+        }
     }
 
     fun createRootTunSpec(log: (String) -> Unit = {}): RuntimeSpec {
@@ -100,53 +104,58 @@ class SessionRuntimeSpecFactory(
         val profile =
             ImportedDao.queryByUUID(rootResult.profileUuid)
                 ?: error("Root tun profile metadata not found: ${rootResult.profileUuid}")
-        val profileDir = context.importedDir.resolve(rootResult.profileUuid.toString())
+        // A-51: materialize into exactly the directory the spec points at. They are the same
+        // by construction today; if that ever changes, fail loudly instead of writing override
+        // files the compile chain (and the isolation guard) never reads.
+        val profileDir = requireConsistentProfileDir(rootResult)
         val disableAllUserOverrides = store.disableAllOverride
         val skipModePatches = disableAllUserOverrides
-        val userOverrides =
-            if (disableAllUserOverrides) {
-                emptyList()
-            } else {
-                compiledConfigPipeline.resolveOverrideSpecs(rootResult.profileUuid.toString())
-            }
-        val modeOverrides =
-            if (!skipModePatches) {
-                userOverrides + TunOverride.materialize(rootResult.config, profileDir)
-            } else {
-                userOverrides
-            }
-        val overrideSpecs =
-            listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides + GlobalUaOverride.materialize(profileDir) +
-                listOfNotNull(
-                    NodeFilterOverride.materialize(profileDir),
-                    ChainGroupOverride.materialize(context.filesDir, profileDir),
-                    AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
-                    TempRuleOverride.materialize(context.filesDir, profileDir),
-                    ExternalControllerOverride.materialize(profileDir),
-                )
-        val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
-        return RuntimeSpec(
-            owner = RuntimeOwner.RootTun,
-            profileUuid = rootResult.profileUuid.toString(),
-            profileName = rootResult.profileName,
-            profileDir = rootResult.profileDir.absolutePath,
-            runtimeConfigPath = rootResult.profileDir.resolve("runtime.yaml").absolutePath,
-            ageSecretKey = ageSecretKey,
-            overrideSpecs = overrideSpecs,
-            runMode = RunMode.Tun,
-            skipRuntimePatches = skipModePatches,
-            rootTunConfig = rootResult.config,
-            staticPlanFingerprint = rootResult.staticPlan.fingerprint,
-            transportFingerprint = rootResult.dynamicOverrides.transportFingerprint,
-            effectiveFingerprint =
-                buildEffectiveFingerprint(
-                    rootResult.profileUuid.toString(),
-                    overrideSpecs,
-                    ageSecretKey,
-                    skipModePatches,
-                ),
-            profileFingerprint = rootResult.dynamicOverrides.profileFingerprint,
-        )
+        return OverrideFileLock.withMaterializeLock {
+            val userOverrides =
+                if (disableAllUserOverrides) {
+                    emptyList()
+                } else {
+                    compiledConfigPipeline.resolveOverrideSpecs(rootResult.profileUuid.toString())
+                }
+            val modeOverrides =
+                if (!skipModePatches) {
+                    userOverrides + TunOverride.materialize(rootResult.config, profileDir)
+                } else {
+                    userOverrides
+                }
+            val overrideSpecs =
+                listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides + GlobalUaOverride.materialize(profileDir) +
+                    listOfNotNull(
+                        NodeFilterOverride.materialize(profileDir),
+                        ChainGroupOverride.materialize(context.filesDir, profileDir),
+                        AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
+                        TempRuleOverride.materialize(context.filesDir, profileDir),
+                        ExternalControllerOverride.materialize(profileDir),
+                    )
+            val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
+            RuntimeSpec(
+                owner = RuntimeOwner.RootTun,
+                profileUuid = rootResult.profileUuid.toString(),
+                profileName = rootResult.profileName,
+                profileDir = profileDir.absolutePath,
+                runtimeConfigPath = profileDir.resolve("runtime.yaml").absolutePath,
+                ageSecretKey = ageSecretKey,
+                overrideSpecs = overrideSpecs,
+                runMode = RunMode.Tun,
+                skipRuntimePatches = skipModePatches,
+                rootTunConfig = rootResult.config,
+                staticPlanFingerprint = rootResult.staticPlan.fingerprint,
+                transportFingerprint = rootResult.dynamicOverrides.transportFingerprint,
+                effectiveFingerprint =
+                    buildEffectiveFingerprint(
+                        rootResult.profileUuid.toString(),
+                        overrideSpecs,
+                        ageSecretKey,
+                        skipModePatches,
+                    ),
+                profileFingerprint = rootResult.dynamicOverrides.profileFingerprint,
+            )
+        }
     }
 
     /** Creates a spec for eBPF mode. Uses the active profile with eBPF override (tun disabled, mixed-port 7890). */
@@ -155,70 +164,103 @@ class SessionRuntimeSpecFactory(
         val profile =
             ImportedDao.queryByUUID(rootResult.profileUuid)
                 ?: error("eBPF profile metadata not found: ${rootResult.profileUuid}")
-        val profileDir = context.importedDir.resolve(rootResult.profileUuid.toString())
+        val profileDir = requireConsistentProfileDir(rootResult)
         val disableAllUserOverrides = store.disableAllOverride
-        val userOverrides =
-            if (disableAllUserOverrides) {
-                emptyList()
-            } else {
-                compiledConfigPipeline.resolveOverrideSpecs(rootResult.profileUuid.toString())
-            }
+        // A-51: disable-all must take effect in eBPF mode too, as in local/root modes: user
+        // overrides are dropped and broad runtime patches are skipped. The eBPF override itself
+        // (tun disabled + cgroup listener) is transport, not a user override, and stays; the
+        // built-in safety overrides stay as they do in the other modes.
+        val skipRuntimePatches = disableAllUserOverrides
         // eBPF模式：始终注入本地 cgroup listener；可选 CN bypass 覆写
         val uidPolicy = resolveEbpfUidPolicy()
-        val ebpfOverride =
-            EbpfOverride.materialize(
-                EbpfOverride.Config(
-                    bypassCn = store.ebpfBypassCn,
-                    includeUid = if (uidPolicy.mode == 1) uidPolicy.uids else emptyList(),
-                    excludeUid = if (uidPolicy.mode == 2) uidPolicy.uids else emptyList(),
-                ),
-                profileDir,
-                log,
-            )
-        val modeOverrides = userOverrides + ebpfOverride
-        // eBPF keeps the profile authoritative — skip GlobalUaOverride.
-        val overrideSpecs =
-            listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides +
-                listOfNotNull(
-                    NodeFilterOverride.materialize(profileDir),
-                    ChainGroupOverride.materialize(context.filesDir, profileDir),
-                    AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
-                    TempRuleOverride.materialize(context.filesDir, profileDir),
-                    ExternalControllerOverride.materialize(profileDir),
+        return OverrideFileLock.withMaterializeLock {
+            val userOverrides =
+                if (disableAllUserOverrides) {
+                    emptyList()
+                } else {
+                    compiledConfigPipeline.resolveOverrideSpecs(rootResult.profileUuid.toString())
+                }
+            val ebpfOverride =
+                EbpfOverride.materialize(
+                    EbpfOverride.Config(
+                        bypassCn = store.ebpfBypassCn,
+                        includeUid = if (uidPolicy.mode == 1) uidPolicy.uids else emptyList(),
+                        excludeUid = if (uidPolicy.mode == 2) uidPolicy.uids else emptyList(),
+                    ),
+                    profileDir,
+                    log,
                 )
-        val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
-        return RuntimeSpec(
-            owner = RuntimeOwner.RootTun,
-            profileUuid = rootResult.profileUuid.toString(),
-            profileName = rootResult.profileName,
-            profileDir = rootResult.profileDir.absolutePath,
-            runtimeConfigPath = rootResult.profileDir.resolve("runtime.yaml").absolutePath,
-            ageSecretKey = ageSecretKey,
-            overrideSpecs = overrideSpecs,
-            runMode = RunMode.Ebpf,
-            skipRuntimePatches = false, // eBPF keeps DNS/path injection
-            rootTunConfig = rootResult.config, // eBPF reuses the profile config; transport applies EbpfOverride on top
-            staticPlanFingerprint = rootResult.staticPlan.fingerprint,
-            transportFingerprint = rootResult.dynamicOverrides.transportFingerprint,
-            effectiveFingerprint =
-                buildEffectiveFingerprint(
-                    rootResult.profileUuid.toString(),
-                    overrideSpecs,
-                    ageSecretKey,
-                    skipRuntimePatches = false,
-                ),
-            profileFingerprint = rootResult.dynamicOverrides.profileFingerprint,
-        )
+            val modeOverrides = userOverrides + ebpfOverride
+            // eBPF keeps the profile authoritative — skip GlobalUaOverride.
+            val overrideSpecs =
+                listOf(delayTuningOverrideSpec(profileDir)) + modeOverrides +
+                    listOfNotNull(
+                        NodeFilterOverride.materialize(profileDir),
+                        ChainGroupOverride.materialize(context.filesDir, profileDir),
+                        AppBindingOverride.materialize(context.filesDir, profileDir, store.allowIpv6),
+                        TempRuleOverride.materialize(context.filesDir, profileDir),
+                        ExternalControllerOverride.materialize(profileDir),
+                    )
+            val ageSecretKey = normalizeAgeSecretKey(profile.ageSecretKey)
+            RuntimeSpec(
+                owner = RuntimeOwner.RootTun,
+                profileUuid = rootResult.profileUuid.toString(),
+                profileName = rootResult.profileName,
+                profileDir = profileDir.absolutePath,
+                runtimeConfigPath = profileDir.resolve("runtime.yaml").absolutePath,
+                ageSecretKey = ageSecretKey,
+                overrideSpecs = overrideSpecs,
+                runMode = RunMode.Ebpf,
+                skipRuntimePatches = skipRuntimePatches,
+                rootTunConfig = rootResult.config, // eBPF reuses the profile config; transport applies EbpfOverride on top
+                staticPlanFingerprint = rootResult.staticPlan.fingerprint,
+                transportFingerprint = rootResult.dynamicOverrides.transportFingerprint,
+                effectiveFingerprint =
+                    buildEffectiveFingerprint(
+                        rootResult.profileUuid.toString(),
+                        overrideSpecs,
+                        ageSecretKey,
+                        skipRuntimePatches = skipRuntimePatches,
+                    ),
+                profileFingerprint = rootResult.dynamicOverrides.profileFingerprint,
+            )
+        }
+    }
+
+    /**
+     * The single profile directory for root/eBPF specs: override files are materialized here and
+     * the spec points here. ChainGroupOverride derives the active profile uuid from the directory
+     * name, so the directory must be `importedDir/<uuid>`; anything else is a programming error
+     * and must fail loudly rather than silently scoping chains/bindings to the wrong profile.
+     */
+    private fun requireConsistentProfileDir(rootResult: RootTunConfigFactory.Result): File {
+        val expected = context.importedDir.resolve(rootResult.profileUuid.toString())
+        check(rootResult.profileDir.canonicalFile == expected.canonicalFile) {
+            "Root profile dir mismatch: spec dir=${rootResult.profileDir} expected=$expected"
+        }
+        return rootResult.profileDir
     }
 
     /** Native eBPF policy uses the same package-to-UID resolution as Root Tun. */
     fun resolveEbpfUidPolicy(): EbpfUidPolicy {
         val access = resolveTunAccessControl()
+        // D-29 (eBPF side): an empty include-uid means "unlimited" to mihomo
+        // (EbpfOverride omits the key), the exact opposite of
+        // AcceptSelected-with-nothing-selected. Anchor include mode on our
+        // own UID — always, mirroring the VpnService allowlist which adds
+        // self unconditionally — so the list is never empty and our own
+        // traffic keeps a path through the core instead of being cut off
+        // when only selected apps are intercepted. AcceptAll (mode 0) and
+        // RejectSelected (mode 2, self already exempt from the denylist in
+        // resolveTunAccessControl) already intercept self; adding an
+        // include list there would narrow them to self-only.
+        val self = context.applicationInfo.uid
+        val anchoredIncludeUid = (access.includeUid + self).distinct().sorted()
         return when (store.accessControlMode) {
             AccessControlMode.AcceptAll -> EbpfUidPolicy(mode = 0, uids = emptyList())
-            AccessControlMode.AcceptSelected -> EbpfUidPolicy(mode = 1, uids = access.includeUid)
+            AccessControlMode.AcceptSelected -> EbpfUidPolicy(mode = 1, uids = anchoredIncludeUid)
             AccessControlMode.RejectSelected -> EbpfUidPolicy(mode = 2, uids = access.excludeUid)
-            AccessControlMode.RejectAll -> EbpfUidPolicy(mode = 1, uids = access.includeUid)
+            AccessControlMode.RejectAll -> EbpfUidPolicy(mode = 1, uids = anchoredIncludeUid)
         }
     }
 
@@ -244,7 +286,7 @@ class SessionRuntimeSpecFactory(
             fakeIpRange = store.rootTunFakeIpRange,
             fakeIpRange6 = store.rootTunFakeIpRange6,
             allowIpv6 = store.allowIpv6,
-        )
+        ).normalized()
     }
 
     private fun resolveTunAccessControl(): TunAccessControl {
@@ -282,7 +324,9 @@ class SessionRuntimeSpecFactory(
     }
 
     /**
-     * Empty list means "all Android users": TunOverride omits include-android-user and sing-tun does not install per-user ExcludeUID ranges.
+     * Empty list means "all Android users": TunOverride emits include-android-user as an explicit
+     * empty list (C-10, clearing any subscription residual) and sing-tun does not install per-user
+     * ExcludeUID ranges for it (mihomo-side `[]` semantics still to verify on device).
      * The old hard-coded default [0, 10] only kept owner + work-profile traffic and silently dropped every other multi-user profile.
      */
     private fun resolveIncludeAndroidUsers(): List<Int> {
@@ -317,8 +361,10 @@ class SessionRuntimeSpecFactory(
         val dir = context.importedDir.resolve(profileUuid)
         return sha256 {
             update(profileUuid.toByteArray())
+            // Content only (A-27): the directory mtime changes on every spec creation because
+            // materialize rewrites override files into it, which would bust every cache keyed
+            // on this fingerprint even when nothing actually changed.
             updateFile(dir.resolve("config.yaml"))
-            update((dir.directoryLastModified ?: -1L).toString().toByteArray())
         }
     }
 
@@ -360,10 +406,12 @@ class SessionRuntimeSpecFactory(
             update("missing:${file.absolutePath}".toByteArray())
             return
         }
-        // Stream path + size + mtime + content hash without loading the whole file into a byte[].
+        // Stream path + size + content without loading the whole file into a byte[]. No mtime
+        // (A-27): materialize rewrites override files on every spec creation, so an mtime term
+        // made the effective fingerprint change every time and the group caches never hit.
+        // Identical content now yields an identical fingerprint.
         update(file.absolutePath.toByteArray())
         update(file.length().toString().toByteArray())
-        update(file.lastModified().toString().toByteArray())
         file.inputStream().use { input ->
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
             while (true) {

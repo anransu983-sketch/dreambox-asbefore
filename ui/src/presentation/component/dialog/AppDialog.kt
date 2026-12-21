@@ -57,7 +57,9 @@ fun AppDialog(
     outsideMargin: DpSize = AppDialogDefaults.outsideMargin,
     insideMargin: DpSize = AppDialogDefaults.insideMargin,
     defaultWindowInsetsPadding: Boolean = true,
-    renderInRootScaffold: Boolean = false,
+    // 默认渲染在根 Scaffold 层（与 Miuix OverlayDialog 上游默认一致）：
+    // 否则在带悬浮底栏的四页内，底栏/渐变罩会盖住弹窗底部操作行。
+    renderInRootScaffold: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     OverlayDialog(

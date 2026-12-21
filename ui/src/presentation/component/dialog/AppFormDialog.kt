@@ -48,6 +48,7 @@ fun AppFormDialog(
     confirmText: String = FlyTxt.Component.Button.Confirm,
     scrollable: Boolean = true,
     onDismissFinished: (() -> Unit)? = null,
+    renderInRootScaffold: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     AppDialog(
@@ -57,6 +58,7 @@ fun AppFormDialog(
         summary = summary,
         onDismissRequest = onDismissRequest,
         onDismissFinished = onDismissFinished,
+        renderInRootScaffold = renderInRootScaffold,
     ) {
         val contentModifier =
             Modifier.fillMaxWidth().let {

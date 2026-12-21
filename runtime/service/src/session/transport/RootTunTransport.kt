@@ -25,7 +25,7 @@ import com.suanran.dreambox.core.Clash
 import com.suanran.dreambox.core.model.tunnel.RunMode
 import com.suanran.dreambox.runtime.api.session.RuntimeSpec
 import com.suanran.dreambox.runtime.service.session.telemetry.RuntimeStartupLogStore
-import com.topjohnwu.superuser.Shell
+import timber.log.Timber
 
 class RootTunTransport : RuntimeTransport {
     private val startupLogStore =
@@ -54,25 +54,15 @@ class RootTunTransport : RuntimeTransport {
 
     override fun stop() {
         // 防御性措施：无论模式如何，停止所有可能的监听器；空操作无害。
-        Clash.stopRootTun()
-        Clash.stopHttp()
-        Clash.stopTun()
+        // 每个清理独立尝试：一个抛错不得跳过其余监听器（见 RuntimeTransport 契约）。
+        runCatching { Clash.stopRootTun() }
+            .onFailure { Timber.w(it, "stopRootTun failed during transport stop") }
+        runCatching { Clash.stopHttp() }
+            .onFailure { Timber.w(it, "stopHttp failed during transport stop") }
+        runCatching { Clash.stopTun() }
+            .onFailure { Timber.w(it, "stopTun failed during transport stop") }
     }
-
-    companion object {
-        /** Finds the mihomo root daemon PID by scanning /proc for the libmihomo.so executable. */
-        fun findMihomoPid(): Int? =
-            runCatching {
-                Shell.cmd(
-                    "for proc in /proc/[0-9]*; do " +
-                        "pid=\${proc##*/}; exe=\$(readlink \"\$proc/exe\" 2>/dev/null); " +
-                        "case \"\${exe%% *}\" in */libmihomo.so) echo \$pid;; esac; " +
-                        "done"
-                )
-                    .exec()
-                    .out
-                    .mapNotNull { it.trim().toIntOrNull() }
-                    .firstOrNull()
-            }.getOrNull()
-    }
+    // A-49: findMihomoPid removed — it had no callers in the repo, blocked on a root shell
+    // with no timeout, and picked an arbitrary PID when several daemons existed. Reintroduce
+    // only with a timeout and multi-instance handling if a caller appears.
 }

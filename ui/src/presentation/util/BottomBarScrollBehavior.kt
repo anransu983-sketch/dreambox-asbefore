@@ -118,9 +118,9 @@ class BottomBarScrollBehavior {
         }
     }
 
-    fun showBottomBar() {
+    fun showBottomBar(force: Boolean = false) {
         val currentTime = System.currentTimeMillis()
-        if (!isBottomBarVisible && currentTime - lastToggleTime >= toggleDelay) {
+        if (!isBottomBarVisible && (force || currentTime - lastToggleTime >= toggleDelay)) {
             isBottomBarVisible = true
             lastToggleTime = currentTime
         }
@@ -136,10 +136,15 @@ class BottomBarScrollBehavior {
 }
 
 @Composable
-fun rememberBottomBarScrollBehavior(autoHideEnabled: Boolean = true): BottomBarScrollBehavior =
-    remember(autoHideEnabled) {
-        BottomBarScrollBehavior().apply { isAutoHideEnabled = autoHideEnabled }
+fun rememberBottomBarScrollBehavior(autoHideEnabled: Boolean = true): BottomBarScrollBehavior {
+    // 实例保持稳定：开关拨动只更新标志，不重建状态导致可见性被重置。
+    val behavior = remember { BottomBarScrollBehavior().apply { isAutoHideEnabled = autoHideEnabled } }
+    LaunchedEffect(autoHideEnabled) {
+        behavior.isAutoHideEnabled = autoHideEnabled
+        if (!autoHideEnabled) behavior.showBottomBar(force = true)
     }
+    return behavior
+}
 
 @Composable
 fun BottomBarScrollBehavior.withLazyListState(listState: LazyListState): BottomBarScrollBehavior {
@@ -150,8 +155,13 @@ fun BottomBarScrollBehavior.withLazyListState(listState: LazyListState): BottomB
             }
         }
 
-    LaunchedEffect(isAtTop) {
-        if (isAtTop) {
+    // 只在用户真把列表滚回顶部时才显底栏：预加载的相邻页/详情栏列表
+    // 组合时本就在顶部，不能因此把当前页刚藏起的底栏顶回来。
+    val isScrollInProgress by remember(listState) {
+        derivedStateOf { listState.isScrollInProgress }
+    }
+    LaunchedEffect(isAtTop, isScrollInProgress) {
+        if (isAtTop && isScrollInProgress) {
             showBottomBar()
         }
     }

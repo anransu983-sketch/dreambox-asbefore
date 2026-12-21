@@ -29,10 +29,21 @@ data class IPNet(
 fun parseCIDR(cidr: String): IPNet {
     val s = cidr.split("/", limit = 2)
 
-    if (s.size != 2) throw IllegalArgumentException("Invalid address")
+    if (s.size != 2) throw IllegalArgumentException("Invalid CIDR: $cidr")
 
-    val address = s[0]
-    val prefix = s[1].toInt()
+    val address = s[0].trim()
+    // D-44: literal IP only (no hostname/DNS via getByName downstream) and
+    // prefix range checked against the address family.
+    val parsed =
+        parseIpLiteralOrNull(address)
+            ?: throw IllegalArgumentException("Invalid CIDR address (not an IP literal): $cidr")
+    val prefix =
+        s[1].trim().toIntOrNull()
+            ?: throw IllegalArgumentException("Invalid CIDR prefix: $cidr")
+    val bitSize = parsed.address.size * 8
+    if (prefix !in 0..bitSize) {
+        throw IllegalArgumentException("CIDR prefix out of range 0..$bitSize: $cidr")
+    }
 
     return IPNet(address, prefix)
 }

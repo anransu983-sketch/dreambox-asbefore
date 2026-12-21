@@ -83,9 +83,14 @@ fun ToastDialogHost() {
             enableWindowDim = true,
             onDismissRequest = { showDialog.value = false },
             onDismissFinished = {
-                ToastDialogBridge.dismiss(snapshot.id)
-                eventSnapshot = null
-                showDialog.value = false
+                val finishedId = snapshot.id
+                ToastDialogBridge.dismiss(finishedId)
+                // 队列推进后下一条可能已被 LaunchedEffect 装入 snapshot；
+                // 只清掉自己这一条，不能把刚装入的下一条盖成 null 卡死队列。
+                if (eventSnapshot?.id == finishedId) {
+                    eventSnapshot = null
+                    showDialog.value = false
+                }
             },
             outsideMargin = DialogDefaults.outsideMargin,
             insideMargin = DialogDefaults.insideMargin,

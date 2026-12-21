@@ -68,7 +68,16 @@ object WifiSsidScanner {
                 receiver =
                     object : BroadcastReceiver() {
                         override fun onReceive(context: Context, intent: Intent) {
-                            if (intent.action == WifiManager.SCAN_RESULTS_AVAILABLE_ACTION) finish(snapshot())
+                            if (intent.action != WifiManager.SCAN_RESULTS_AVAILABLE_ACTION) return
+                            // EXTRA_RESULTS_UPDATED=false means the scan failed
+                            // and scanResults are a stale cache; do not label
+                            // them Success.
+                            val updated =
+                                intent.getBooleanExtra(
+                                    WifiManager.EXTRA_RESULTS_UPDATED,
+                                    false,
+                                )
+                            finish(if (updated) snapshot() else WifiSsidScanResult.Unavailable)
                         }
                     }
 
@@ -80,16 +89,20 @@ object WifiSsidScanner {
                         ContextCompat.RECEIVER_NOT_EXPORTED,
                     )
                     registered = true
-                    if (!wifiManager.startScan()) finish(snapshot())
+                    // startScan()=false (throttled/rejected): cached results
+                    // may be arbitrarily old, so report Unavailable instead
+                    // of presenting them as a fresh scan.
+                    if (!wifiManager.startScan()) finish(WifiSsidScanResult.Unavailable)
                 }.onFailure { finish(WifiSsidScanResult.Unavailable) }
 
                 continuation.invokeOnCancellation {
                     if (registered) runCatching { appContext.unregisterReceiver(receiver) }
                 }
             }
-        } ?: runCatching {
-            WifiSsidScanResult.Success(scanNetworks(wifiManager))
-        }.getOrElse { WifiSsidScanResult.Unavailable }
+        }
+        // D-40 (audit tail note): on timeout the cached scan results are
+        // stale; returning them as Success mislabels old data as fresh.
+        ?: WifiSsidScanResult.Unavailable
     }
 
     @Suppress("DEPRECATION")

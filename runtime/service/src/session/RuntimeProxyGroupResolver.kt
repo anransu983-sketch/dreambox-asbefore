@@ -26,10 +26,12 @@ import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyGroup
 import com.suanran.dreambox.core.model.proxy.ProxySort
 import com.suanran.dreambox.runtime.api.session.RuntimeSpec
+import android.util.Log
 import com.suanran.dreambox.runtime.service.session.spec.CompiledConfigPipeline
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 /**
  * 解析UI中显示的代理组列表。
@@ -39,8 +41,19 @@ import kotlinx.coroutines.sync.withLock
  */
 class RuntimeProxyGroupResolver(private val compiledConfigPipeline: CompiledConfigPipeline) {
     private companion object {
+        const val TAG = "RuntimeProxyGroupResolver"
+
         /** 空编译结果的负缓存时长：防止坏配置/启动瞬态下每次刷新都重跑全量编译。 */
         const val NEGATIVE_CACHE_TTL_MS = 5_000L
+
+        /**
+         * 正缓存时长上限（A-27）：指纹不变时 provider 节点更新不会改变指纹，无 TTL 会让
+         * 预览组列表无限期陈旧；到期后下一次调用重新编译预览刷新。
+         */
+        const val POSITIVE_CACHE_TTL_MS = 5 * 60_000L
+
+        /** 等待编译互斥的上限：UI 预览编译不得无限期堵住启动的 expectedGroupNames。 */
+        const val COMPILE_QUEUE_TIMEOUT_MS = 30_000L
     }
     /** 编译是阻塞 JNI 且不可中断，单飞互斥避免并发编译堆积饿死 CPU。 */
     private val compileMutex = Mutex()
@@ -64,7 +77,7 @@ class RuntimeProxyGroupResolver(private val compiledConfigPipeline: CompiledConf
         )
         synchronized(canonicalCacheLock) {
             canonicalCache
-                ?.takeIf { it.key == cacheKey }
+                ?.takeIf { it.key == cacheKey && it.isFresh() }
                 ?.let {
                     return it.groups
                 }
@@ -74,26 +87,49 @@ class RuntimeProxyGroupResolver(private val compiledConfigPipeline: CompiledConf
                     return emptyList()
                 }
         }
-        return compileMutex.withLock {
+        if (!tryAcquireCompileMutex()) {
+            // A preview compile is stuck/queued too long: serve the stale same-key cache if we
+            // have one rather than blocking the caller (UI refresh / startup fallback) forever.
+            Log.w(TAG, "canonicalGroups compile queue timeout; serving stale cache if present")
+            return synchronized(canonicalCacheLock) {
+                canonicalCache?.takeIf { it.key == cacheKey }?.groups ?: emptyList()
+            }
+        }
+        try {
             // 双检：排队等锁期间可能已被并发调用者填充。
             synchronized(canonicalCacheLock) {
-                canonicalCache?.takeIf { it.key == cacheKey }?.let { return@withLock it.groups }
+                canonicalCache
+                    ?.takeIf { it.key == cacheKey && it.isFresh() }
+                    ?.let { return it.groups }
                 canonicalNegative
                     ?.takeIf { it.key == cacheKey && it.isFresh() }
-                    ?.let { return@withLock emptyList() }
+                    ?.let { return emptyList() }
             }
-            val groups = runCatching { compiledConfigPipeline.previewGroups(spec, excludeNotSelectable) }.getOrDefault(emptyList()).filter { it.name.isNotBlank() }
+            val groups =
+                try {
+                    compiledConfigPipeline.previewGroups(spec, excludeNotSelectable)
+                        .filter { it.name.isNotBlank() }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(TAG, "canonicalGroups preview failed", error)
+                    emptyList()
+                }
             synchronized(canonicalCacheLock) {
                 if (groups.isNotEmpty()) {
-                    canonicalCache = CanonicalGroupCache(cacheKey, groups)
+                    canonicalCache =
+                        CanonicalGroupCache(cacheKey, groups, System.currentTimeMillis())
                     canonicalNegative = null
                 } else {
                     canonicalNegative = CanonicalGroupNegative(cacheKey, System.currentTimeMillis())
                 }
             }
-            groups
+            return groups
+        } finally {
+            compileMutex.unlock()
         }
     }
+
     suspend fun expectedGroupNames(spec: RuntimeSpec, excludeNotSelectable: Boolean): List<String> {
         val cacheKey = ExpectedGroupKey(
             profileUuid = spec.profileUuid,
@@ -103,37 +139,83 @@ class RuntimeProxyGroupResolver(private val compiledConfigPipeline: CompiledConf
         )
         synchronized(expectedNameCacheLock) {
             expectedNameCache
-                ?.takeIf { it.key == cacheKey }
+                ?.takeIf { it.key == cacheKey && it.isFresh() }
                 ?.let {
                     return it.names
                 }
             expectedNameNegative
                 ?.takeIf { it.key == cacheKey && it.isFresh() }
-                ?.let {
+                ?.let { negative ->
+                    // A cached compile failure must not masquerade as "no groups expected"
+                    // (that is how startup verification got bypassed); a genuinely empty
+                    // compile result still returns empty.
+                    negative.failure?.let { throw IllegalStateException(it) }
                     return emptyList()
                 }
         }
-        return compileMutex.withLock {
+        if (!tryAcquireCompileMutex()) {
+            throw IllegalStateException(
+                "expected group preview compile queue timeout (${COMPILE_QUEUE_TIMEOUT_MS}ms)"
+            )
+        }
+        try {
             // 双检：排队等锁期间可能已被并发调用者填充。
             synchronized(expectedNameCacheLock) {
-                expectedNameCache?.takeIf { it.key == cacheKey }?.let { return@withLock it.names }
+                expectedNameCache
+                    ?.takeIf { it.key == cacheKey && it.isFresh() }
+                    ?.let { return it.names }
                 expectedNameNegative
                     ?.takeIf { it.key == cacheKey && it.isFresh() }
-                    ?.let { return@withLock emptyList() }
+                    ?.let { negative ->
+                        negative.failure?.let { throw IllegalStateException(it) }
+                        return emptyList()
+                    }
             }
             // 所有配置文件（加密和非加密的）都会经过原生内存编译，因此预期的名称从不依赖于磁盘上的 runtime.yaml。
-            val names = compiledConfigPipeline.previewGroupNames(spec, excludeNotSelectable)
+            val names =
+                try {
+                    compiledConfigPipeline.previewGroupNames(spec, excludeNotSelectable)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    synchronized(expectedNameCacheLock) {
+                        expectedNameNegative =
+                            ExpectedGroupNegative(
+                                cacheKey,
+                                System.currentTimeMillis(),
+                                failure = "expected group preview failed: ${error.message}",
+                            )
+                    }
+                    throw error
+                }
             // 永远不要将空结果缓存为有效结果：启动窗口期间的瞬时空编译不得将整个会话锁定为空的预期名称集。
             synchronized(expectedNameCacheLock) {
                 if (names.isNotEmpty()) {
-                    expectedNameCache = ExpectedGroupCache(cacheKey, names)
+                    expectedNameCache =
+                        ExpectedGroupCache(cacheKey, names, System.currentTimeMillis())
                     expectedNameNegative = null
                 } else {
                     expectedNameNegative =
-                        ExpectedGroupNegative(cacheKey, System.currentTimeMillis())
+                        ExpectedGroupNegative(cacheKey, System.currentTimeMillis(), failure = null)
                 }
             }
-            names
+            return names
+        } finally {
+            compileMutex.unlock()
+        }
+    }
+
+    /**
+     * Bounded wait for the preview compile mutex. Polling tryLock avoids the
+     * timeout-cancels-lock() race where the lock can be acquired just as the timeout fires and
+     * then never released.
+     */
+    private suspend fun tryAcquireCompileMutex(): Boolean {
+        val deadline = System.currentTimeMillis() + COMPILE_QUEUE_TIMEOUT_MS
+        while (true) {
+            if (compileMutex.tryLock()) return true
+            if (System.currentTimeMillis() >= deadline) return false
+            delay(50)
         }
     }
 
@@ -173,30 +255,41 @@ class RuntimeProxyGroupResolver(private val compiledConfigPipeline: CompiledConf
         excludeNotSelectable: Boolean,
         enrichLive: Boolean = true,
     ): List<ProxyGroup> {
+        var partialCoreGroups: List<ProxyGroup> = emptyList()
         if (enrichLive) {
-            val coreGroups = coreGroups(excludeNotSelectable)
-            if (coreGroups.isNotEmpty()) {
-                return coreGroups
+            val core = coreGroups(excludeNotSelectable)
+            if (core != null && core.complete) {
+                return core.groups
             }
+            // Incomplete live table: do not accept it as complete (A-26) when a canonical list
+            // can be compiled; keep it only as a last resort when there is no spec to compile.
+            partialCoreGroups = core?.groups.orEmpty()
         }
         // Preview / core not loaded yet: use the compiled rawConfig (no running core to read from).
-        return spec?.let { canonicalGroups(it, excludeNotSelectable) }.orEmpty()
+        val canonical = spec?.let { canonicalGroups(it, excludeNotSelectable) }.orEmpty()
+        return canonical.ifEmpty { partialCoreGroups }
     }
 
     /**
      * Groups straight from the live core, in GLOBAL-provider order (== `proxy-groups:` declaration
-     * order in the mihomo fork). Each name is resolved to a usable live group; names that cannot be
-     * resolved are skipped (they are not part of the live runtime). Returns empty when no core is
-     * loaded, which signals the caller to fall back to [canonicalGroups].
+     * order in the mihomo fork). One group-name query plus one batch query per call (A-26: the
+     * trimmed-name lookup reuses the same name list instead of querying the core a second time,
+     * which mattered under the 300ms startup readiness polling).
+     *
+     * Returns null when no core is loaded. [CoreGroups.complete] is false when any queried name
+     * cannot be resolved to a usable group, signalling the caller to fall back to
+     * [canonicalGroups] for a complete list instead of silently returning a partial one.
      */
-    private fun coreGroups(excludeNotSelectable: Boolean): List<ProxyGroup> {
-        val names = runtimeGroupNames(excludeNotSelectable)
-        if (names.isEmpty()) return emptyList()
+    private fun coreGroups(excludeNotSelectable: Boolean): CoreGroups? {
+        val names = runtimeGroupNames(excludeNotSelectable).filter(String::isNotBlank)
+        if (names.isEmpty()) return null
         // Batch query: single JNI call replaces N × queryGroup() round-trips.
         val batchResult = Clash.queryGroupsBatch(names, ProxySort.Default)
         val batchByName = batchResult.associateBy { it.name }
-        val coreNamesByTrimmed = buildCoreNamesByTrimmed(excludeNotSelectable)
-        return names.mapNotNull { name ->
+        // Only build the trimmed lookup when an exact match is actually missing.
+        val coreNamesByTrimmed by lazy { buildCoreNamesByTrimmed(names) }
+        val distinctNames = names.distinct()
+        val resolved = distinctNames.mapNotNull { name ->
             // Try exact match from batch result first.
             batchByName[name]?.takeIf(::isUsable)
                 // Retry with the core's actual (untrimmed) key for this trimmed name.
@@ -207,10 +300,23 @@ class RuntimeProxyGroupResolver(private val compiledConfigPipeline: CompiledConf
                     } else null
                 }
         }
+        if (resolved.size < distinctNames.size) {
+            Log.w(
+                TAG,
+                "coreGroups incomplete: resolved=${resolved.size} queried=${distinctNames.size};" +
+                    " falling back to canonical groups",
+            )
+            return CoreGroups(resolved, complete = false)
+        }
+        return CoreGroups(resolved, complete = true)
     }
 
-    private fun buildCoreNamesByTrimmed(excludeNotSelectable: Boolean): Map<String, String> {
-        val coreNames = runtimeGroupNames(excludeNotSelectable)
+    private data class CoreGroups(
+        val groups: List<ProxyGroup>,
+        val complete: Boolean,
+    )
+
+    private fun buildCoreNamesByTrimmed(coreNames: List<String>): Map<String, String> {
         val lookup = HashMap<String, String>(coreNames.size)
         coreNames.forEach { coreName ->
             val key = coreName.trim()
@@ -256,11 +362,16 @@ class RuntimeProxyGroupResolver(private val compiledConfigPipeline: CompiledConf
     private data class ExpectedGroupCache(
         val key: ExpectedGroupKey,
         val names: List<String>,
-    )
+        val at: Long,
+    ) {
+        fun isFresh(): Boolean = System.currentTimeMillis() - at <= POSITIVE_CACHE_TTL_MS
+    }
 
     private data class ExpectedGroupNegative(
         val key: ExpectedGroupKey,
         val at: Long,
+        /** Non-null when the preview compile failed, as opposed to returning no groups. */
+        val failure: String?,
     ) {
         fun isFresh(): Boolean = System.currentTimeMillis() - at <= NEGATIVE_CACHE_TTL_MS
     }
@@ -275,7 +386,10 @@ class RuntimeProxyGroupResolver(private val compiledConfigPipeline: CompiledConf
     private data class CanonicalGroupCache(
         val key: CanonicalGroupKey,
         val groups: List<ProxyGroup>,
-    )
+        val at: Long,
+    ) {
+        fun isFresh(): Boolean = System.currentTimeMillis() - at <= POSITIVE_CACHE_TTL_MS
+    }
 
     private data class CanonicalGroupNegative(
         val key: CanonicalGroupKey,

@@ -86,8 +86,23 @@ sealed interface Route {
     @Serializable
     data object Override : Route
 
+    /**
+     * Generic editor preview whose content/save callback are handed over via
+     * OverrideEditorStore (custom routing, profile config). Kept as an object
+     * for those callers; override editing uses [OverrideEditor] instead.
+     */
     @Serializable
     data object OverrideConfigPreview : Route
+
+    /**
+     * ED-12: editing one override config. The route itself carries the
+     * [configId] so the editor session can be rebuilt (content reloaded,
+     * save callback reconstructed) after the in-process store is lost,
+     * e.g. process death while backgrounded, instead of depending solely
+     * on OverrideEditorStore.
+     */
+    @Serializable
+    data class OverrideEditor(val configId: String) : Route
 
     @Serializable
     data object Providers : Route

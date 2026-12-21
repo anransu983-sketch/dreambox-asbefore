@@ -23,7 +23,6 @@ package com.suanran.dreambox.runtime.service.session.transport
 
 import com.suanran.dreambox.core.model.OverrideSpec
 import com.suanran.dreambox.core.model.tunnel.TunConfig
-import com.suanran.dreambox.core.model.tunnel.TunDnsMode
 import com.suanran.dreambox.core.util.YamlCodec
 import java.io.File
 
@@ -44,58 +43,47 @@ import java.io.File
 object TunOverride {
     const val FILE_NAME = "__tun_override__.yaml"
 
-    fun buildYaml(config: TunConfig): String {
-        val tun =
-            linkedMapOf<String, Any?>(
-                "enable" to true,
-                "device" to config.ifName,
-                "stack" to config.stack,
-                "mtu" to config.mtu,
-                "auto-route" to config.autoRoute,
-                "strict-route" to config.strictRoute,
-                "auto-redirect" to config.autoRedirect,
-                // Tun mode replaces the VpnService's per-socket protect with auto-detect-interface: the core follows the real default route so its own egress never loops into the tun.
-                "auto-detect-interface" to true,
-                "dns-hijack" to config.dnsHijack,
-                "inet4-address" to config.inet4Address,
-            )
-        if (config.allowIpv6 && config.inet6Address.isNotEmpty()) {
-            tun["inet6-address"] = config.inet6Address
-        }
-        if (config.includeAndroidUser.isNotEmpty()) {
-            tun["include-android-user"] = config.includeAndroidUser
-        }
-        if (config.includeUid.isNotEmpty()) tun["include-uid"] = config.includeUid
-        if (config.excludeUid.isNotEmpty()) tun["exclude-uid"] = config.excludeUid
-        if (config.excludeUidRange.isNotEmpty()) tun["exclude-uid-range"] = config.excludeUidRange
-        if (config.routeAddress.isNotEmpty()) tun["route-address"] = config.routeAddress
-        if (config.routeExcludeAddress.isNotEmpty()) {
-            tun["route-exclude-address"] = config.routeExcludeAddress
-        }
+    /**
+     * The document itself is built by core ([TunConfig.overrideDocument], C-10): every
+     * controlled tun/dns key is always emitted — empty lists as `[]`, `dns.ipv6` as an
+     * explicit boolean, inapplicable fake-ip pools as `null` — so clearing a setting in
+     * the app actually clears the subscription's residual value instead of leaving the
+     * key absent for the per-field merge to keep. Merge semantics verified against the
+     * Rust compiler (lib/native/rust patch/document.rs + schema/behavior.rs): list and
+     * generic keys replace wholesale (`[]` clears), scalar keys replace (`false`/`null`
+     * included); normalize does not strip nulls, so `fake-ip-range: null` reaches mihomo
+     * as-is — whether mihomo accepts null there (and `include-android-user: []` as
+     * "all users") still needs on-device verification.
+     */
+    fun buildYaml(config: TunConfig): String = YamlCodec.dumpMap(config.overrideDocument())
 
-        // DNS follows the user's mode (redir-host works out of the box; fake-ip needs pool + filter).
-        // `enable` here suppresses the compiler's fake-ip injection, so it backfills the nameserver when this leaves it empty (patch_static_runtime) — the resolver is never left crippled.
-        val fakeIp = config.dnsMode == TunDnsMode.FakeIp
-        val dns =
-            linkedMapOf<String, Any?>(
-                "enable" to true,
-                "enhanced-mode" to if (fakeIp) "fake-ip" else "redir-host",
-            )
-        if (fakeIp) {
-            config.fakeIpRange?.takeIf { it.isNotBlank() }?.let { dns["fake-ip-range"] = it }
-            if (config.allowIpv6) {
-                config.fakeIpRange6?.takeIf { it.isNotBlank() }?.let { dns["fake-ip-range6"] = it }
-            }
-        }
-
-        return YamlCodec.dumpMap(linkedMapOf<String, Any?>("tun" to tun, "dns" to dns))
-    }
-
-    /** Writes the override YAML into `dir` and returns its `OverrideSpec` for the compile chain. */
+    /**
+     * Writes the override YAML into `dir` and returns its `OverrideSpec` for the compile chain.
+     *
+     * Atomic via a uniquely named temp file in the same directory + rename: a concurrent compile
+     * reading [FILE_NAME] (rapid reload superseding a spec build) must never observe a truncated
+     * or half-written script. The temp name is unique per call so concurrent materialize calls do
+     * not clobber each other's temp file; last rename wins, whole-file either way.
+     */
     fun materialize(config: TunConfig, dir: File): OverrideSpec {
         dir.mkdirs()
         val file = File(dir, FILE_NAME)
-        file.writeText(buildYaml(config))
+        val temp =
+            File(
+                dir,
+                "$FILE_NAME.tmp-${android.os.Process.myPid()}-${Thread.currentThread().id}-" +
+                    System.nanoTime(),
+            )
+        try {
+            temp.writeText(buildYaml(config))
+            if (!temp.renameTo(file)) {
+                // Rename within one directory should not fail; surface it instead of falling
+                // back to a truncating writeText that reintroduces the race.
+                throw java.io.IOException("Failed to atomically replace ${file.absolutePath}")
+            }
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
         return OverrideSpec(path = file.absolutePath, ext = "yaml")
     }
 }

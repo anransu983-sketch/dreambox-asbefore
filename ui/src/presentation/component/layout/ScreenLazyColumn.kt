@@ -44,7 +44,6 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import com.suanran.dreambox.presentation.component.navigation.LocalTopBarHazeState
 import com.suanran.dreambox.presentation.component.navigation.rememberBottomBarReservedHeight
@@ -83,7 +82,7 @@ fun ScreenLazyColumn(
     val latestScrollDirectionCallback by rememberUpdatedState(onScrollDirectionChanged)
     var lastHiddenState by remember(lazyListState) { mutableStateOf(false) }
     val resolvedContentPadding =
-        remember(contentPadding, innerPadding, topPadding, bottomPadding) {
+        remember(contentPadding, innerPadding, topPadding, bottomPadding, layoutDirection) {
             contentPadding
                 ?: PaddingValues(
                     top = innerPadding.calculateTopPadding() + topPadding,
@@ -157,16 +156,18 @@ fun ScreenLazyColumn(
 }
 
 @Composable
-fun combinePaddingValues(localPadding: PaddingValues, mainPadding: PaddingValues): PaddingValues =
-    PaddingValues(
+fun combinePaddingValues(localPadding: PaddingValues, mainPadding: PaddingValues): PaddingValues {
+    val layoutDirection = LocalLayoutDirection.current
+    return PaddingValues(
         top = localPadding.calculateTopPadding(),
         bottom =
             localPadding.calculateBottomPadding() +
                 mainPadding.calculateBottomPadding() +
                 LocalSpacing.current.space12,
-        start = maxOf(localPadding.calculateStartPadding(LayoutDirection.Ltr), mainPadding.calculateStartPadding(LayoutDirection.Ltr)),
-        end = maxOf(localPadding.calculateEndPadding(LayoutDirection.Ltr), mainPadding.calculateEndPadding(LayoutDirection.Ltr)),
+        start = maxOf(localPadding.calculateStartPadding(layoutDirection), mainPadding.calculateStartPadding(layoutDirection)),
+        end = maxOf(localPadding.calculateEndPadding(layoutDirection), mainPadding.calculateEndPadding(layoutDirection)),
     )
+}
 
 @Composable
 fun rememberStandalonePageMainPadding(reservedBottomBarHeight: Dp? = null): PaddingValues {

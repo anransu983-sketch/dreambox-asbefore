@@ -57,12 +57,19 @@ fun Profile.getInfoText(): String =
             buildString {
                 val totalBytesValue = totalBytes
                 if (totalBytesValue != null && totalBytesValue > 0) {
-                    val usedPercent = usedBytes * 100 / totalBytesValue
+                    // A-15: float ratio clamped before converting, so a
+                    // malformed tiny total cannot overflow toInt() into a
+                    // negative/zero percent. Ceil so 99.x% never reads 99
+                    // and any usage reads at least 1 (PM-21).
+                    val usedFraction = ((upload.toDouble() + download.toDouble()) /
+                        totalBytesValue.toDouble()).coerceIn(0.0, 1.0)
+                    val usedPercent = kotlin.math.ceil(usedFraction * 100.0)
+                        .toInt().coerceIn(0, 100)
                     append(
                         FlyTxt.Component.ProfileCard.Traffic.format(
                             ByteFormatter.format(usedBytes),
                             ByteFormatter.format(totalBytesValue),
-                            usedPercent.toInt(),
+                            usedPercent,
                         )
                     )
                 } else if (usedBytes > 0) {
@@ -80,20 +87,25 @@ fun Profile.getInfoText(): String =
                         java.time.Instant.ofEpochMilli(expireTime)
                             .atZone(java.time.ZoneId.systemDefault())
                             .toLocalDate()
-                    val now = java.time.LocalDate.now()
-                    val daysLeft = java.time.temporal.ChronoUnit.DAYS.between(now, expireDate)
+                    // A-14: ceil of the remaining duration, matching the
+                    // profile list / expiry push, not calendar-day diff
+                    // (which disagreed by a day near midnight).
+                    val remainingMs = expireTime - System.currentTimeMillis()
+                    val daysLeft = if (remainingMs > 0L) {
+                        (remainingMs + 86_399_999L) / 86_400_000L
+                    } else {
+                        0L
+                    }
 
                     if (isNotEmpty()) append("\n")
 
-                    if (daysLeft > 0) {
+                    if (remainingMs > 0L) {
                         append(
                             FlyTxt.Component.ProfileCard.ExpireAt.format(
                                 expireDate,
                                 daysLeft.toInt(),
                             )
                         )
-                    } else if (daysLeft == 0L) {
-                        append(FlyTxt.Component.ProfileCard.ExpireToday)
                     } else {
                         append(FlyTxt.Component.ProfileCard.Expired.format(expireDate))
                     }

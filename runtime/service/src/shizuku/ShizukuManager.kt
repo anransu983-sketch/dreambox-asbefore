@@ -65,8 +65,23 @@ object ShizukuManager {
     @Volatile private var bindLatch = CountDownLatch(1)
     @Volatile private var nextBindAttemptAt = 0L
     @Volatile private var userServiceArgs: Shizuku.UserServiceArgs? = null
-    private var lastAvailableCheckAt = 0L
-    private var lastAvailable = false
+    // D-08：缓存字段跨线程读写，必须 volatile（旧代码非 volatile 可见性无保证）。
+    @Volatile private var lastAvailableCheckAt = 0L
+    @Volatile private var lastAvailable = false
+
+    /**
+     * D-08：bindLatch 并发替换竞态防护——绑定尝试全程持 bindMutex，同一时刻
+     * 只有一个 latch 在等，回调 countDown 的必是当前等待者。
+     */
+    private val bindMutex = Mutex()
+
+    /**
+     * D-08：正在使用用户服务的调用计数。unbindUserService 在计数非零时延后，
+     * 不打断隔离守护正在用的用户服务；计数归零时自动执行延后的 unbind。
+     */
+    private val userServiceUseLock = Any()
+    private var userServiceUsers = 0
+    private var pendingUnbind = false
     private val bypassMutex = Mutex()
     /** 持有 bypass 的活跃会话数。防火墙仅在 0↔1 翻转，避免每帧改写系统状态。 */
     private var bypassHolders = 0
@@ -212,19 +227,31 @@ object ShizukuManager {
         blocked: Boolean,
     ): Boolean {
         if (!isAvailable()) return false
-        getPrivilegedService(context)?.let { service ->
-            return runCatching { service.setPackageNetworkingEnabled(uid, !blocked) }
-                .onSuccess { ok -> Log.i(TAG, "uid $uid networking ${if (blocked) "blocked" else "restored"} via user service: $ok") }
-                .onFailure { error -> Log.w(TAG, "User service call failed", error) }
-                .getOrDefault(false)
+        acquireUserServiceUse()
+        try {
+            val viaUserService =
+                getPrivilegedService(context)?.let { service ->
+                    runCatching { service.setPackageNetworkingEnabled(uid, !blocked) }
+                        .onSuccess { ok -> Log.i(TAG, "uid $uid networking ${if (blocked) "blocked" else "restored"} via user service: $ok") }
+                        .onFailure { error -> Log.w(TAG, "User service call failed", error) }
+                        .getOrDefault(false)
+                }
+            if (viaUserService == true) return true
+            // D-08：用户服务返回 false/抛错/绑不上时一律回落 binder 直连（旧代码
+            // 只在 bind 不到时回落，假失败会让隔离全断层无故失效）。回落与用户
+            // 服务下的是同一状态，迟到执行不改变最终结果方向。
+            if (viaUserService == false) {
+                Log.w(TAG, "User service reported failure for uid $uid, falling back to binder")
+            }
+            val connectivity = SystemServiceHelper.getSystemService("connectivity") ?: return false
+            return OemDenyFirewall.setPackageDenied(
+                connectivity = ShizukuBinderWrapper(connectivity),
+                uid = uid,
+                denied = blocked,
+            ).also { ok -> Log.i(TAG, "uid $uid networking ${if (blocked) "blocked" else "restored"} via binder fallback: $ok") }
+        } finally {
+            releaseUserServiceUse()
         }
-        // 当用户服务无法绑定时的回退方案：通过 Shizuku binder 直接驱动连接服务，该 binder 以相同的特权身份运行。
-        val connectivity = SystemServiceHelper.getSystemService("connectivity") ?: return false
-        return OemDenyFirewall.setPackageDenied(
-            connectivity = ShizukuBinderWrapper(connectivity),
-            uid = uid,
-            denied = blocked,
-        ).also { ok -> Log.i(TAG, "uid $uid networking ${if (blocked) "blocked" else "restored"} via binder fallback: $ok") }
     }
 
     /** 待机压制（黑阈式）：把应用待机等级压到受限或恢复活跃，减少后台唤醒。 */
@@ -288,17 +315,24 @@ object ShizukuManager {
     }
     private suspend fun getPrivilegedService(context: Context): IPrivilegedService? {
         privilegedService?.takeIf { serviceConnected }?.let { return it }
-        // 冷却期内直接走 binder 兵底，避免每轮更新都 fork user service 并阻塞等待。
+        // 冷却期内直接走 binder 兜底，避免每轮更新都 fork user service 并阻塞等待。
         if (SystemClock.elapsedRealtime() < nextBindAttemptAt) {
             return null
         }
-        return withContext(Dispatchers.IO) {
+        // D-08：串行化绑定尝试，bindLatch 不再被并发调用互相替换。
+        return bindMutex.withLock {
+            privilegedService?.takeIf { serviceConnected }?.let { return@withLock it }
+            if (SystemClock.elapsedRealtime() < nextBindAttemptAt) {
+                return@withLock null
+            }
+            withContext(Dispatchers.IO) {
             runCatching {
-                bindLatch = CountDownLatch(1)
+                val latch = CountDownLatch(1)
+                bindLatch = latch
                 val args = Shizuku.UserServiceArgs(ComponentName(context.packageName, userServiceClass)).daemon(false).processNameSuffix("privileged").debuggable(false).version(USER_SERVICE_VERSION)
                 userServiceArgs = args
                 Shizuku.bindUserService(args, serviceConnection)
-                if (bindLatch.await(BIND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                if (latch.await(BIND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                     nextBindAttemptAt = 0L
                     privilegedService
                 } else {
@@ -312,10 +346,39 @@ object ShizukuManager {
                 nextBindAttemptAt = SystemClock.elapsedRealtime() + BIND_RETRY_COOLDOWN_MS
             }
             .getOrNull()
+            }
         }
     }
-    /** 服务停止时释放常驻的 user service 进程。 */
+    private fun acquireUserServiceUse() {
+        synchronized(userServiceUseLock) { userServiceUsers++ }
+    }
+
+    private fun releaseUserServiceUse() {
+        val shouldUnbind =
+            synchronized(userServiceUseLock) {
+                userServiceUsers = (userServiceUsers - 1).coerceAtLeast(0)
+                if (userServiceUsers == 0 && pendingUnbind) {
+                    pendingUnbind = false
+                    true
+                } else {
+                    false
+                }
+            }
+        if (shouldUnbind) unbindUserService()
+    }
+
+    /**
+     * 服务停止时释放常驻的 user service 进程。D-08：仍有调用在用（隔离守护
+     * 下发中）时延后到计数归零，绝不中途打断；下次使用会自动重新绑定。
+     */
     fun unbindUserService() {
+        synchronized(userServiceUseLock) {
+            if (userServiceUsers > 0) {
+                pendingUnbind = true
+                Log.i(TAG, "Deferring user service unbind: $userServiceUsers call(s) in flight")
+                return
+            }
+        }
         val args = userServiceArgs ?: return
         userServiceArgs = null
         runCatching { Shizuku.unbindUserService(args, serviceConnection, true) }

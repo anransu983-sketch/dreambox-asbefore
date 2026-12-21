@@ -23,6 +23,17 @@ package com.suanran.dreambox.runtime.service.session.transport
 
 import com.suanran.dreambox.runtime.api.session.RuntimeSpec
 
+/**
+ * Contract (SessionRuntime relies on all of it):
+ * - [stop] is idempotent and unconditional: it may be called repeatedly, after a failed or
+ *   partial [start], and without any prior [start]. Implementations must not assume start
+ *   succeeded, and each sub-listener/device cleanup must be attempted independently — one
+ *   failing cleanup must never skip the rest.
+ * - [start] failure must leave the transport stoppable: any listener/fd acquired before the
+ *   failure is either released by start itself or by a subsequent [stop].
+ * - Calls are serialized by the session lock, but [stop] may run on a different thread than
+ *   [start]; implementations must not rely on thread identity.
+ */
 interface RuntimeTransport {
     fun prepare(spec: RuntimeSpec) {}
 
