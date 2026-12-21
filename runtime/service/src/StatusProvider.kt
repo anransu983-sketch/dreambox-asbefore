@@ -102,7 +102,10 @@ class StatusProvider : ContentProvider() {
                     rootTunForegroundService = RootTunService,
                     rootTunStateStoreFactory = RootTunStateStoreFactory,
                     rootPackageQuery = RootPackageShell,
-                    rootTunBinding = RootTunBindingContractAdapter(RootTunBinding()),
+                    // D-18：必须注册 shared 单例。新建实例会与 RootTunServiceBridge
+                    // 用的 shared 形成两套 mutex/binder/deathRecipient：一边 disconnect
+                    // 杀 root 进程，另一边缓存 stale binder，registerClient 互相覆盖。
+                    rootTunBinding = RootTunBindingContractAdapter(RootTunBinding.shared),
                     localRuntimeSessionHelpers = LocalRuntimeSessionHelpersImpl(app),
                 )
             )
@@ -191,8 +194,40 @@ class StatusProvider : ContentProvider() {
                 return
             }
 
-            // Root-daemon modes (Tun, Ebpf) are not tracked via Android service classes, so the service-alive check below would incorrectly reset them to Idle.
-            if (persistedMode == RunMode.Tun || persistedMode == RunMode.Ebpf || persistedPhase == RuntimePhase.Starting) {
+            // D-11：Starting 只在宽限期内可信。启动中进程被杀/root 进程死亡时
+            // 没人清状态，无条件信任会让 phase 永久卡 Starting、isRuntimeActive
+            // 恒真，磁贴与自愈都误判在运行而不再拉起。超宽限即回收为 Idle；
+            // Tun/Ebpf 若 root 侧状态已是 Running，则以 root 侧证据为准升级，
+            // 而不是误杀一个其实已经起来的会话。
+            if (persistedPhase == RuntimePhase.Starting) {
+                if (isStartingWithinGrace()) {
+                    updateInMemoryRuntimeState(persistedMode, persistedPhase)
+                    return
+                }
+                if (persistedMode == RunMode.Tun || persistedMode == RunMode.Ebpf) {
+                    val rootPhase = readRootTunPhase()
+                    if (rootPhase == RuntimePhase.Running) {
+                        markRuntimePhase(persistedMode, RuntimePhase.Running)
+                        return
+                    }
+                }
+                reclaimPersistedRuntimeState(persistedMode)
+                return
+            }
+
+            // Root-daemon modes (Tun, Ebpf) are not tracked via Android service
+            // classes, so the service-alive check below would incorrectly reset
+            // them to Idle. D-11：改为与 root 侧权威状态交叉验证——root 侧已
+            // Idle/Failed 而本地仍记 Running/Stopping/Failed，说明 root 进程
+            // 已死且没清本地 phase，回收；root 侧仍活跃才信任。注意 root 侧
+            // 状态本身也是持久化值，root 进程猝死时它同样可能陈旧活跃，此时
+            // 无心跳/pid 证据可判（见审计 D-11 残余），只能等 binder 层探活。
+            if (persistedMode == RunMode.Tun || persistedMode == RunMode.Ebpf) {
+                val rootPhase = readRootTunPhase()
+                if (rootPhase == RuntimePhase.Idle || rootPhase == RuntimePhase.Failed) {
+                    reclaimPersistedRuntimeState(persistedMode)
+                    return
+                }
                 updateInMemoryRuntimeState(persistedMode, persistedPhase)
                 return
             }
@@ -202,10 +237,27 @@ class StatusProvider : ContentProvider() {
                 return
             }
 
+            reclaimPersistedRuntimeState(persistedMode)
+        }
+
+        /** 回收失效的持久化 phase：清槽位与内存镜像，VpnService 一并清 tun-starting 标记。 */
+        private fun reclaimPersistedRuntimeState(mode: RunMode) {
+            if (mode == RunMode.VpnService) {
+                clearTunStarting()
+            }
             persistRuntimeState(mode = null, phase = RuntimePhase.Idle)
             updateInMemoryRuntimeState(mode = null, phase = RuntimePhase.Idle)
             currentProfile = null
         }
+
+        /**
+         * root 进程写入的权威状态（root_tun_state），供 Tun/Ebpf 存活交叉验证。
+         * 读取失败（Global 未初始化等）返回 null，调用方按“无证据”处理、不回收。
+         */
+        private fun readRootTunPhase(): RuntimePhase? =
+            runCatching {
+                RootTunStateStoreFactory.create(Global.application).snapshot().state
+            }.getOrNull()
         override fun isRuntimeActive(mode: RuntimeTargetMode): Boolean {
             return isRuntimeActive(mode.toRunMode())
         }
@@ -305,9 +357,29 @@ class StatusProvider : ContentProvider() {
                 it > 0L
             }
 
+        /**
+         * D-11：Starting 是否仍在宽限期内（此前为死代码，现由
+         * [reconcilePersistedRuntimeState] 接上）。
+         *
+         * startedAt 缺失时不直接判死：persistRuntimeState 分多次写 MMKV，
+         * 跨进程读者可能先看到 phase=Starting、startedAt 尚未落盘。此时
+         * 回填当前时间并信任本轮，之后超宽限仍无人推进就会被回收，不会
+         * 永久悬空。startedAt 在未来（时钟回拨）同样按宽限内处理。
+         */
         private fun isStartingWithinGrace(): Boolean {
-            val startedAt = readPersistedRuntimeStartedAt() ?: return false
-            return System.currentTimeMillis() - startedAt in 0..STARTING_GRACE_MS
+            val startedAt = readPersistedRuntimeStartedAt()
+            if (startedAt == null) {
+                val (mode, phase) = readPersistedRuntimeState()
+                if (mode != null && phase == RuntimePhase.Starting) {
+                    persistRuntimeState(
+                        mode = mode,
+                        phase = phase,
+                        startedAt = System.currentTimeMillis(),
+                    )
+                }
+                return true
+            }
+            return System.currentTimeMillis() - startedAt <= STARTING_GRACE_MS
         }
 
         private fun resolveRuntimeStartedAt(mode: RunMode?, phase: RuntimePhase): Long? {

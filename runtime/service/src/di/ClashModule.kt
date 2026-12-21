@@ -47,6 +47,9 @@ abstract class Module<E>(val service: Service) {
 
     protected fun receiveBroadcast(
         capacity: Int = Channel.CONFLATED,
+        // D-43: not exported by default; a module that truly needs
+        // cross-app broadcasts must opt in explicitly here.
+        exported: Boolean = false,
         configure: IntentFilter.() -> Unit,
     ): ReceiveChannel<Intent> {
         val filter = IntentFilter().apply(configure)
@@ -65,7 +68,7 @@ abstract class Module<E>(val service: Service) {
             }
 
         val registerContext = service.applicationContext
-        registerContext.registerReceiverCompat(receiver, filter)
+        registerContext.registerReceiverCompat(receiver, filter, exported = exported)
 
         receivers.add(registerContext to receiver)
 

@@ -29,6 +29,7 @@ import androidx.core.content.ContextCompat
 import com.suanran.dreambox.core.util.AppBindingStore
 import com.suanran.dreambox.runtime.service.config.AccessControlMode
 import com.suanran.dreambox.runtime.service.config.ServiceStore
+import timber.log.Timber
 
 internal class RootTunPackageResolver(
     private val context: Context,
@@ -37,7 +38,16 @@ internal class RootTunPackageResolver(
     data class Result(
         val includeUid: List<Int>,
         val excludeUid: List<Int>,
+        /** Selected + bound packages that could not be resolved to a UID. */
         val missingPackages: Set<String>,
+        /** Subset of [missingPackages] that are isolation-bound (D-29: was silent). */
+        val missingBoundPackages: Set<String> = emptySet(),
+        /** Resolved package -> UID for selected/bound packages (D-28 fingerprint input). */
+        val packageUidMap: Map<String, Int> = emptyMap(),
+        /** Enabled isolation-bound packages considered by this resolution. */
+        val boundPackages: Set<String> = emptySet(),
+        /** Binding store unreadable: bound set unknown, capture-all fail-closed. */
+        val corruptBindings: Boolean = false,
     )
 
     private data class PackageUidLookup(
@@ -46,14 +56,23 @@ internal class RootTunPackageResolver(
     )
 
     fun resolve(): Result {
-        val selectedPackages = store.accessControlPackages
+        val selfUid = context.applicationInfo.uid
+        val selectedPackages =
+            store.accessControlPackages.map(String::trim).filter(String::isNotEmpty).toSet()
+        // Corrupt binding store: load() returns empty, which must not be read as
+        // "no bindings" (AppBindingStore contract). The bound set is unknown, so
+        // capture everything and let AppBindingOverride's all-REJECT script block
+        // it, instead of letting bound apps bypass the tun entirely.
+        val corruptBindings = AppBindingStore.hasCorruptPayload(context.filesDir)
+        val bindings = AppBindingStore.load(context.filesDir).filter { it.enabled }
         // Isolation-bound apps are always captured, mirroring the VpnService path.
-        val boundPackages =
-            AppBindingStore.load(context.filesDir)
-                .filter { it.enabled }
-                .map { it.packageName }
-                .toSet()
-        val packageUidLookup = resolvePackageUidLookup(selectedPackages + boundPackages)
+        val boundPackages = bindings.map { it.packageName }.toSet()
+        val packageUidLookup =
+            if (corruptBindings) {
+                resolveFullPackageUidLookup(selectedPackages + boundPackages)
+            } else {
+                resolvePackageUidLookup(selectedPackages + boundPackages)
+            }
         val packageUidMap = packageUidLookup.packageUidMap
         val allAppUid =
             packageUidMap.values
@@ -70,47 +89,126 @@ internal class RootTunPackageResolver(
                 .filterNot { it == context.applicationInfo.uid }
                 .toSortedSet()
 
-        val boundUid =
-            (boundPackages
-                    .asSequence()
-                    .mapNotNull(packageUidMap::get)
-                    .toSet() +
-                    com.suanran.dreambox.runtime.service.session.AppBindingUids
-                        .resolveBoundUids(
-                            context,
-                            AppBindingStore.load(context.filesDir),
-                        ))
-                .filter { it >= APP_UID_MIN }
-                .filterNot { it == context.applicationInfo.uid }
-                .toSortedSet()
-
-        val missingPackages = selectedPackages.filterNot(packageUidMap::containsKey).toSortedSet()
-
-        val includeUid =
-            when (store.accessControlMode) {
-                AccessControlMode.AcceptAll -> allAppUid
-                AccessControlMode.AcceptSelected -> selectedUid + boundUid
-                AccessControlMode.RejectSelected -> {
-                    check(packageUidLookup.hasFullPackageAccess) {
-                        "App list permission is required to compute all application UIDs"
-                    }
-                    allAppUid - (selectedUid - boundUid)
+        // Per-binding resolution so a bound package that resolves through
+        // AppBindingUids (other Android user / last-known appId) is not
+        // reported missing, and one that resolves through neither source is.
+        val boundUidByPackage: Map<String, List<Int>> =
+            bindings
+                .groupBy { it.packageName }
+                .mapValues { (packageName, packageBindings) ->
+                    (
+                        listOfNotNull(packageUidMap[packageName]) +
+                            packageBindings.flatMap { binding ->
+                                com.suanran.dreambox.runtime.service.session.AppBindingUids
+                                    .resolveUids(context, binding)
+                            }
+                        )
+                        .filter { it >= APP_UID_MIN }
+                        .filterNot { it == selfUid }
+                        .distinct()
+                        .sorted()
                 }
-                // Whitelist ourselves plus isolation-bound apps; nothing else enters the tun.
-                AccessControlMode.RejectAll ->
-                    (listOf(context.applicationInfo.uid) + boundUid).distinct().sorted()
-            }.toList()
+        val boundUid = boundUidByPackage.values.flatten().toSortedSet()
 
-        if (store.accessControlMode == AccessControlMode.AcceptAll) {
+        // D-29: bound packages that resolve to no UID were silently dropped
+        // from capture. Surface them (log + Result -> factory summary). They
+        // are not fatal here: root-shell/PM resolution failing for every user
+        // normally means the package is uninstalled and cannot leak; if it is
+        // installed but unresolvable the warning is the visible signal.
+        val missingBoundPackages =
+            boundPackages.filter { boundUidByPackage[it].isNullOrEmpty() }.toSortedSet()
+        val missingSelectedPackages =
+            selectedPackages.filterNot(packageUidMap::containsKey).toSortedSet()
+        if (missingBoundPackages.isNotEmpty()) {
+            Timber.w(
+                "RootTunPackageResolver: isolation-bound packages unresolved, " +
+                    "not captured: %s",
+                missingBoundPackages,
+            )
+        }
+        if (missingSelectedPackages.isNotEmpty()) {
+            Timber.w(
+                "RootTunPackageResolver: selected packages unresolved, " +
+                    "not captured: %s",
+                missingSelectedPackages,
+            )
+        }
+        if (corruptBindings) {
+            Timber.e(
+                "RootTunPackageResolver: app-binding store corrupt; " +
+                    "capturing all apps fail-closed until it is repaired",
+            )
+        }
+
+        val mode = store.accessControlMode
+        if (mode == AccessControlMode.AcceptAll || mode == AccessControlMode.RejectSelected) {
             check(packageUidLookup.hasFullPackageAccess) {
                 "App list permission is required to compute all application UIDs"
             }
         }
 
+        val intendedIncludeUid: List<Int> =
+            when {
+                // Unknown bound set: capture all apps. With full package
+                // access that is the explicit all-app UID list; without it a
+                // partial list would miss the unknown bound apps, so emit the
+                // empty list, which mihomo treats as unlimited (capture-all,
+                // never capture-none), with self still excluded below.
+                corruptBindings ->
+                    if (packageUidLookup.hasFullPackageAccess) {
+                        allAppUid.toList()
+                    } else {
+                        emptyList()
+                    }
+                mode == AccessControlMode.AcceptAll -> allAppUid.toList()
+                mode == AccessControlMode.AcceptSelected -> (selectedUid + boundUid).toList()
+                mode == AccessControlMode.RejectSelected ->
+                    (allAppUid - (selectedUid - boundUid)).toList()
+                // Whitelist ourselves plus isolation-bound apps; nothing else
+                // enters the tun. Self is the anchor that keeps include-uid
+                // non-empty (see below), mirroring the VpnService allowlist.
+                else -> (listOf(selfUid) + boundUid).distinct().sorted()
+            }
+
+        // D-29: an empty include-uid means "unlimited" to mihomo, the exact
+        // opposite of AcceptSelected-with-nothing-selected or
+        // RejectSelected-rejecting-everything. Anchor such plans on our own
+        // UID (only we are captured, as in the VpnService path) instead of
+        // silently capturing every app. AcceptAll/corrupt-bindings are the
+        // only modes where empty really does mean capture-all.
+        val includeUid =
+            if (
+                intendedIncludeUid.isEmpty() &&
+                    !corruptBindings &&
+                    mode != AccessControlMode.AcceptAll
+            ) {
+                Timber.w(
+                    "RootTunPackageResolver: mode=%s resolved to no capturable " +
+                        "UIDs; anchoring include-uid on self instead of capturing all apps",
+                    mode,
+                )
+                listOf(selfUid)
+            } else {
+                intendedIncludeUid
+            }
+
+        // D-29: excludeUid always contained self while RejectAll (and the
+        // empty-selection anchor above) also put self in includeUid, leaving
+        // the outcome to unverified core include/exclude priority. Never emit
+        // self on both sides: when self is an intended capture target it is
+        // not excluded; otherwise it stays excluded so our own traffic does
+        // not loop into the tun.
+        val excludeUid = if (selfUid in includeUid) emptyList() else listOf(selfUid)
+
         return Result(
             includeUid = includeUid,
-            excludeUid = listOf(context.applicationInfo.uid).distinct().sorted(),
-            missingPackages = missingPackages,
+            excludeUid = excludeUid,
+            missingPackages = (missingSelectedPackages + missingBoundPackages).toSortedSet(),
+            missingBoundPackages = missingBoundPackages,
+            packageUidMap =
+                packageUidMap.filterKeys { it in selectedPackages || it in boundPackages },
+            boundPackages = boundPackages,
+            corruptBindings = corruptBindings,
         )
     }
 

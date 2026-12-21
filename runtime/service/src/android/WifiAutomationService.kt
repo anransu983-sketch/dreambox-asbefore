@@ -29,7 +29,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.telephony.SubscriptionManager
@@ -51,14 +55,20 @@ import com.suanran.dreambox.runtime.service.session.RuntimeServiceLauncher
 import com.suanran.dreambox.runtime.service.records.SelectionDao
 import com.suanran.dreambox.runtime.service.sim.SimDataObserver
 import com.suanran.dreambox.runtime.service.wifi.WifiSsidObserver
+import com.tencent.mmkv.MMKV
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import timber.log.Timber
@@ -77,6 +87,16 @@ class WifiAutomationService : Service(), KoinComponent {
     private var lastWifiObservation: WifiSsidObservation = WifiSsidObservation.NoWifi
     private var applyJob: Job? = null
     private var simApplyJob: Job? = null
+    private var foregroundFailed = false
+    // D-40: generation counters + a shared mutex make "switch profile then
+    // start/stop" atomic with respect to newer observations. Cancelling the
+    // stabilization delay is fine; once the action section starts it runs in
+    // NonCancellable under [applyMutex], so a cancel can no longer land
+    // between switchProfileIfNeeded and startVpnIfPossible, and a newer
+    // observation's action cannot interleave with the older one.
+    private val applyGeneration = AtomicLong(0)
+    private val simGeneration = AtomicLong(0)
+    private val applyMutex = Mutex()
     private val runtimeEventsReceiver =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
@@ -91,7 +111,20 @@ class WifiAutomationService : Service(), KoinComponent {
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundNotification()
+        // D-40: location-type FGS can throw (missing background-location
+        // permission / FGS start restrictions). Crashing here takes the
+        // whole process down; fail closed instead: no automation, stop.
+        val foregroundStarted =
+            runCatching { startForegroundNotification() }
+                .onFailure { error ->
+                    Timber.w(error, "Wi-Fi automation startForeground failed; stopping service")
+                }
+                .isSuccess
+        if (!foregroundStarted) {
+            foregroundFailed = true
+            stopSelf()
+            return
+        }
         ContextCompat.registerReceiver(
             this,
             runtimeEventsReceiver,
@@ -101,18 +134,34 @@ class WifiAutomationService : Service(), KoinComponent {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (foregroundFailed) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val wifiEnabled = settings.wifiAutomationEnabled.value
         val simEnabled = settings.simAutomationEnabled.value
         if ((!wifiEnabled && !simEnabled) || settings.runMode.value != RunMode.VpnService) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        // D-40: turning one automation off while the other keeps the service
+        // alive must stop the now-disabled observer and drop its pending
+        // action; previously the stale observer kept firing rules.
         if (wifiEnabled) {
             if (observer == null) {
                 observer = WifiSsidObserver(this, ::onSsidObservation).also(WifiSsidObserver::start)
             } else {
                 observer?.refresh()
             }
+        } else {
+            applyGeneration.incrementAndGet()
+            applyJob?.cancel()
+            applyJob = null
+            observer?.stop()
+            observer = null
+            // Keep the last known observation: SIM automation consults it
+            // for Wi-Fi priority, and overwriting it here would either
+            // unblock SIM rules on Wi-Fi or block them off Wi-Fi.
         }
         if (simEnabled) {
             if (simObserver == null) {
@@ -120,6 +169,12 @@ class WifiAutomationService : Service(), KoinComponent {
             } else {
                 simObserver?.refresh()
             }
+        } else {
+            simGeneration.incrementAndGet()
+            simApplyJob?.cancel()
+            simApplyJob = null
+            simObserver?.stop()
+            simObserver = null
         }
         return START_NOT_STICKY
     }
@@ -139,20 +194,47 @@ class WifiAutomationService : Service(), KoinComponent {
 
     private fun onSsidObservation(observation: WifiSsidObservation) {
         lastWifiObservation = observation
+        val generation = applyGeneration.incrementAndGet()
         applyJob?.cancel()
         applyJob =
             serviceScope.launch {
                 delay(RULE_STABILIZATION_MILLIS)
-                applyRule(observation)
+                // D-40: the action section is NonCancellable and serialized;
+                // a newer observation supersedes this one only before the
+                // section starts (generation check), never halfway through
+                // switch+start.
+                withContext(NonCancellable) {
+                    applyMutex.withLock {
+                        if (generation == applyGeneration.get()) {
+                            applyRule(observation)
+                        }
+                    }
+                }
             }
     }
 
     private fun onSimChanged(subscriptionId: Int) {
+        val generation = simGeneration.incrementAndGet()
         simApplyJob?.cancel()
         simApplyJob =
             serviceScope.launch {
                 delay(RULE_STABILIZATION_MILLIS)
-                applySimRule(subscriptionId)
+                val shouldRestore =
+                    withContext(NonCancellable) {
+                        applyMutex.withLock {
+                            if (generation == simGeneration.get()) {
+                                applySimRule(subscriptionId)
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                // Selection restore polls for runtime readiness and must not
+                // hold applyMutex (it would block Wi-Fi rules); it re-checks
+                // its generation each round instead.
+                if (shouldRestore) {
+                    restoreSimSelections(subscriptionId, generation)
+                }
             }
     }
 
@@ -160,43 +242,76 @@ class WifiAutomationService : Service(), KoinComponent {
      * 双卡自动切（1.220）：蜂窝数据下按数据卡切配置并按卡恢复手动选择。
      * 连着 Wi-Fi 时 Wi-Fi 规则优先，本规则不动作；切卡不关代理。
      */
-    private suspend fun applySimRule(subscriptionId: Int) {
-        if (!settings.simAutomationEnabled.value || settings.runMode.value != RunMode.VpnService) return
-        if (proxyControl.isRemoteControllerActive()) return
-        if (subscriptionId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) return
-        if (lastWifiObservation !is WifiSsidObservation.NoWifi) return
+    /** Returns true when per-SIM selection restore should follow. */
+    private suspend fun applySimRule(subscriptionId: Int): Boolean {
+        if (!settings.simAutomationEnabled.value || settings.runMode.value != RunMode.VpnService) return false
+        if (proxyControl.isRemoteControllerActive()) return false
+        if (subscriptionId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) return false
+        if (lastWifiObservation !is WifiSsidObservation.NoWifi) return false
         val rule =
             settings.simAutomationRules.value.firstOrNull { it.subscriptionId == subscriptionId }
-                ?: return
+                ?: return false
         switchProfileIfNeeded(rule.profileUuid)
         startVpnIfPossible()
-        restoreSimSelections(subscriptionId)
+        return true
     }
 
-    /** 按卡恢复手动选择：节点不在当前配置时 patch 返回 false，记忆保留不删。 */
-    private suspend fun restoreSimSelections(subscriptionId: Int) {
+    /**
+     * 按卡恢复手动选择：节点不在当前配置时 patch 返回 false，记忆保留不删。
+     *
+     * D-40: first write the per-SIM selections into the global manual-selection
+     * memory, so the runtime's own startup restore (which reads exactly that
+     * memory) converges on the same nodes instead of racing/overwriting a
+     * bare patchSelector. Then poll for runtime readiness with a bounded
+     * deadline instead of relying on two fixed delays (1.5s/4s) that could
+     * both elapse before the core was up.
+     */
+    private suspend fun restoreSimSelections(subscriptionId: Int, generation: Long) {
         val profileUuid = profileRepository.queryActiveProfile()?.uuid ?: return
         val selections = SelectionDao.querySimSelections(profileUuid, subscriptionId)
         if (selections.isEmpty()) return
-        for (attemptDelay in longArrayOf(1_500L, 4_000L)) {
-            delay(attemptDelay)
-            if (!StatusProvider.isRuntimeActive(RunMode.VpnService)) continue
-            var allPatched = true
-            for ((group, node) in selections) {
-                val patched =
-                    runCatching {
-                            kotlinx.coroutines.withContext(Dispatchers.IO) {
-                                Clash.patchSelector(group, node)
-                            }
+        // Only promote to global memory while this SIM is still the data SIM;
+        // upsertManualSelection also mirrors into the current SIM's scope, so
+        // writing after another switch would pollute that SIM's memory.
+        if (SimDataObserver.currentDataSubscriptionId(this) == subscriptionId) {
+            withContext(Dispatchers.IO) {
+                selections.forEach { (group, node) ->
+                    runCatching { SelectionDao.upsertManualSelection(profileUuid, group, node) }
+                        .onFailure { error ->
+                            Timber.w(error, "SIM automation manual-memory write failed: $group")
                         }
-                        .getOrDefault(false)
-                if (!patched) allPatched = false
+                }
             }
-            Timber.i(
-                "SIM automation restore: subId=$subscriptionId selections=$selections ok=$allPatched"
-            )
-            if (allPatched) return
         }
+        val deadlineMillis = System.currentTimeMillis() + SIM_RESTORE_TIMEOUT_MILLIS
+        while (System.currentTimeMillis() < deadlineMillis) {
+            if (generation != simGeneration.get()) return
+            if (!settings.simAutomationEnabled.value) return
+            if (lastWifiObservation !is WifiSsidObservation.NoWifi) return
+            if (StatusProvider.isRuntimeActive(RunMode.VpnService)) {
+                var allPatched = true
+                for ((group, node) in selections) {
+                    val patched =
+                        runCatching {
+                                withContext(Dispatchers.IO) { Clash.patchSelector(group, node) }
+                            }
+                            .getOrDefault(false)
+                    if (!patched) allPatched = false
+                }
+                Timber.i(
+                    "SIM automation restore: subId=$subscriptionId selections=$selections ok=$allPatched"
+                )
+                if (allPatched) return
+                // Nodes may still be loading from providers; retry until the
+                // deadline rather than giving up after a fixed attempt count.
+                delay(SIM_RESTORE_RETRY_MILLIS)
+            } else {
+                delay(SIM_RESTORE_POLL_MILLIS)
+            }
+        }
+        Timber.w(
+            "SIM automation restore timed out: subId=$subscriptionId selections=$selections"
+        )
     }
 
     private suspend fun applyRule(observation: WifiSsidObservation) {
@@ -213,7 +328,7 @@ class WifiAutomationService : Service(), KoinComponent {
                         settings.wifiAutomationOtherWifiProfileUuid.value.ifBlank { null },
                     )
                 } else {
-                    applySsidAction(rule.action, rule.profileUuid)
+                    applySsidAction(rule.action, rule.profileUuid, observation.ssid)
                 }
             }
 
@@ -226,15 +341,136 @@ class WifiAutomationService : Service(), KoinComponent {
         }
     }
 
-    private suspend fun applySsidAction(action: WifiAutomationAction, profileUuid: String?) {
+    private suspend fun applySsidAction(
+        action: WifiAutomationAction,
+        profileUuid: String?,
+        ssid: String,
+    ) {
         when (action) {
             WifiAutomationAction.Start -> {
                 switchProfileIfNeeded(profileUuid)
                 startVpnIfPossible()
             }
 
-            WifiAutomationAction.Stop -> stopVpn()
+            // D-40: Stop drops the VPN to direct traffic, so an SSID name
+            // match alone is not enough — a same-name evil-twin AP must not
+            // be able to trigger it. Verify the connected network's identity
+            // (BSSID / security type) against a trust-on-first-use pin.
+            WifiAutomationAction.Stop -> {
+                if (verifyTrustedWifiForStop(ssid)) {
+                    stopVpn()
+                } else {
+                    Timber.w(
+                        "Wi-Fi automation Stop skipped: untrusted network identity for SSID rule"
+                    )
+                }
+            }
         }
+    }
+
+    /**
+     * TOFU identity pin for Stop rules. The rule model stores only an SSID
+     * (core/feature own that schema), so the pin lives here: on first sight of
+     * a secured network we record its security type and BSSID; later Stop
+     * actions require either a pinned BSSID or the same non-open security
+     * type (mesh APs / replaced routers keep working, while an open
+     * evil-twin with the same SSID — the realistic spoof, since a secured
+     * saved network only auto-connects when credentials match — is refused).
+     * Open networks never trigger Stop, and unknown identity fails closed.
+     */
+    @Suppress("DEPRECATION")
+    private fun verifyTrustedWifiForStop(ssid: String): Boolean {
+        val info = currentWifiInfo(ssid) ?: run {
+            Timber.w("Wi-Fi automation Stop skipped: current Wi-Fi identity unavailable")
+            return false
+        }
+        val bssid =
+            info.bssid
+                ?.lowercase()
+                ?.takeUnless { it == REDACTED_BSSID || it == ZERO_BSSID || it.isBlank() }
+        val securityType =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { info.currentSecurityType }.getOrDefault(SECURITY_UNKNOWN)
+            } else {
+                SECURITY_UNKNOWN
+            }
+        if (securityType == SECURITY_OPEN) {
+            Timber.w("Wi-Fi automation Stop skipped: open network cannot trigger Stop")
+            return false
+        }
+        if (bssid == null && securityType == SECURITY_UNKNOWN) {
+            Timber.w("Wi-Fi automation Stop skipped: BSSID and security type both unavailable")
+            return false
+        }
+        val pins =
+            runCatching { MMKV.mmkvWithID(PIN_STORE_ID, MMKV.MULTI_PROCESS_MODE) }
+                .getOrElse { error ->
+                    Timber.w(error, "Wi-Fi automation Stop skipped: pin store unavailable")
+                    return false
+                }
+        val stored = pins.decodeString(ssid)
+        if (stored == null) {
+            pins.encode(ssid, encodePin(securityType, listOfNotNull(bssid)))
+            Timber.i("Wi-Fi automation pinned network identity for SSID rule (first sight)")
+            return true
+        }
+        val (pinnedSecurity, pinnedBssids) = decodePin(stored)
+        if (bssid != null && bssid in pinnedBssids) return true
+        if (securityType > SECURITY_OPEN && securityType == pinnedSecurity) {
+            // Same secured network, new AP (mesh/roam/replaced router):
+            // extend the pin, bounded.
+            if (bssid != null && pinnedBssids.size < MAX_PINNED_BSSIDS) {
+                pins.encode(ssid, encodePin(pinnedSecurity, pinnedBssids + bssid))
+            }
+            return true
+        }
+        if (pinnedSecurity == SECURITY_UNKNOWN && pinnedBssids.isEmpty()) {
+            // Pin was recorded without usable identity; re-pin now that we
+            // have some, rather than refusing forever.
+            pins.encode(ssid, encodePin(securityType, listOfNotNull(bssid)))
+            return true
+        }
+        Timber.w(
+            "Wi-Fi automation Stop skipped: identity mismatch " +
+                "(security=$securityType pinnedSecurity=$pinnedSecurity bssidKnown=${bssid != null})"
+        )
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentWifiInfo(ssid: String): WifiInfo? {
+        val wifiManager = getSystemService(WifiManager::class.java)
+        wifiManager?.connectionInfo
+            ?.takeIf { WifiSsidObserver.normalizeSsid(it.ssid) == ssid }
+            ?.let { return it }
+        val connectivity = getSystemService(ConnectivityManager::class.java) ?: return null
+        return runCatching {
+                connectivity.allNetworks.firstNotNullOfOrNull { network ->
+                    val capabilities = connectivity.getNetworkCapabilities(network)
+                    if (
+                        capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    ) {
+                        (capabilities.transportInfo as? WifiInfo)
+                            ?.takeIf { WifiSsidObserver.normalizeSsid(it.ssid) == ssid }
+                    } else {
+                        null
+                    }
+                }
+            }
+            .getOrNull()
+    }
+
+    private fun encodePin(securityType: Int, bssids: List<String>): String =
+        "$securityType|${bssids.joinToString(",")}"
+
+    private fun decodePin(stored: String): Pair<Int, List<String>> {
+        val parts = stored.split("|", limit = 2)
+        val security = parts.getOrNull(0)?.toIntOrNull() ?: SECURITY_UNKNOWN
+        val bssids =
+            parts.getOrNull(1)?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
+                ?: emptyList()
+        return security to bssids
     }
 
     private suspend fun switchProfileIfNeeded(profileUuid: String?) {
@@ -312,6 +548,17 @@ class WifiAutomationService : Service(), KoinComponent {
         private const val CHANNEL_ID = "wifi_automation"
         private const val NOTIFICATION_ID = 1102
         private const val RULE_STABILIZATION_MILLIS = 1_500L
+        private const val SIM_RESTORE_TIMEOUT_MILLIS = 30_000L
+        private const val SIM_RESTORE_POLL_MILLIS = 500L
+        private const val SIM_RESTORE_RETRY_MILLIS = 1_000L
+        private const val PIN_STORE_ID = "wifi_automation_pins"
+        private const val MAX_PINNED_BSSIDS = 16
+        private const val REDACTED_BSSID = "02:00:00:00:00:00"
+        private const val ZERO_BSSID = "00:00:00:00:00:00"
+        // WifiInfo.SECURITY_TYPE_OPEN / SECURITY_TYPE_UNKNOWN values; literals
+        // because the constants only exist on API 31+.
+        private const val SECURITY_OPEN = 0
+        private const val SECURITY_UNKNOWN = -1
 
         fun start(context: Context) {
             val appContext = context.applicationContext

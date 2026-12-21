@@ -24,6 +24,7 @@ package com.suanran.dreambox.runtime.service.session
 import com.suanran.dreambox.core.model.OverrideSpec
 import com.tencent.mmkv.MMKV
 import java.io.File
+import java.io.IOException
 
 /**
  * Injects app-level `global-ua` into the compile override chain so core provider refresh uses the
@@ -37,12 +38,25 @@ object GlobalUaOverride {
 
     fun buildYaml(userAgent: String = resolveUserAgent()): String {
         if (userAgent.isBlank()) return ""
-        val escaped =
-            userAgent
-                .replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
+        // YAML 双引号标量完整转义（A-45）：除反斜杠/引号外，tab 与全部
+        // 控制字符（含 DEL、NEL、行分隔符）也必须转义，否则生成的 YAML
+        // 可能解析失败、整份配置被拒载。
+        val escaped = buildString(userAgent.length) {
+            for (ch in userAgent) {
+                when {
+                    ch == '\\' -> append("\\\\")
+                    ch == '"' -> append("\\\"")
+                    ch == '\n' -> append("\\n")
+                    ch == '\r' -> append("\\r")
+                    ch == '\t' -> append("\\t")
+                    ch.code < 0x20 || ch.code == 0x7f -> append("\\x%02X".format(ch.code))
+                    ch.code == 0x85 -> append("\\N")
+                    ch.code == 0x2028 -> append("\\L")
+                    ch.code == 0x2029 -> append("\\P")
+                    else -> append(ch)
+                }
+            }
+        }
         return "global-ua: \"$escaped\"\n"
     }
 
@@ -52,8 +66,21 @@ object GlobalUaOverride {
     ): OverrideSpec {
         dir.mkdirs()
         val file = File(dir, FILE_NAME)
-        file.writeText(buildYaml(userAgent))
+        writeAtomically(file, buildYaml(userAgent))
         return OverrideSpec(path = file.absolutePath, ext = "yaml")
+    }
+
+    /** tmp+rename 原子写，避免并发编译读到半截文件（A-17）。 */
+    private fun writeAtomically(file: File, text: String) {
+        val dir = file.parentFile
+        dir?.mkdirs()
+        val tmp = File.createTempFile(file.name + ".", ".tmp", dir)
+        try {
+            tmp.writeText(text)
+            if (!tmp.renameTo(file)) throw IOException("atomic rename failed for ${file.name}")
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
     }
 
     private fun resolveUserAgent(): String {

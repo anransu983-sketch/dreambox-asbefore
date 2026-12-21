@@ -132,6 +132,13 @@ class ServiceStore : ServiceStateReader {
                 AccessControlMode.RejectSelected.name,
                 "DENY_SPECIFIC" -> AccessControlMode.RejectSelected
 
+                // D-27: RejectAll was missing here, so the setter persisted
+                // "RejectAll" but every read fell through to AcceptAll and
+                // RootTun captured every app instead of only bound ones.
+                AccessControlMode.RejectAll.name,
+                "DENY_ALL",
+                "REJECT_ALL" -> AccessControlMode.RejectAll
+
                 else -> AccessControlMode.AcceptAll
             }
         set(value) {

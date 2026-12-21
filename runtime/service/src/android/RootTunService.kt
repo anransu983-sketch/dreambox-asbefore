@@ -64,6 +64,20 @@ class RootTunService : BaseService() {
     private val notificationManager by lazy { NotificationManagerCompat.from(this) }
     private val powerController by lazy { ServicePowerController(this) }
     private var notificationJob: Job? = null
+
+    /**
+     * D-20：服务代次。ACTION_STOP 与每次 ACTION_START 都递增；通知轮询
+     * 捕获启动时的代次，代次变化即退出 collect，避免 stop 后轮询 tick
+     * 继续 query/发通知、与 stop 竞态复活前台服务。
+     */
+    @Volatile private var serviceGeneration = 0L
+
+    /**
+     * 越界子项(1)/D-23 残余：RootTunStatus 无 mode 字段，服务持有当前
+     * root 模式供 syncStatus 写 phase 镜像。来源优先级见
+     * [resolveRootMode]；默认 Tun 与旧行为一致。
+     */
+    @Volatile private var currentRootMode: RunMode = RunMode.Tun
     // 缓存终端节点，避免每次轮询都多走一次 root 桥接查询。
     private var currentNode: String? = null
     private var currentNodeUpdatedAt = 0L
@@ -89,10 +103,27 @@ class RootTunService : BaseService() {
         remoteStartRejected = false
         when (intent?.action) {
             ACTION_STOP -> {
+                // D-20：先递增代次并取消通知轮询，再停 root；旧实现只 launch
+                // 停、不 stopSelf，轮询 tick 还会 queryStatus（曾经 bind 拉起
+                // 刚停的 root 进程）并继续发前台通知。stop 完成后 stopSelf，
+                // 不让前台服务空转。
+                serviceGeneration++
+                notificationJob?.cancel()
+                notificationJob = null
                 launch {
-                    runCatching { RootTunServiceBridge.stop(appContextOrSelf) }
+                    val result =
+                        runCatching { RootTunServiceBridge.stop(appContextOrSelf) }
+                    if (result.getOrNull()?.success != true) {
+                        android.util.Log.w(
+                            "RootTunService",
+                            "ACTION_STOP stop not confirmed: " +
+                                (result.getOrNull()?.error
+                                    ?: result.exceptionOrNull()?.message),
+                        )
+                    }
                     // Root TUN 停后拉隔离守护，绑定应用不落回直连。
                     IsolationGuardService.refresh(appContextOrSelf)
+                    stopSelf()
                 }
                 return START_NOT_STICKY
             }
@@ -125,6 +156,8 @@ class RootTunService : BaseService() {
                 }
 
                 if (notificationJob?.isActive != true) {
+                    // D-20：新轮询捕获新代次；ACTION_STOP 递增代次后旧轮询退出。
+                    val generation = ++serviceGeneration
                     notificationJob =
                         launch(Dispatchers.Default) {
                             var startedBroadcastSent = false
@@ -134,10 +167,14 @@ class RootTunService : BaseService() {
                             PollingTimers.ticks(PollingTimerSpecs.RootTunStatusNotification)
                                 .throttleWhenScreenOff(powerController.screenOn)
                                 .collect {
+                                    if (generation != serviceGeneration) return@collect
                                     if (!powerController.screenOn.value) return@collect
                                     val snapshotResult = runCatching {
                                         RootTunServiceBridge.queryStatus(appContextOrSelf)
                                     }
+                                    // D-20：query 期间收到 ACTION_STOP 时丢弃本轮
+                                    // 结果，不 syncStatus/发通知覆盖停止状态。
+                                    if (generation != serviceGeneration) return@collect
                                     val snapshot = snapshotResult.getOrNull()
                                     if (snapshot == null) {
                                         unreachableCount++
@@ -245,6 +282,7 @@ class RootTunService : BaseService() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        serviceGeneration++
         notificationJob?.cancel()
         notificationJob = null
         powerController.stop()
@@ -352,14 +390,62 @@ class RootTunService : BaseService() {
         )
     }
 
+    /**
+     * 按实际 root 模式写 phase 镜像。旧实现恒写 Tun，Ebpf 会话的
+     * phase 槽模式错位（queryRuntimePhase(Ebpf) 恒 Idle、磁贴/清理
+     * 按 Tun 误判）。
+     */
     private fun syncStatus(status: RootTunStatus) {
+        val mode = resolveRootMode(status)
         when (status.state) {
-            RuntimePhase.Idle -> StatusProvider.markRuntimeIdle(RunMode.Tun)
-            RuntimePhase.Starting -> StatusProvider.markRuntimeStarting(RunMode.Tun)
-            RuntimePhase.Running -> StatusProvider.markRuntimeRunning(RunMode.Tun)
-            RuntimePhase.Stopping -> StatusProvider.markRuntimeStopping(RunMode.Tun)
-            RuntimePhase.Failed -> StatusProvider.markRuntimeFailed(RunMode.Tun)
+            RuntimePhase.Idle -> StatusProvider.markRuntimeIdle(mode)
+            RuntimePhase.Starting -> StatusProvider.markRuntimeStarting(mode)
+            RuntimePhase.Running -> StatusProvider.markRuntimeRunning(mode)
+            RuntimePhase.Stopping -> StatusProvider.markRuntimeStopping(mode)
+            RuntimePhase.Failed -> StatusProvider.markRuntimeFailed(mode)
         }
+    }
+
+    /**
+     * 实际模式来源（RootTunStatus 无 mode 字段，只能对账推导）：
+     * 1. phase 单槽中已活跃的 Tun/Ebpf 模式最可信——运行中用户改
+     *    配置模式不影响已运行会话，且本服务首次 sync 后槽即由此维护；
+     * 2. 槽空且状态活跃（首次 sync/槽被回收）：取配置模式，Ebpf
+     *    内核未激活时启动方（Bridge/Controller）已降级 Tun，此处同
+     *    口径降级，避免把实际 Tun 会话写进 Ebpf 槽；
+     * 3. Idle/Failed 且槽空：用服务持有的 [currentRootMode] 清自己
+     *    写过的槽（markRuntimeIdle 本身清单槽、与模式无关，Failed
+     *    槽的模式才有意义）。
+     * 残余：服务新实例 + 槽已清 + 配置已切 Vpn 时无从得知实际是
+     * Ebpf，只能回退持有值 Tun；根治需 RootTunStatus 增加 mode
+     * 字段（runtime/api 与 root 侧发布方，越界未改）。
+     */
+    private fun resolveRootMode(status: RootTunStatus): RunMode {
+        listOf(RunMode.Ebpf, RunMode.Tun)
+            .firstOrNull { mode -> StatusProvider.queryRuntimePhase(mode).isNotIdle }
+            ?.let { slotMode ->
+                currentRootMode = slotMode
+                return slotMode
+            }
+        if (status.state.isActiveOrStopping) {
+            val configured =
+                runCatching { ServiceBootstrapHolder.reader.runMode }.getOrNull()
+            if (configured == RunMode.Tun || configured == RunMode.Ebpf) {
+                val effective =
+                    if (
+                        configured == RunMode.Ebpf &&
+                            !com.suanran.dreambox.core.kernel.KernelManager
+                                .isEbpfKernelActive(appContextOrSelf)
+                    ) {
+                        RunMode.Tun
+                    } else {
+                        configured
+                    }
+                currentRootMode = effective
+                return effective
+            }
+        }
+        return currentRootMode
     }
 
     private fun describeStatus(status: RootTunStatus): String =
@@ -373,7 +459,13 @@ class RootTunService : BaseService() {
 
     companion object : RootTunForegroundServiceContract {
         private const val ACTION_START = "com.suanran.dreambox.ROOT_TUN_SERVICE_START"
-        private const val ACTION_STOP = "com.suanran.dreambox.ROOT_TUN_SERVICE_STOP"
+
+        /**
+         * 越界子项(2)：公开停止 action 供 ClashManager.requestClashStop
+         * 引用，消除其私有重复字符串常量 ROOT_TUN_ACTION_STOP
+         * （ClashManager.kt:111，越界文件待改引用本常量）。
+         */
+        const val ACTION_STOP = "com.suanran.dreambox.ROOT_TUN_SERVICE_STOP"
         private const val NOTIFICATION_ID = 1003
         private const val CHANNEL_ID = "flycat_root_tun_service"
         private const val CHANNEL_NAME = "FlyCat RootTun Service"

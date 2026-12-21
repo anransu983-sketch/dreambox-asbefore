@@ -8,6 +8,9 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
 import java.io.FileNotFoundException
+import java.io.IOException
+import java.nio.file.Files
+import timber.log.Timber
 import android.provider.DocumentsContract.Document as D
 
 class FilesProvider : DocumentsProvider() {
@@ -55,6 +58,8 @@ class FilesProvider : DocumentsProvider() {
     override fun isChildDocument(parentDocumentId: String?, documentId: String?): Boolean {
         if (parentDocumentId == null || documentId == null)
             return false
+        if (!documentId.startsWith("/")) return false
+        if (documentId.split("/").any { it == ".." }) return false
         if (parentDocumentId == "/") return true
         return documentId.startsWith("$parentDocumentId/")
     }
@@ -65,9 +70,13 @@ class FilesProvider : DocumentsProvider() {
     ): ParcelFileDescriptor {
         val m = ParcelFileDescriptor.parseMode(mode)
         val path = Paths.resolve(documentId ?: "/")
-        val document = picker.pick(path, mode?.requestWrite ?: false)
+        val requestWrite = mode?.requestWrite ?: false
+        val document = picker.pick(path, requestWrite)
         require(document is FileDocument) {
             throw FileNotFoundException("invalid path $documentId")
+        }
+        if (requestWrite && Flag.Writable !in document.flags) {
+            throw SecurityException("document is not writable: $documentId")
         }
         return ParcelFileDescriptor.open(document.file, m)
     }
@@ -79,7 +88,23 @@ class FilesProvider : DocumentsProvider() {
         require(document is FileDocument) {
             throw FileNotFoundException("invalid path $documentId")
         }
-        document.file.deleteRecursively()
+        if (Flag.Deletable !in document.flags && Flag.Writable !in document.flags) {
+            throw SecurityException("document is not deletable: $documentId")
+        }
+        // D-45: never delete through a symlink. pick() already canonicalizes
+        // and containment-checks, but if the resolved file is itself reached
+        // via a link, delete only the link, not the target tree. Report
+        // failure instead of silently pretending the delete happened.
+        val linkFile = document.linkFile
+        val deleted =
+            if (linkFile != null) {
+                Files.deleteIfExists(linkFile.toPath())
+            } else {
+                document.file.deleteRecursively()
+            }
+        if (!deleted && linkFile == null && document.file.exists()) {
+            throw IOException("failed to delete document: $documentId")
+        }
         val authority = "${context!!.packageName}.files"
         context?.contentResolver?.notifyChange(
             android.provider.DocumentsContract.buildDocumentUri(authority, documentId),
@@ -91,30 +116,48 @@ class FilesProvider : DocumentsProvider() {
         projection: Array<out String>?,
         sortOrder: String?,
     ): Cursor {
-        return try {
-            val doc = parentDocumentId ?: "/"
-            val path = Paths.resolve(doc)
-            val documents = picker.list(path)
-            MatrixCursor(resolveDocumentProjection(projection)).apply {
-                documents.forEach { document ->
-                    newRow().applyDocument(document)
-                        .add(D.COLUMN_DOCUMENT_ID, buildChildDocumentId(doc, document.id))
-                }
+        // D-45: do not swallow failures into an empty cursor — a broken
+        // provider and an empty directory must be distinguishable. Invalid
+        // ids surface as FileNotFoundException; other faults are logged and
+        // rethrown.
+        val doc = parentDocumentId ?: "/"
+        val documents =
+            try {
+                picker.list(Paths.resolve(doc))
+            } catch (e: FileNotFoundException) {
+                Timber.w(e, "FilesProvider queryChildDocuments not found: %s", doc)
+                throw e
+            } catch (e: IllegalArgumentException) {
+                Timber.w(e, "FilesProvider queryChildDocuments invalid id: %s", doc)
+                throw FileNotFoundException("invalid document id: $doc").apply { initCause(e) }
+            } catch (e: Exception) {
+                Timber.e(e, "FilesProvider queryChildDocuments failed: %s", doc)
+                throw IllegalStateException("queryChildDocuments failed: $doc", e)
             }
-        } catch (e: Exception) {
-            MatrixCursor(resolveDocumentProjection(projection))
+        return MatrixCursor(resolveDocumentProjection(projection)).apply {
+            documents.forEach { document ->
+                newRow().applyDocument(document)
+                    .add(D.COLUMN_DOCUMENT_ID, buildChildDocumentId(doc, document.id))
+            }
         }
     }
     override fun queryDocument(documentId: String?, projection: Array<out String>?): Cursor {
-        return try {
-            val doc = documentId ?: "/"
-            val path = Paths.resolve(doc)
-            val document = picker.pick(path, false)
-            MatrixCursor(resolveDocumentProjection(projection)).apply {
-                newRow().applyDocument(document).add(D.COLUMN_DOCUMENT_ID, doc)
+        val doc = documentId ?: "/"
+        val document =
+            try {
+                picker.pick(Paths.resolve(doc), false)
+            } catch (e: FileNotFoundException) {
+                Timber.w(e, "FilesProvider queryDocument not found: %s", doc)
+                throw e
+            } catch (e: IllegalArgumentException) {
+                Timber.w(e, "FilesProvider queryDocument invalid id: %s", doc)
+                throw FileNotFoundException("invalid document id: $doc").apply { initCause(e) }
+            } catch (e: Exception) {
+                Timber.e(e, "FilesProvider queryDocument failed: %s", doc)
+                throw IllegalStateException("queryDocument failed: $doc", e)
             }
-        } catch (e: Exception) {
-            MatrixCursor(resolveDocumentProjection(projection))
+        return MatrixCursor(resolveDocumentProjection(projection)).apply {
+            newRow().applyDocument(document).add(D.COLUMN_DOCUMENT_ID, doc)
         }
     }
     private fun MatrixCursor.RowBuilder.applyDocument(document: Document): MatrixCursor.RowBuilder {

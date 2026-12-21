@@ -147,6 +147,6 @@ internal object NotificationPresentationFactory {
     }
 
     private fun isSelectableGroup(group: ProxyGroup): Boolean {
-        return group.type in Proxy.Type.groupTypes && (group.now.isNotBlank() || group.proxies.isNotEmpty())
+        return Proxy.Type.isGroupType(group.type) && (group.now.isNotBlank() || group.proxies.isNotEmpty())
     }
 }

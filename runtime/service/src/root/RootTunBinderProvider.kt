@@ -22,6 +22,7 @@
 package com.suanran.dreambox.runtime.service.root
 
 import android.content.ContentProvider
+import android.content.Context
 import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
@@ -37,9 +38,17 @@ import com.suanran.dreambox.service.root.IRootTunService
  */
 class RootTunBinderProvider : ContentProvider() {
     companion object {
-        const val AUTHORITY = "com.suanran.dreambox2.roottun"
+        const val AUTHORITY_SUFFIX = ".roottun"
         const val METHOD_DELIVER = "deliverBinder"
         const val KEY_BINDER = "binder"
+
+        // D-25：authority 从包名推导，不写死 applicationId。注意 manifest 里
+        // android:authorities 仍是字面量（越界文件），applicationId 变更时须同步
+        // 改为 ${applicationId}.roottun，否则 provider 推送路径失效（ServiceManager
+        // 回退路径不受影响）。
+        fun authority(packageName: String): String = packageName + AUTHORITY_SUFFIX
+
+        fun authority(context: Context): String = authority(context.packageName)
     }
 
     override fun onCreate(): Boolean = true

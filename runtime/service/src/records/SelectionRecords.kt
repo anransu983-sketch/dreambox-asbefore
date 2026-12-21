@@ -3,6 +3,7 @@ package com.suanran.dreambox.runtime.service.records
 import com.suanran.dreambox.core.Clash
 import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyGroup
+import com.suanran.dreambox.core.model.proxy.ProxySort
 import com.suanran.dreambox.runtime.service.records.Selection
 import com.suanran.dreambox.runtime.service.util.Log
 import java.util.UUID
@@ -59,7 +60,11 @@ object SelectionDao {
     }
 
     fun migrateLegacyIfNeeded() {
-        ProfileStore.migrateLegacySelectionMemoryIfNeeded()
+        // The migration rewrites selections and prunes legacy scope keys, so
+        // it must not race a concurrent write from the other process.
+        withSelectionLock {
+            ProfileStore.migrateLegacySelectionMemoryIfNeeded()
+        }
     }
 
     fun queryAll(): List<Selection> {
@@ -79,8 +84,8 @@ object SelectionDao {
         upsertManualSelection(
             Selection(
                 uuid = profileUUID,
-                proxy = groupName.trim(),
-                selected = selectedProxy.trim(),
+                proxy = groupName,
+                selected = selectedProxy,
                 updatedAt = System.currentTimeMillis(),
             )
         )
@@ -88,20 +93,26 @@ object SelectionDao {
 
     fun upsertManualSelection(selection: Selection) {
         migrateLegacyIfNeeded()
+        // Group/node names are stored byte-exact: a real node name may carry
+        // leading/trailing spaces, and a trimmed copy can never be patched
+        // back onto the core. Only blank records are rejected.
         val normalized =
             selection.copy(
-                proxy = selection.proxy.trim(),
-                selected = selection.selected.trim(),
                 updatedAt =
                     if (selection.updatedAt > 0L) selection.updatedAt
                     else System.currentTimeMillis(),
             )
-        if (normalized.proxy.isEmpty() || normalized.selected.isEmpty()) {
+        if (normalized.proxy.isBlank() || normalized.selected.isBlank()) {
             return
         }
         withSelectionLock {
             val list = ProfileStore.loadSelections().toMutableList()
-            val index = list.indexOfFirst { it.uuid == normalized.uuid && it.proxy == normalized.proxy }
+            // Match a legacy trimmed copy of the same group as well, so the
+            // exact-name record replaces it instead of duplicating it.
+            val index =
+                list.indexOfFirst {
+                    it.uuid == normalized.uuid && it.proxy.trim() == normalized.proxy.trim()
+                }
             if (index >= 0) {
                 list[index] = normalized
             } else {
@@ -128,10 +139,12 @@ object SelectionDao {
                 com.suanran.dreambox.runtime.service.sim.SimDataObserver
                     .currentDataSubscriptionId(com.suanran.dreambox.core.Global.application)
             if (subscriptionId < 0) return@runCatching
-            ProfileStore.setSelectionScopeValue(
-                makeSimKey(subscriptionId, selection.uuid, selection.proxy),
-                selection.selected,
-            )
+            withSelectionLock {
+                ProfileStore.setSelectionScopeValue(
+                    makeSimKey(subscriptionId, selection.uuid, selection.proxy),
+                    selection.selected,
+                )
+            }
         }
     }
 
@@ -141,9 +154,9 @@ object SelectionDao {
         val prefix = makeSimKeyPrefix(subscriptionId, profileUUID)
         return ProfileStore.querySelectionScopeValues(prefix)
             .mapNotNull { (key, value) ->
-                val group = key.removePrefix(prefix).trim()
-                val node = value.trim()
-                if (group.isEmpty() || node.isEmpty()) null else group to node
+                val group = key.removePrefix(prefix)
+                val node = value
+                if (group.isBlank() || node.isBlank()) null else group to node
             }
             .toMap()
     }
@@ -158,54 +171,88 @@ object SelectionDao {
 
     fun clear(profileUUID: UUID) {
         migrateLegacyIfNeeded()
-        val list = ProfileStore.loadSelections().toMutableList()
-        list.removeAll { it.uuid == profileUUID }
-        ProfileStore.saveSelections(list)
-        removeAllPins(profileUUID)
+        withSelectionLock {
+            val list = ProfileStore.loadSelections().toMutableList()
+            if (list.removeAll { it.uuid == profileUUID }) {
+                ProfileStore.saveSelections(list)
+            }
+            removeAllPinsLocked(profileUUID)
+            removeAllSimSelectionsLocked(profileUUID)
+        }
     }
 
     fun remove(profileUUID: UUID, proxy: String) {
         migrateLegacyIfNeeded()
-        val list = ProfileStore.loadSelections().toMutableList()
-        list.removeAll { it.uuid == profileUUID && it.proxy == proxy }
-        ProfileStore.saveSelections(list)
+        withSelectionLock {
+            val list = ProfileStore.loadSelections().toMutableList()
+            // Also match a legacy trimmed copy of the group name.
+            if (list.removeAll {
+                    it.uuid == profileUUID && it.proxy.trim() == proxy.trim()
+                }
+            ) {
+                ProfileStore.saveSelections(list)
+            }
+        }
     }
 
     fun setPinned(profileUUID: UUID, proxyGroup: String, pinnedNode: String) {
-        val normalizedGroup = proxyGroup.trim()
-        val normalizedNode = pinnedNode.trim()
-        if (normalizedGroup.isEmpty() || normalizedNode.isEmpty()) return
-        ProfileStore.setSelectionScopeValue(makePinKey(profileUUID, normalizedGroup), normalizedNode)
+        if (proxyGroup.isBlank() || pinnedNode.isBlank()) return
+        withSelectionLock {
+            ProfileStore.setSelectionScopeValue(makePinKey(profileUUID, proxyGroup), pinnedNode)
+        }
     }
 
     fun getPinned(profileUUID: UUID, proxyGroup: String): String? {
-        val normalizedGroup = proxyGroup.trim()
-        if (normalizedGroup.isEmpty()) return null
-        return ProfileStore.getSelectionScopeValue(makePinKey(profileUUID, normalizedGroup))
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
+        if (proxyGroup.isBlank()) return null
+        return (
+            ProfileStore.getSelectionScopeValue(makePinKey(profileUUID, proxyGroup))
+                // Legacy pins were stored under the trimmed group name.
+                ?: ProfileStore.getSelectionScopeValue(makePinKey(profileUUID, proxyGroup.trim()))
+            )?.takeIf { it.isNotBlank() }
     }
 
     fun removePinned(profileUUID: UUID, proxyGroup: String) {
-        val normalizedGroup = proxyGroup.trim()
-        if (normalizedGroup.isEmpty()) return
-        ProfileStore.removeSelectionScopeValue(makePinKey(profileUUID, normalizedGroup))
+        if (proxyGroup.isBlank()) return
+        withSelectionLock {
+            ProfileStore.removeSelectionScopeValue(makePinKey(profileUUID, proxyGroup))
+            // Legacy pins were stored under the trimmed group name.
+            val trimmedKey = makePinKey(profileUUID, proxyGroup.trim())
+            if (trimmedKey != makePinKey(profileUUID, proxyGroup)) {
+                ProfileStore.removeSelectionScopeValue(trimmedKey)
+            }
+        }
     }
 
     fun getAllPins(profileUUID: UUID): Map<String, String> {
         val prefix = makePinKeyPrefix(profileUUID)
         return ProfileStore.querySelectionScopeValues(prefix)
             .mapNotNull { (key, value) ->
-                val group = key.removePrefix(prefix).trim()
-                val node = value.trim()
-                if (group.isEmpty() || node.isEmpty()) null else group to node
+                val group = key.removePrefix(prefix)
+                val node = value
+                if (group.isBlank() || node.isBlank()) null else group to node
             }
             .toMap()
     }
 
-    private fun removeAllPins(profileUUID: UUID) {
+    /** Caller must hold the selection lock (nested file locks are unsafe). */
+    private fun removeAllPinsLocked(profileUUID: UUID) {
         val prefix = makePinKeyPrefix(profileUUID)
         val keys = ProfileStore.querySelectionScopeValues(prefix).keys
+        keys.forEach { scopedKey ->
+            ProfileStore.removeSelectionScopeValue(scopedKey)
+        }
+    }
+
+    /** Caller must hold the selection lock. Drops every per-SIM memory of this profile. */
+    private fun removeAllSimSelectionsLocked(profileUUID: UUID) {
+        // Keys are sim_<subscriptionId>_<uuid>_<group>; the subscription id
+        // varies, so scan the sim_ namespace and match the uuid segment.
+        val keys =
+            ProfileStore.querySelectionScopeValues("sim_").keys.filter { scopedKey ->
+                val rest = scopedKey.removePrefix("sim_")
+                val afterSubscription = rest.substringAfter('_', missingDelimiterValue = "")
+                afterSubscription.startsWith("${profileUUID}_")
+            }
         keys.forEach { scopedKey ->
             ProfileStore.removeSelectionScopeValue(scopedKey)
         }
@@ -232,6 +279,16 @@ internal object SelectionRestoreExecutor {
         tag: String,
     ) {
         val selectorGroups = runtimeGroups.associateBy { it.name }
+        // Legacy memories were stored trimmed while a real group/node name
+        // may carry leading/trailing spaces. Match exact first, then by
+        // trimmed name, and always patch with the runtime's exact name.
+        val selectorGroupsByTrimmedName =
+            runtimeGroups.associateBy { it.name.trim() }
+        fun findGroup(name: String): ProxyGroup? =
+            selectorGroups[name] ?: selectorGroupsByTrimmedName[name.trim()]
+        fun findNode(group: ProxyGroup, node: String): String? =
+            group.proxies.firstOrNull { it.name == node }?.name
+                ?: group.proxies.firstOrNull { it.name.trim() == node.trim() }?.name
         // 1.206（用户原话：选哪个节点、切回来还要是那个节点，哪怕它炸了）：
         // 手动记忆是用户的选择，程序永远不删、不改、不覆盖。只有用户自己点选别的节点
         // 才会更新记忆。组暂时不在列表、节点暂时不在列表（改名、订阅更新、provider
@@ -243,7 +300,7 @@ internal object SelectionRestoreExecutor {
         val survivingGroups = mutableSetOf<String>()
         selections.forEach { selection ->
             val groupName = selection.proxy.trim()
-            val group = selectorGroups[selection.proxy]
+            val group = findGroup(selection.proxy)
             if (group == null) {
                 Log.w(
                     "$tag keep selector memory: profile=$profileUuid group=${selection.proxy} " +
@@ -252,7 +309,7 @@ internal object SelectionRestoreExecutor {
                 survivingGroups.add(groupName)
                 return@forEach
             }
-            if (group.type != Proxy.Type.Selector) {
+            if (Proxy.Type.canonicalGroupType(group.type) != Proxy.Type.Selector) {
                 Log.w(
                     "$tag keep selector memory: profile=$profileUuid group=${selection.proxy} " +
                         "node=${selection.selected} (group not selector)"
@@ -261,25 +318,23 @@ internal object SelectionRestoreExecutor {
                 return@forEach
             }
 
-            val currentNodes =
-                group.proxies.mapNotNull { proxy -> proxy.name.trim().takeIf { it.isNotEmpty() } }
-            val targetNode = selection.selected.trim()
-            if (targetNode.isEmpty()) {
+            if (selection.selected.isBlank()) {
                 removeSelection(profileUuid, selection, tag, "empty selection")
                 return@forEach
             }
-            if (targetNode !in currentNodes) {
+            val targetNode = findNode(group, selection.selected)
+            if (targetNode == null) {
                 if (!hasDirectNode(group)) {
                     Log.w(
                         "$tag keep selector memory: profile=$profileUuid group=${selection.proxy} " +
-                            "node=$targetNode (provider not loaded yet)"
+                            "node=${selection.selected} (provider not loaded yet)"
                     )
                     survivingGroups.add(groupName)
                     return@forEach
                 }
                 Log.w(
                     "$tag keep selector memory: profile=$profileUuid group=${selection.proxy} " +
-                        "node=$targetNode (node missing, fallback without recording)"
+                        "node=${selection.selected} (node missing, fallback without recording)"
                 )
                 survivingGroups.add(groupName)
                 // Keep the memory only; never let the program replace the user's
@@ -288,15 +343,15 @@ internal object SelectionRestoreExecutor {
             }
 
             survivingGroups.add(groupName)
-            if (!patchSelectorWithRetry(selection.proxy, targetNode)) {
+            if (!patchSelectorWithRetry(group.name, targetNode)) {
                 Log.w(
-                    "$tag restore selector patch failed: profile=$profileUuid group=${selection.proxy} node=$targetNode"
+                    "$tag restore selector patch failed: profile=$profileUuid group=${group.name} node=$targetNode"
                 )
             }
         }
 
         pins.forEach { (groupName, pinnedNode) ->
-            val group = selectorGroups[groupName]
+            val group = findGroup(groupName)
             if (group == null) {
                 Log.w(
                     "$tag keep pin: profile=$profileUuid group=$groupName " +
@@ -311,22 +366,20 @@ internal object SelectionRestoreExecutor {
                 )
                 return@forEach
             }
-            val currentNodes = group.proxies
-                .mapNotNull { proxy -> proxy.name.trim().takeIf { it.isNotEmpty() } }
-            val targetNode = pinnedNode.trim()
-            if (targetNode.isEmpty()) {
+            if (pinnedNode.isBlank()) {
                 removePinned(profileUuid, groupName, pinnedNode, tag, "empty pin")
                 return@forEach
             }
-            if (targetNode !in currentNodes) {
+            val targetNode = findNode(group, pinnedNode)
+            if (targetNode == null) {
                 Log.w(
                     "$tag keep pin: profile=$profileUuid group=$groupName " +
-                        "node=$targetNode (node missing)"
+                        "node=$pinnedNode (node missing)"
                 )
                 return@forEach
             }
-            if (!patchForceSelectorWithRetry(groupName, targetNode)) {
-                Log.w("$tag restore pin patch failed: profile=$profileUuid group=$groupName node=$targetNode")
+            if (!patchForceSelectorWithRetry(group.name, targetNode)) {
+                Log.w("$tag restore pin patch failed: profile=$profileUuid group=${group.name} node=$targetNode")
             }
         }
 
@@ -334,7 +387,9 @@ internal object SelectionRestoreExecutor {
         // 订阅模板常把 Auto（url-test 组）放 Proxy 组首位；mihomo 在没有手动记忆时
         // 默认选中首位，于是流量走 Auto、每 300 秒主动探测全部节点，弱协议节点
         // 会在探测中暴露（yuphy 2026-11-20）。启动/重载恢复选择后，对没有手动
-        // 记忆、当前又停在 url-test/fallback 组上的选择器组，改选直连节点并记下来；
+        // 记忆、当前又停在 url-test/fallback 组上的选择器组，改选直连节点；
+        // 这只是程序的临时兜底，绝不写成手动记忆，否则一次自动选择会变成
+        // 永久粘性、订阅变更后仍钉死在旧节点上。
         // 已手动选过的组一律不动（包括用户自己点过 Auto 的组）。
         // 其他组（如 Steam/Emby）首位是 Proxy 选择器组，不受影响。
         // 1.205：兜底不再只取列表第一个——老订阅的 Proxy 顺序常把 CF 放直连前面，
@@ -342,21 +397,21 @@ internal object SelectionRestoreExecutor {
         // 直连节点；都没测速时才按列表顺序取第一个。
         val storedGroups = survivingGroups
         selectorGroups.values.forEach { group ->
-            if (group.type != Proxy.Type.Selector) return@forEach
+            if (Proxy.Type.canonicalGroupType(group.type) != Proxy.Type.Selector) return@forEach
             if (group.name.trim() in storedGroups) return@forEach
             val current = group.now.trim()
-            val currentGroup = current.takeIf { it.isNotEmpty() }?.let { selectorGroups[it] }
+            val currentGroup = current.takeIf { it.isNotEmpty() }?.let { findGroup(it) }
             val sitsOnAutoProbe = current.isEmpty() ||
                 (currentGroup != null &&
-                    (currentGroup.type == Proxy.Type.URLTest || currentGroup.type == Proxy.Type.Fallback))
+                    (Proxy.Type.canonicalGroupType(currentGroup.type) in
+                        setOf(Proxy.Type.URLTest, Proxy.Type.Fallback)))
             if (!sitsOnAutoProbe) return@forEach
             val defaultDirect = defaultDirectNode(group)
             if (defaultDirect.isEmpty()) return@forEach
             if (patchSelectorWithRetry(group.name, defaultDirect)) {
-                SelectionDao.upsertManualSelection(profileUuid, group.name, defaultDirect)
                 Log.w(
                     "$tag default direct node: profile=$profileUuid group=${group.name} " +
-                        "node=$defaultDirect (was ${current.ifEmpty { "<empty>" }})"
+                        "node=$defaultDirect (was ${current.ifEmpty { "<empty>" }}, not recorded)"
                 )
             } else {
                 Log.w(
@@ -392,12 +447,14 @@ internal object SelectionRestoreExecutor {
     private fun defaultDirectNode(group: ProxyGroup): String {
         val direct = directNodes(group)
         val fastest = direct.filter { it.delay > 0 }.minByOrNull { it.delay }
-        return (fastest ?: direct.firstOrNull())?.name?.trim().orEmpty()
+        // Exact runtime name: trimming would make the patch miss a node
+        // whose real name carries leading/trailing spaces.
+        return (fastest ?: direct.firstOrNull())?.name.orEmpty()
     }
 
     private suspend fun patchSelectorWithRetry(group: String, node: String): Boolean {
         repeat(queryRetryCount) { attempt ->
-            if (Clash.patchSelector(group, node)) {
+            if (Clash.patchSelector(group, node) && verifyPatched(group, node, force = false)) {
                 return true
             }
             if (attempt < queryRetryCount - 1) {
@@ -409,7 +466,7 @@ internal object SelectionRestoreExecutor {
 
     private suspend fun patchForceSelectorWithRetry(group: String, node: String): Boolean {
         repeat(queryRetryCount) { attempt ->
-            if (Clash.patchForceSelector(group, node)) {
+            if (Clash.patchForceSelector(group, node) && verifyPatched(group, node, force = true)) {
                 return true
             }
             if (attempt < queryRetryCount - 1) {
@@ -417,6 +474,32 @@ internal object SelectionRestoreExecutor {
             }
         }
         return false
+    }
+
+    /**
+     * Read the group back after a patch instead of trusting the patch return
+     * value alone. A mismatch retries the patch; if the group cannot be
+     * queried at all (core restarting) the patch result stands, since
+     * reporting failure would only churn the same patch again next restore.
+     */
+    private fun verifyPatched(group: String, node: String, force: Boolean): Boolean {
+        val current =
+            runCatching { Clash.queryGroup(group, ProxySort.Default) }.getOrNull()
+                ?: return true
+        if (current.name.isEmpty() && current.now.isEmpty() && current.fixed.isEmpty()) {
+            // queryGroup's empty fallback for an unknown group: unverifiable.
+            return true
+        }
+        val matched =
+            current.now == node || current.now.trim() == node.trim() ||
+                (force && (current.fixed == node || current.fixed.trim() == node.trim()))
+        if (!matched) {
+            Log.w(
+                "patch readback mismatch: group=$group want=$node " +
+                    "now=${current.now} fixed=${current.fixed}",
+            )
+        }
+        return matched
     }
 
     private fun removeSelection(

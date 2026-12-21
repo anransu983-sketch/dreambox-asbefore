@@ -32,6 +32,7 @@ import com.suanran.dreambox.runtime.api.constants.Intents
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ServicePowerController(private val context: Context) {
     private val powerManager = context.getSystemService(PowerManager::class.java)
@@ -45,7 +46,8 @@ class ServicePowerController(private val context: Context) {
     private val _appForeground = MutableStateFlow(false)
     val appForeground: StateFlow<Boolean> = _appForeground.asStateFlow()
 
-    private var started = false
+    // D-17：原子标志，start/stop 即使被不同线程并发调用也只注册/注销一次。
+    private val started = AtomicBoolean(false)
 
     private val receiver =
         object : BroadcastReceiver() {
@@ -59,15 +61,19 @@ class ServicePowerController(private val context: Context) {
         }
 
     fun start() {
-        if (started) return
-        started = true
-        register()
+        if (!started.compareAndSet(false, true)) return
+        try {
+            register()
+        } catch (error: Exception) {
+            // 注册失败回滚标志，允许后续重试，而不是永久假装已启动。
+            started.set(false)
+            throw error
+        }
         updateState()
     }
 
     fun stop() {
-        if (!started) return
-        started = false
+        if (!started.compareAndSet(true, false)) return
         unregister()
     }
 

@@ -63,16 +63,6 @@
         </service>
 
         <service
-            android:name="com.suanran.dreambox.runtime.service.ClashService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse"
-            android:stopWithTask="false">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="dreambox_proxy" />
-        </service>
-
-        <service
             android:name="com.suanran.dreambox.runtime.service.android.LogRecordService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
@@ -107,7 +97,7 @@
 
         <provider
             android:name="com.suanran.dreambox.runtime.service.root.RootTunBinderProvider"
-            android:authorities="com.suanran.dreambox2.roottun"
+            android:authorities="${applicationId}.roottun"
             android:exported="false" />
 
         <service

@@ -27,11 +27,14 @@ import com.suanran.dreambox.core.appContextOrSelf
 import com.suanran.dreambox.runtime.api.constants.Intents
 import com.suanran.dreambox.runtime.api.root.RootTunOperationResult
 import com.suanran.dreambox.runtime.api.root.RootTunStatusFlow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import timber.log.Timber
 
@@ -69,46 +72,82 @@ object RootTunReloadScheduler {
     }
 
     private fun runReload(context: Context) {
-        val reasons =
-            synchronized(lock) {
-                if (reloadJob?.isActive == true) {
-                    dirtyWhileRunning = true
-                    return
-                }
-                val copied = pendingReasons.toSet()
-                pendingReasons.clear()
-                copied
-            }
-        if (reasons.isEmpty()) {
-            return
-        }
-
+        // Read the runtime state before taking the lock (ensureSeeded may touch
+        // storage); the decision and the job registration below are atomic
+        // under the lock so two debounce jobs cannot both launch a reload.
         val state = RootTunStatusFlow.current(context)
-        if (!state.state.isActiveOrStopping && !state.runtimeReady) {
-            return
-        }
-
+        val runtimeActive = state.state.isActiveOrStopping || state.runtimeReady
         synchronized(lock) {
+            if (reloadJob?.isActive == true) {
+                // B-37: keep the reasons; the running job's finally reruns.
+                dirtyWhileRunning = true
+                return
+            }
+            if (pendingReasons.isEmpty()) {
+                return
+            }
+            if (!runtimeActive) {
+                // B-37: do not drop the reasons just because the runtime is
+                // not up yet; keep them pending so the next schedule (e.g.
+                // after start) still reloads with the latest configuration.
+                Timber.i(
+                    "RootTun reload deferred: runtime not active, keeping reasons=%s",
+                    pendingReasons.joinToString(","),
+                )
+                return
+            }
+            val reasons = pendingReasons.toSet()
+            pendingReasons.clear()
+            dirtyWhileRunning = false
+            // B-35/B-37: register the job inside the same critical section as
+            // the active-check. The rerun is launched from the job's finally
+            // after reloadJob is cleared, never from inside the job itself
+            // (where reloadJob?.isActive was trivially true and the rerun
+            // silently never executed).
             reloadJob = scope.launch {
-                val result = syncAndReload(context, reasons)
-                if (!result.success) {
-                    notifyFailure(context, result.error ?: "root runtime reload failed")
-                }
-
-                val shouldRunAgain =
-                    synchronized(lock) {
-                        val rerun = (dirtyWhileRunning || pendingReasons.isNotEmpty()) && rerunCount < MAX_RERUN_COUNT
-                        if (rerun) {
-                            rerunCount++
-                        } else {
-                            rerunCount = 0
-                        }
-                        dirtyWhileRunning = false
-                        rerun
+                try {
+                    val result = syncAndReload(context, reasons)
+                    if (!result.success) {
+                        notifyFailure(context, result.error ?: "root runtime reload failed")
                     }
-                if (shouldRunAgain) {
-                    delay(RELOAD_DEBOUNCE_MS)
-                    runReload(context)
+                } finally {
+                    val self = currentCoroutineContext()[Job]
+                    val shouldRunAgain =
+                        synchronized(lock) {
+                            if (reloadJob === self) {
+                                reloadJob = null
+                            }
+                            val hasPending = dirtyWhileRunning || pendingReasons.isNotEmpty()
+                            dirtyWhileRunning = false
+                            when {
+                                !hasPending -> {
+                                    rerunCount = 0
+                                    false
+                                }
+                                rerunCount < MAX_RERUN_COUNT -> {
+                                    rerunCount++
+                                    true
+                                }
+                                else -> {
+                                    // Cap consecutive reruns to avoid a reload
+                                    // loop, but keep pendingReasons: the next
+                                    // schedule() will pick them up.
+                                    Timber.w(
+                                        "RootTun reload rerun cap reached; keeping reasons=%s for next schedule",
+                                        pendingReasons.joinToString(","),
+                                    )
+                                    rerunCount = 0
+                                    false
+                                }
+                            }
+                        }
+                    // B-39: a cancelled reload must not schedule a rerun.
+                    if (shouldRunAgain && currentCoroutineContext().isActive) {
+                        scope.launch {
+                            delay(RELOAD_DEBOUNCE_MS)
+                            runReload(context)
+                        }
+                    }
                 }
             }
         }
@@ -127,11 +166,14 @@ object RootTunReloadScheduler {
     ): RootTunOperationResult {
         val delays = longArrayOf(0L, 250L, 500L, 1000L)
         var lastResult =
-            RootTunOperationResult(success = true)
+            RootTunOperationResult(success = false, error = "root runtime reload not attempted")
         for (index in delays.indices) {
             if (delays[index] > 0L) {
                 delay(delays[index])
             }
+            // B-39: RootTunController.reload rethrows CancellationException, so
+            // a cancelled reload aborts the retry loop here instead of being
+            // converted into a failure result and retried up to 4 times.
             lastResult = RootTunController.reload(context)
             if (lastResult.success) {
                 return lastResult
@@ -141,7 +183,30 @@ object RootTunReloadScheduler {
         return lastResult
     }
 
-    private fun notifyFailure(context: Context, error: String) {
+    private suspend fun notifyFailure(context: Context, error: String) {
+        // B-36: a failed reload usually means the old configuration keeps
+        // running; broadcasting actionRootRuntimeFailed would make the UI
+        // treat a live session as crashed. Only broadcast when a live check
+        // shows the root runtime is actually gone. This pairs with the
+        // ProxyFacade side, which also live-checks before marking idle.
+        val liveStatus = try {
+            RootTunController.queryStatus(context)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (queryError: Throwable) {
+            Timber.w(queryError, "RootTun reload failed and live status check failed: %s", error)
+            RootTunStatusFlow.current(context)
+        }
+        if (liveStatus.state.isActiveOrStopping || liveStatus.runtimeReady) {
+            Timber.w(
+                "RootTun reload failed but root runtime still active (state=%s); " +
+                    "keeping current session, not broadcasting runtime failure: %s",
+                liveStatus.state,
+                error,
+            )
+            return
+        }
+        Timber.e("RootTun reload failed and root runtime is not active: %s", error)
         runCatching {
             context.sendBroadcast(
                 Intent(Intents.actionRootRuntimeFailed(context.packageName))

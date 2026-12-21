@@ -32,8 +32,9 @@ object CoreRuntimeConfig {
     fun applyCustomUserAgentIfPresent(context: Context) {
         val settings = MMKV.mmkvWithID(SETTINGS_STORE_ID, MMKV.MULTI_PROCESS_MODE)
         val userAgent = settings.decodeString(CUSTOM_USER_AGENT_KEY, "").orEmpty()
-        if (userAgent.isNotBlank()) {
-            Clash.setCustomUserAgent(userAgent)
-        }
+        // D-44: always push the current value, including blank. Skipping a
+        // cleared UA left the core using the previous custom UA until the
+        // process restarted; the native setter treats "" as "no custom UA".
+        Clash.setCustomUserAgent(userAgent)
     }
 }

@@ -26,6 +26,13 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-/** Extracts the `delay` field from a core health-check JSON payload; -1 when the field is absent. */
+/**
+ * Extracts the `delay` field from a core health-check JSON payload; -1 when
+ * the field is absent or the payload is not the expected JSON object.
+ */
 internal fun parseDelayMillis(json: String): Int =
-    Json.parseToJsonElement(json).jsonObject["delay"]?.jsonPrimitive?.int ?: -1
+    try {
+        Json.parseToJsonElement(json).jsonObject["delay"]?.jsonPrimitive?.int ?: -1
+    } catch (_: Exception) {
+        -1
+    }

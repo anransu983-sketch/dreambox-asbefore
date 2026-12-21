@@ -27,6 +27,7 @@ import com.suanran.dreambox.core.appContextOrSelf
 import com.suanran.dreambox.core.model.ConnectionOverviewSnapshot
 import com.suanran.dreambox.core.model.ConnectionSnapshot
 import com.suanran.dreambox.core.model.Provider
+import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyGroup
 import com.suanran.dreambox.core.model.proxy.ProxySort
 import com.suanran.dreambox.core.model.tunnel.RunMode
@@ -46,18 +47,32 @@ import com.suanran.dreambox.service.root.IRootTunStateObserver
 import com.topjohnwu.superuser.ipc.RootService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
 object RootTunController {
-    private val binding: RootTunBindingContract =
-        requireNotNull(RuntimeServiceContractRegistry.rootTunBinding) {
-            "RootTunBindingContract not registered in RuntimeServiceContractRegistry"
+    // B-40: resolve contracts lazily on each access instead of requireNotNull
+    // in object init. Touching this object before registration used to throw
+    // ExceptionInInitializerError and poison the class for the whole process;
+    // now it fails explicitly per call and recovers once registration lands.
+    private val binding: RootTunBindingContract
+        get() {
+            val resolved = RuntimeServiceContractRegistry.rootTunBinding
+                ?: throw IllegalStateException(
+                    "RootTunBindingContract not registered in RuntimeServiceContractRegistry"
+                )
+            ensureObserverHooks(resolved)
+            return resolved
         }
 
-    private val rootTunForegroundService =
-        requireNotNull(RuntimeServiceContractRegistry.rootTunForegroundService) {
-            "RootTunForegroundServiceContract not registered in RuntimeServiceContractRegistry"
-        }
+    private val rootTunForegroundService
+        get() = RuntimeServiceContractRegistry.rootTunForegroundService
+            ?: throw IllegalStateException(
+                "RootTunForegroundServiceContract not registered in RuntimeServiceContractRegistry"
+            )
+
+    /** Mode of the most recent start request, so reload keeps Ebpf (B-40). */
+    @Volatile private var lastStartMode: RunMode = RunMode.Tun
 
     /**
      * Receives root-pushed status over the AIDL channel and freshens the in-process
@@ -72,12 +87,21 @@ object RootTunController {
             }
         }
 
-    init {
-        binding.afterBind { service ->
-            runCatching { (service as IRootTunService).registerStateObserver(stateObserver) }
-        }
-        binding.beforeUnbind { service ->
-            runCatching { (service as IRootTunService).unregisterStateObserver(stateObserver) }
+    // The binding instance can be replaced when contracts re-register; track
+    // which instance already carries our observer hooks and re-arm on change.
+    private val observerHooksLock = Any()
+    private var observerHooksBinding: RootTunBindingContract? = null
+
+    private fun ensureObserverHooks(resolved: RootTunBindingContract) {
+        synchronized(observerHooksLock) {
+            if (observerHooksBinding === resolved) return
+            resolved.afterBind { service ->
+                runCatching { (service as IRootTunService).registerStateObserver(stateObserver) }
+            }
+            resolved.beforeUnbind { service ->
+                runCatching { (service as IRootTunService).unregisterStateObserver(stateObserver) }
+            }
+            observerHooksBinding = resolved
         }
     }
 
@@ -86,6 +110,21 @@ object RootTunController {
         onBinderFailure: (() -> T)? = null,
         block: (IRootTunService) -> T,
     ): T = binding.remoteCall(context, onBinderFailure) { binder ->
+        @Suppress("UNCHECKED_CAST")
+        block(binder as IRootTunService)
+    }
+
+    /**
+     * Query-if-running (D-20): read-only queries must not bind, because
+     * binding launches the root process — a poll after stop would resurrect
+     * it as an idle orphan. No live process yields [fallback] (not-running /
+     * empty) instead. Start/stop/reload/patch keep [remoteCall].
+     */
+    private suspend fun <T> queryCall(
+        context: Context,
+        fallback: () -> T,
+        block: (IRootTunService) -> T,
+    ): T = binding.queryCall(context, fallback) { binder ->
         @Suppress("UNCHECKED_CAST")
         block(binder as IRootTunService)
     }
@@ -123,7 +162,9 @@ object RootTunController {
     private suspend fun flushStartupTrace(context: Context, lines: List<String>) {
         if (lines.isEmpty()) return
         val appContext = context.appContextOrSelf
-        withContext(Dispatchers.IO) {
+        // NonCancellable: this runs from finally blocks, including on
+        // cancellation, and must not replace the original exception.
+        withContext(NonCancellable + Dispatchers.IO) {
             runCatching { (binding.cachedBinder(appContext) as? IRootTunService)?.appendStartupLog(lines.joinToString("\n")) }
         }
     }
@@ -142,6 +183,10 @@ object RootTunController {
         val trace = mutableListOf<String>()
         val startAt = System.currentTimeMillis()
 
+        // B-40: remember the effective mode before launching so a later
+        // reload (or a cancelled start that still succeeded root-side)
+        // retains Ebpf instead of silently downgrading to Tun.
+        lastStartMode = mode
         val request = RootTunStartRequest(source = "controller.start", mode = mode)
         trace += "ROOT_TUN controller: prepare=${System.currentTimeMillis() - startAt}ms"
         val foregroundStartAt = System.currentTimeMillis()
@@ -156,7 +201,19 @@ object RootTunController {
                 lastError = null,
             )
         )
-        rootTunForegroundService.start(appContext)
+        try {
+            rootTunForegroundService.start(appContext)
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            // B-40: foreground-service start rejected (or contract missing)
+            // must not leave the optimistic Starting state behind.
+            val message = error.message ?: "RootTun foreground service start failed"
+            trace +=
+                "ROOT_TUN controller: fgService failed=${System.currentTimeMillis() - foregroundStartAt}ms error=$message"
+            RootTunStatusFlow.markIdle(message)
+            flushStartupTrace(appContext, trace)
+            return RootTunOperationResult(success = false, error = message)
+        }
         trace += "ROOT_TUN controller: fgService=${System.currentTimeMillis() - foregroundStartAt}ms"
         return start(appContext, request, trace, startAt)
     }
@@ -179,14 +236,18 @@ object RootTunController {
                         }
                     }
                     .getOrElse { error ->
+                        trace +=
+                            "ROOT_TUN controller: total=${System.currentTimeMillis() - startedAt}ms failed=${error.message}"
+                        // B-39: cancellation is not failure. The blocking binder
+                        // call cannot cancel a start already executing root-side,
+                        // so rolling back here races a possibly-successful start
+                        // and tears the session down. Leave the Starting state
+                        // for bootstrap/reconcile to resolve against live status.
+                        if (error is CancellationException) throw error
                         rollbackFailedStart(
                             context = appContext,
                             error = error.message ?: "RootTun start failed",
                         )
-                        trace +=
-                            "ROOT_TUN controller: total=${System.currentTimeMillis() - startedAt}ms failed=${error.message}"
-                        // 取消不是失败：回滚后原样抛出，避免界面弹「Job was cancelled」。
-                        if (error is CancellationException) throw error
                         return RootTunOperationResult(
                             success = false,
                             error = error.message ?: "RootTun start failed",
@@ -208,6 +269,9 @@ object RootTunController {
                 trace += "ROOT_TUN controller: total=${System.currentTimeMillis() - startedAt}ms"
                 result
             } catch (error: Throwable) {
+                // B-39: the root-side start already succeeded; cancellation
+                // here must not roll it back.
+                if (error is CancellationException) throw error
                 // fault barrier: post-start status sync spans binder/root process; any failure
                 // must roll the session back instead of leaving a half-started RootTun.
                 val rollbackResult =
@@ -220,7 +284,7 @@ object RootTunController {
                     }
                 runCatching { rootTunForegroundService.stop(appContext) }
                 runCatching { RootService.stop(createIntent(appContext)) }
-                disconnect()
+                runCatching { disconnect() }
 
                 val message = buildString {
                     append(error.message ?: "failed to start RootTun foreground service")
@@ -239,7 +303,7 @@ object RootTunController {
         }
     }
 
-    suspend fun reload(context: Context, mode: RunMode = RunMode.Tun): RootTunOperationResult {
+    suspend fun reload(context: Context, mode: RunMode? = null): RootTunOperationResult {
         if (!isRuntimeActive(context)) {
             return RootTunOperationResult(success = true)
         }
@@ -247,7 +311,10 @@ object RootTunController {
         val appContext = context.appContextOrSelf
         val trace = mutableListOf<String>()
         val currentStatus = RootTunStatusFlow.current(appContext)
-        val request = RootTunStartRequest(source = "controller.reload", mode = mode)
+        // B-40: default to the mode the session was started with so an Ebpf
+        // session is not downgraded to Tun by a configuration reload.
+        val effectiveMode = mode ?: lastStartMode
+        val request = RootTunStartRequest(source = "controller.reload", mode = effectiveMode)
         trace +=
             "ROOT_TUN controller: reload request currentTransport=${currentStatus.transportFingerprint}"
 
@@ -262,6 +329,10 @@ object RootTunController {
                         }
                     }
                     .getOrElse { error ->
+                        // B-39: never convert cancellation into a failure
+                        // result; the scheduler would retry a reload the
+                        // caller already abandoned and tear the session down.
+                        if (error is CancellationException) throw error
                         return RootTunOperationResult(
                             success = false,
                             error = error.message ?: "RootTun reload failed",
@@ -277,52 +348,112 @@ object RootTunController {
     }
 
     suspend fun stop(context: Context): RootTunOperationResult {
-        if (!isRuntimeActive(context)) {
-            return RootTunOperationResult(success = true)
+        val appContext = context.appContextOrSelf
+        if (!isRuntimeActive(appContext)) {
+            // B-38: an idle-looking status flow may just be stale while the
+            // root process still owns the TUN. Verify against the live root
+            // status before reporting success; if the state cannot be seen,
+            // fail explicitly instead of pretending the session stopped.
+            val liveStatus = try {
+                queryStatus(appContext)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                return RootTunOperationResult(
+                    success = false,
+                    error = "RootTun stop unverified: live status unavailable " +
+                        "(${error.message ?: error.javaClass.simpleName})",
+                )
+            }
+            if (!liveStatus.state.isActiveOrStopping && !liveStatus.runtimeReady) {
+                runCatching { disconnect() }
+                return RootTunOperationResult(success = true)
+            }
+            // Live status says a session is still up: fall through and stop it.
         }
 
-        val result =
+        val result = try {
             remoteCall(
-                context = context,
-                onBinderFailure = { RootTunOperationResult(success = true) },
+                context = appContext,
+                // B-38: a binder failure means the stop did not verifiably
+                // happen; report failure, not success.
+                onBinderFailure = {
+                    RootTunOperationResult(
+                        success = false,
+                        error = "RootTun stop failed: binder connection lost",
+                    )
+                },
             ) { service ->
                 val resultJson = service.stopRootTun()
                 rootTunDecode<RootTunOperationResult>(resultJson)
             }
-        disconnect()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            RootTunOperationResult(
+                success = false,
+                error = error.message ?: "RootTun stop failed",
+            )
+        }
+        // B-38: only drop the control channel after a verified stop; on
+        // failure keep it so the stop can be retried.
+        if (result.success) {
+            runCatching { disconnect() }
+        }
         return result
     }
 
     suspend fun requestStop(context: Context) {
         if (!isRuntimeActive(context)) return
-        remoteCall(context = context, onBinderFailure = {}) { service -> service.requestStop() }
-        disconnect()
+        var delivered = false
+        try {
+            // queryCall, not remoteCall: a stale-active status with the
+            // process already dead must not relaunch root just to stop it.
+            queryCall(
+                context = context,
+                fallback = {
+                    timber.log.Timber.w(
+                        "RootTun requestStop not delivered: no live root process"
+                    )
+                },
+            ) { service ->
+                service.requestStop()
+                delivered = true
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            timber.log.Timber.w(error, "RootTun requestStop failed")
+        }
+        if (delivered) {
+            runCatching { disconnect() }
+        }
     }
 
     suspend fun queryStatus(context: Context): RootTunStatus =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { RootTunStatus() }) { service ->
             val statusJson = service.queryStatus()
             rootTunDecode<RootTunStatus>(statusJson)
         }
 
     suspend fun queryTunnelState(context: Context): TunnelState =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { TunnelState(TunnelState.Mode.Rule) }) { service ->
             rootTunDecode<TunnelState>(service.queryTunnelStateJson())
         }
 
     suspend fun queryTrafficNow(context: Context): Long =
-        remoteCall(context) { service -> service.queryTrafficNow() }
+        queryCall(context, fallback = { 0L }) { service -> service.queryTrafficNow() }
 
     suspend fun queryTrafficTotal(context: Context): Long =
-        remoteCall(context) { service -> service.queryTrafficTotal() }
+        queryCall(context, fallback = { 0L }) { service -> service.queryTrafficTotal() }
 
     suspend fun queryConnections(context: Context): ConnectionSnapshot =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { ConnectionSnapshot() }) { service ->
             rootTunDecode<ConnectionSnapshot>(service.queryConnectionsJson())
         }
 
     suspend fun queryConnectionsOverview(context: Context): ConnectionOverviewSnapshot =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { ConnectionOverviewSnapshot() }) { service ->
             rootTunDecode<ConnectionOverviewSnapshot>(service.queryConnectionsOverviewJson())
         }
 
@@ -330,7 +461,7 @@ object RootTunController {
         context: Context,
         excludeNotSelectable: Boolean,
     ): List<String> =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { emptyList() }) { service ->
             rootTunDecode<List<String>>(service.queryProxyGroupNamesJson(excludeNotSelectable))
         }
 
@@ -338,12 +469,17 @@ object RootTunController {
         context: Context,
         excludeNotSelectable: Boolean,
     ): List<ProxyGroup> =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { emptyList() }) { service ->
             rootTunDecode<List<ProxyGroup>>(service.queryAllProxyGroupsJson(excludeNotSelectable))
         }
 
     suspend fun queryProxyGroup(context: Context, name: String, sort: ProxySort): ProxyGroup =
-        remoteCall(context) { service ->
+        queryCall(
+            context,
+            fallback = {
+                ProxyGroup(name = name, type = Proxy.Type.Unknown, proxies = emptyList(), now = "")
+            },
+        ) { service ->
             val raw =
                 service.queryProxyGroupJson(name, sort.name)
                     ?: error("proxy group not found: $name")
@@ -351,7 +487,7 @@ object RootTunController {
         }
 
     suspend fun queryProviders(context: Context): List<Provider> =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { emptyList() }) { service ->
             rootTunDecode<List<Provider>>(service.queryProvidersJson())
         }
 
@@ -362,10 +498,10 @@ object RootTunController {
         remoteCall(context) { service -> service.patchForceSelector(group, name) }
 
     suspend fun closeConnection(context: Context, id: String): Boolean =
-        remoteCall(context) { service -> service.closeConnection(id) }
+        queryCall(context, fallback = { false }) { service -> service.closeConnection(id) }
 
     suspend fun closeAllConnections(context: Context) {
-        remoteCall(context) { service -> service.closeAllConnections() }
+        queryCall(context, fallback = { Unit }) { service -> service.closeAllConnections() }
     }
 
     suspend fun healthCheck(context: Context, group: String) {
@@ -386,13 +522,16 @@ object RootTunController {
     }
 
     suspend fun queryRecentLogs(context: Context, sinceSeq: Long): RootTunLogChunk =
-        remoteCall(context) { service ->
+        // Keep the caller's cursor: no process means no new lines, not a reset.
+        queryCall(context, fallback = { RootTunLogChunk(nextSeq = sinceSeq) }) { service ->
             val raw = service.queryRecentLogsJson(sinceSeq)
             rootTunDecode<RootTunLogChunk>(raw)
         }
 
     private fun isRuntimeActive(context: Context): Boolean {
-        cachedBinder(context)?.let {
+        // Binding contract may be unregistered (B-40); treat as no binder
+        // instead of throwing out of a status probe.
+        runCatching { cachedBinder(context) }.getOrNull()?.let {
             return true
         }
         val status = RootTunStatusFlow.current(context)
@@ -406,6 +545,6 @@ object RootTunController {
         RootTunStatusFlow.markIdle(error)
         runCatching { rootTunForegroundService.stop(context) }
         runCatching { RootService.stop(createIntent(context)) }
-        disconnect()
+        runCatching { disconnect() }
     }
 }

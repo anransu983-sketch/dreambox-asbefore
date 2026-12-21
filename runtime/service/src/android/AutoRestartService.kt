@@ -51,12 +51,16 @@ import com.suanran.dreambox.runtime.service.util.RuntimeActivationAwaiter
 import com.suanran.dreambox.runtime.service.util.RuntimeActivationResult
 import com.suanran.dreambox.runtime.service.util.RuntimeActivationState
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import timber.log.Timber
 
 class AutoRestartService : Service() {
@@ -72,11 +76,24 @@ class AutoRestartService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val bootstrap get() = ServiceBootstrapHolder.reader
-    private val profileManager by lazy { ProfileManager(applicationContext) }
+    // 保留 delegate 本体，onDestroy 不强制创建从未用过的 ProfileManager。
+    private val profileManagerDelegate = lazy { ProfileManager(applicationContext) }
+    private val profileManager by profileManagerDelegate
     private val foregroundStarted = AtomicBoolean(false)
+    private val foregroundLock = Any()
     private val activationAwaiter = RuntimeActivationAwaiter()
 
-    // 重复的触发器（启动与替换的竞争状态）已被合并：新的onStartCommand会取消正在进行的协程，因此仅处理最新的触发原因。
+    /**
+     * D-38 新旧 job 并发防护：代次 + 串行双保险。
+     * 新 onStartCommand 递增代次并 cancel 旧 job，但旧 job 内的
+     * NonCancellable 订阅更新、binder 阻塞调用不可取消——[autoStartMutex]
+     * 保证 checkAndAutoStart 全程串行，新 job 等旧 job 真正退出后才
+     * 启动，绝不双启动；代次检查点让旧 job 在不可取消段结束后立即
+     * 放弃（不再启动/清理新 job 的运行时），旧 job finally 也不清
+     * 新 job 的 auto-start 标记、不拆其前台态。
+     */
+    private val autoStartGeneration = AtomicLong(0L)
+    private val autoStartMutex = Mutex()
     private var autoStartJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -95,18 +112,29 @@ class AutoRestartService : Service() {
         }
         bootstrap.markAutoStartStarted()
 
+        val generation = autoStartGeneration.incrementAndGet()
         autoStartJob?.cancel()
         autoStartJob = serviceScope.launch {
             val reason = intent?.getStringExtra(EXTRA_REASON).orEmpty().ifBlank { "unknown" }
             try {
-                runCatching { checkAndAutoStart(reason) }
-                    .onFailure { error ->
-                        Timber.tag(TAG).e(error, "Auto start failed: ${error.message}")
-                    }
+                // 串行：旧 job 的不可取消段未结束时新 job 在此等待
+                // （等待本身可取消，被更新的触发取代时直接放弃）。
+                autoStartMutex.withLock {
+                    checkAndAutoStart(reason, generation)
+                }
+            } catch (error: CancellationException) {
+                // 被更新的触发取代属正常合并，不记失败、不做清理：
+                // 运行时所有权已移交新 job。
+                throw error
+            } catch (error: Exception) {
+                Timber.tag(TAG).e(error, "Auto start failed: ${error.message}")
             } finally {
-                bootstrap.clearAutoStart()
-                // 仅最新一次启动请求才收尾；被 cancel 的旧请求不得拆掉新请求的前台态或误停服务。
-                if (autoStartJob === coroutineContext[Job]) {
+                // D-38：仅最新代次才清标记/拆前台态。旧 job finally
+                // 清掉新 job 标记会让 RuntimeRecoveryWorker 误判无
+                // auto-start 在飞而重复拉起。stopSelf(startId) 由系统
+                // 按 startId 守卫，旧 startId 不会误停新请求。
+                if (generation == autoStartGeneration.get()) {
+                    bootstrap.clearAutoStart()
                     ServiceCompat.stopForeground(
                         this@AutoRestartService,
                         ServiceCompat.STOP_FOREGROUND_REMOVE,
@@ -119,37 +147,52 @@ class AutoRestartService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun ensureForegroundStarted(): Boolean {
-        if (foregroundStarted.get()) return true
-        if (!foregroundStarted.compareAndSet(false, true)) return true
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
-        createNotificationChannel()
-        val notification = createNotification()
-        val started =
-            runCatching {
-                    val foregroundFlags =
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                        } else {
-                            0
-                        }
-                    startForeground(NOTIFICATION_ID, notification, foregroundFlags)
-                }
-                .recoverCatching {
-                    // Some vendors reject special-use type at runtime; fallback to the default call.
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-                .onFailure { error ->
-                    Timber.tag(TAG).e(error, "Failed to start foreground for auto-restart service")
-                }
-                .isSuccess
-        if (!started) {
-            foregroundStarted.set(false)
+    /**
+     * D-38：锁内完成 startForeground 才返回。第二调用者（onCreate 与
+     * onStartCommand 竞争等）阻塞等第一次真完成并看到其结果，旧实现
+     * CAS 失败直接返回 true，调用方以为前台已起、实际可能尚未起或
+     * 已失败，FGS 时限内未 startForeground 会被系统杀。
+     */
+    private fun ensureForegroundStarted(): Boolean =
+        synchronized(foregroundLock) {
+            if (foregroundStarted.get()) return true
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                foregroundStarted.set(true)
+                return true
+            }
+            createNotificationChannel()
+            val notification = createNotification()
+            val started =
+                runCatching {
+                        val foregroundFlags =
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                            } else {
+                                0
+                            }
+                        startForeground(NOTIFICATION_ID, notification, foregroundFlags)
+                    }
+                    .recoverCatching {
+                        // Some vendors reject special-use type at runtime; fallback to the default call.
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                    .onFailure { error ->
+                        Timber.tag(TAG).e(error, "Failed to start foreground for auto-restart service")
+                    }
+                    .isSuccess
+            // 仅真成功才置位；失败保持 false，后续调用者可重试。
+            foregroundStarted.set(started)
+            started
         }
-        return started
+
+    /** D-38 代次检查点：已被更新触发取代时放弃，不启动/不清理新运行时。 */
+    private fun ensureCurrentGeneration(generation: Long) {
+        if (generation != autoStartGeneration.get()) {
+            throw CancellationException("Auto start superseded by newer trigger")
+        }
     }
 
-    private suspend fun checkAndAutoStart(reason: String) {
+    private suspend fun checkAndAutoStart(reason: String, generation: Long) {
         if (!bootstrap.automaticRestart) {
             // 代理不自启时隔离守护仍要就位：绑定应用在开机后也保持断网。
             IsolationGuardService.refresh(this)
@@ -171,6 +214,7 @@ class AutoRestartService : Service() {
         }
 
         StartupTaskCoordinator.awaitWarmup()
+        ensureCurrentGeneration(generation)
         val skipUpdateOnPostUpdateColdStart = bootstrap.consumePostUpdateColdStartPending()
 
         val activeProfile = profileManager.queryActive()
@@ -180,11 +224,14 @@ class AutoRestartService : Service() {
             return
         }
 
+        // 订阅更新内部 NonCancellable：被取代时更新可完成，但其后
+        // 必须放弃启动，交给新 job（串行锁保证不并发双启动）。
         tryUpdateActiveProfileOnStart(
             activeProfile = activeProfile,
             reason = reason,
             skipForPostUpdateColdStart = skipUpdateOnPostUpdateColdStart,
         )
+        ensureCurrentGeneration(generation)
 
         val startupSource =
             when (reason) {
@@ -196,6 +243,10 @@ class AutoRestartService : Service() {
             RunMode.VpnService -> {
                 if (VpnService.prepare(this) != null) {
                     Timber.tag(TAG).i("Skip auto start: VPN permission is missing for Tun mode")
+                    // D-09：代理起不来，守护必须接管。VPN 权限缺失时
+                    // 守护 TUN 建立会失败并走特权全断兜底（D-02），
+                    // 仍须 refresh 触发该兜底，不能直接 return 留直连。
+                    IsolationGuardService.refresh(this)
                     return
                 }
                 RuntimeServiceLauncher.start(this, RunMode.VpnService, startupSource)
@@ -203,15 +254,23 @@ class AutoRestartService : Service() {
             RunMode.Tun, RunMode.Ebpf -> {
                 val result = RootTunServiceBridge.start(this, bootstrap.runMode)
                 if (!result.success) {
+                    // 启动明确失败、代理未运行：守护接管后再如实报错。
+                    IsolationGuardService.refresh(this)
                     error(result.error ?: "RootTun/eBPF auto start failed")
                 }
             }
         }
 
+        // binder 阻塞的启动调用不可取消：返回后先验代次，被取代则
+        // 不再 await/cleanup，新 job 会幂等重走启动与激活等待。
+        ensureCurrentGeneration(generation)
         val activationResult =
             runCatching { awaitRuntimeActivation(bootstrap.runMode) }
                 .getOrElse { error ->
-                    cleanupIncompleteRuntime(bootstrap.runMode)
+                    // 取消（被新触发取代）不 cleanup：运行时所有权在新 job，
+                    // 旧 job 停掉它会与新 job 启动竞态。
+                    if (error is CancellationException) throw error
+                    cleanupIncompleteRuntime(bootstrap.runMode, generation)
                     throw error
                 }
         val logScope = RuntimeStartupLogStore.scopeForMode(bootstrap.runMode)
@@ -226,7 +285,8 @@ class AutoRestartService : Service() {
                     )
             }
             is RuntimeActivationResult.Failed -> {
-                cleanupIncompleteRuntime(bootstrap.runMode)
+                ensureCurrentGeneration(generation)
+                cleanupIncompleteRuntime(bootstrap.runMode, generation)
                 val message = activationResult.error ?: "runtime entered Failed"
                 startupLogStore.append(
                     "${logScope.tag} auto-start: failed reason=$reason error=$message"
@@ -247,11 +307,14 @@ class AutoRestartService : Service() {
                 // runtime on timeout; otherwise we can cancel a still-progressing session and
                 // surface a misleading perpetual "connecting" loop.
                 if (bootstrap.runMode == RunMode.VpnService) {
+                    // Vpn 可能仍在启动：不 cleanup、也不 refresh 守护
+                    // （守护 VPN 建立会回收正在启动的主 VPN）。
                     Timber.tag(TAG).w("Auto start timeout ignored for Vpn: $timeoutMessage")
                     return
                 }
 
-                cleanupIncompleteRuntime(bootstrap.runMode)
+                ensureCurrentGeneration(generation)
+                cleanupIncompleteRuntime(bootstrap.runMode, generation)
                 error(timeoutMessage)
             }
         }
@@ -276,12 +339,18 @@ class AutoRestartService : Service() {
             }
         }
 
-    private suspend fun cleanupIncompleteRuntime(mode: RunMode) {
+    private suspend fun cleanupIncompleteRuntime(mode: RunMode, generation: Long) {
+        // D-38：旧代次不得清理新 job 的运行时。
+        ensureCurrentGeneration(generation)
         when (mode) {
             RunMode.Tun, RunMode.Ebpf -> {
                 runCatching { RootTunServiceBridge.stop(this) }
                 RootTunService.stop(this)
                 StatusProvider.markRuntimeIdle(mode)
+                // D-09/D-38：停 root 后拉守护接管（RootTunService.stop
+                // 只是 stopService，不走 ACTION_STOP 的 refresh）。
+                // activation 失败/超时 cleanup 同走此路。
+                IsolationGuardService.refresh(this)
             }
             RunMode.VpnService -> {
                 val source = StatusProvider.queryRuntimeRequestSource()
@@ -371,7 +440,9 @@ class AutoRestartService : Service() {
 
     override fun onDestroy() {
         bootstrap.clearAutoStart()
-        profileManager.close()
+        if (profileManagerDelegate.isInitialized()) {
+            profileManager.close()
+        }
         serviceScope.cancel()
         super.onDestroy()
     }

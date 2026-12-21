@@ -9,7 +9,9 @@ import com.suanran.dreambox.runtime.service.R
 import com.suanran.dreambox.runtime.service.records.ImportedDao
 import java.io.File
 import java.io.FileNotFoundException
+import java.nio.file.Files
 import java.util.UUID
+import timber.log.Timber
 
 enum class Flag { Writable, Deletable, Virtual }
 
@@ -27,6 +29,8 @@ class FileDocument(
     override val flags: Set<Flag>,
     private val idOverride: String? = null,
     private val nameOverride: String? = null,
+    /** Non-null when [file] was reached through this symlink; delete removes the link only. */
+    val linkFile: File? = null,
 ) : Document {
     override val id: String get() = idOverride ?: file.name
     override val name: String get() = nameOverride ?: file.name
@@ -117,6 +121,61 @@ object Paths {
 }
 
 class Picker(private val context: Context) {
+    /**
+     * D-45: canonical containment check. Filtering ".." segments is not
+     * enough: a symlink inside runtime/ or providers/ could point anywhere
+     * on disk and open/delete would follow it out of the sandbox. Resolve
+     * the canonical path and require it to stay under the canonical base.
+     */
+    private fun containedFile(base: File, relativeSegments: List<String>): File {
+        val canonicalBase = base.canonicalFile
+        val target =
+            if (relativeSegments.isEmpty()) {
+                canonicalBase
+            } else {
+                File(canonicalBase, relativeSegments.joinToString(separator = "/")).canonicalFile
+            }
+        if (target != canonicalBase && !target.path.startsWith(canonicalBase.path + File.separator)) {
+            Timber.w("FilesProvider path escapes its root: %s", relativeSegments.joinToString("/"))
+            throw FileNotFoundException("path escapes provider root")
+        }
+        return target
+    }
+
+    private fun fileDocument(
+        base: File,
+        relativeSegments: List<String>,
+        flags: Set<Flag>,
+        idOverride: String? = null,
+        nameOverride: String? = null,
+    ): FileDocument {
+        val canonical = containedFile(base, relativeSegments)
+        val raw =
+            if (relativeSegments.isEmpty()) {
+                base
+            } else {
+                File(base, relativeSegments.joinToString(separator = "/"))
+            }
+        return FileDocument(
+            file = canonical,
+            flags = flags,
+            idOverride = idOverride,
+            nameOverride = nameOverride,
+            linkFile = raw.takeIf { Files.isSymbolicLink(it.toPath()) },
+        )
+    }
+
+    private fun listChildren(path: Path, parent: FileDocument): List<Document> =
+        (parent.file.list() ?: emptyArray()).mapNotNull { childName ->
+            // One escaping/broken child (e.g. symlink out of the root) must
+            // not fail the whole listing; skip it and log.
+            runCatching { pick(path.copy(relative = (path.relative ?: emptyList()) + childName), false) }
+                .onFailure { error ->
+                    Timber.w(error, "FilesProvider skipping unlistable child %s", childName)
+                }
+                .getOrNull()
+        }
+
     fun list(path: Path): List<Document> {
         if (path.uuid == null && path.scope == null) {
             return buildList {
@@ -132,9 +191,7 @@ class Picker(private val context: Context) {
             val parent = pick(path, false)
             if (parent !is FileDocument)
                 return emptyList()
-            return (parent.file.list() ?: emptyArray()).map {
-                pick(path.copy(relative = (path.relative ?: emptyList()) + it), false)
-            }
+            return listChildren(path, parent)
         }
         if (path.scope == null) {
             return listOf(Path.Scope.Configuration, Path.Scope.Providers).map {
@@ -144,9 +201,7 @@ class Picker(private val context: Context) {
         val parent = pick(path, false)
         if (parent !is FileDocument)
             return emptyList()
-        return (parent.file.list() ?: emptyArray()).map {
-            pick(path.copy(relative = (path.relative ?: emptyList()) + it), false)
-        }
+        return listChildren(path, parent)
     }
     fun pick(path: Path, writable: Boolean): Document {
         if (path.uuid == null && path.scope == null) {
@@ -164,15 +219,17 @@ class Picker(private val context: Context) {
                 throw IllegalArgumentException("runtime directory is read-only")
             val runtimeDir = context.runtimeHomeDir
             if (path.relative == null) {
-                return FileDocument(
-                    file = runtimeDir,
+                return fileDocument(
+                    base = runtimeDir,
+                    relativeSegments = emptyList(),
                     flags = setOf(Flag.Virtual),
                     idOverride = Paths.RUNTIME_ID,
                     nameOverride = context.getString(R.string.files_provider_runtime),
                 )
             }
-            return FileDocument(
-                file = runtimeDir.resolve(path.relative.joinToString(separator = "/")),
+            return fileDocument(
+                base = runtimeDir,
+                relativeSegments = path.relative,
                 flags = emptySet(),
             )
         }
@@ -198,15 +255,19 @@ class Picker(private val context: Context) {
                 val isWritable = imported.type == Profile.Type.File
                 if (writable && !isWritable)
                     throw IllegalArgumentException("profile is not a file type, cannot write config.yaml")
-                return FileDocument(
-                    file = profileDir.resolve("config.yaml"),
+                // A symlinked config.yaml pointing outside the profile
+                // dir is rejected by the containment check.
+                return fileDocument(
+                    base = profileDir,
+                    relativeSegments = listOf("config.yaml"),
                     flags = if (isWritable) setOf(Flag.Writable) else emptySet(),
                     idOverride = Paths.CONFIGURATION_ID,
                     nameOverride = context.getString(R.string.files_provider_config_yaml),
                 )
             } else {
-                return FileDocument(
-                    file = profileDir.resolve("providers"),
+                return fileDocument(
+                    base = profileDir,
+                    relativeSegments = listOf("providers"),
                     idOverride = Paths.PROVIDERS_ID,
                     nameOverride = context.getString(R.string.files_provider_providers),
                     flags = setOf(Flag.Virtual),
@@ -215,9 +276,9 @@ class Picker(private val context: Context) {
         }
         if (path.scope != Path.Scope.Providers)
             throw FileNotFoundException("invalid path: only providers supports sub-paths")
-        return FileDocument(
-            file = profileDir.resolve("providers")
-                .resolve(path.relative.joinToString(separator = "/")),
+        return fileDocument(
+            base = profileDir,
+            relativeSegments = listOf("providers") + path.relative,
             flags = setOf(Flag.Writable, Flag.Deletable),
         )
     }

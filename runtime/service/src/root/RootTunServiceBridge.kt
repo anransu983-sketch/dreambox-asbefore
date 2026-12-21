@@ -41,15 +41,19 @@ import kotlinx.coroutines.withContext
 internal object RootTunServiceBridge {
     private val binding = RootTunBinding.shared
 
-    private suspend fun <T> remoteCall(
+    /**
+     * D-20：query-if-running。无 root 进程时返回 [fallback]，绝不经 bind
+     * 把已停的 root 进程拉起（通知轮询/流量查询曾可复活空转孤儿）。
+     */
+    private suspend fun <T> queryCall(
         context: Context,
-        onBinderFailure: (() -> T)? = null,
+        fallback: () -> T,
         block: (IRootTunService) -> T,
-    ): T = binding.remoteCall(context, onBinderFailure, block)
+    ): T = binding.queryCall(context, fallback, block)
 
     private suspend fun bind(context: Context): IRootTunService = binding.bind(context)
 
-    private suspend fun disconnect() = binding.disconnect()
+    private suspend fun disconnect(): Boolean = binding.disconnect()
 
     suspend fun start(
         context: Context,
@@ -89,35 +93,67 @@ internal object RootTunServiceBridge {
     }
 
     suspend fun stop(context: Context): RootTunOperationResult {
+        // D-19：binder 失败不等于已停止。旧实现 onBinderFailure 返回
+        // success=true，且 disconnect 因 binder 已被 invalidate 置 null
+        // 早返回不杀进程，root TUN 成孤儿继续捕获全流量。现：binder 失败
+        // 先记失败，再无条件 disconnect（binder null 也杀进程并确认），
+        // 只有进程确认已死才报 success。
+        var binderError: String? = null
         val result =
-            remoteCall(
-                context = context,
-                onBinderFailure = { RootTunOperationResult(success = true) },
-            ) { service ->
-                val resultJson = service.stopRootTun()
-                rootTunDecode<RootTunOperationResult>(resultJson)
+            try {
+                // queryCall 而非 remoteCall：无 root 进程时不拉起一个再停；
+                // fallback（无进程/binder 失败）统一由下面 disconnect 杀+确认。
+                queryCall(
+                    context = context,
+                    fallback = {
+                        binderError = "RootTun stop via disconnect (no live binder)"
+                        RootTunOperationResult(success = false, error = binderError)
+                    },
+                ) { service ->
+                    val resultJson = service.stopRootTun()
+                    rootTunDecode<RootTunOperationResult>(resultJson)
+                }
+            } catch (error: Throwable) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                binderError = error.message ?: error.javaClass.simpleName
+                RootTunOperationResult(success = false, error = binderError)
             }
-        disconnect()
-        return result
+        val processStopped = disconnect()
+        return when {
+            processStopped && result.success -> result
+            processStopped ->
+                // stopRootTun 报错/binder 瞬断，但进程已被杀并确认死亡：
+                // 停止目标达成，如实以成功上报（错误信息保留在 error 供日志）。
+                RootTunOperationResult(success = true, error = result.error ?: binderError)
+            else ->
+                RootTunOperationResult(
+                    success = false,
+                    error =
+                        result.error
+                            ?: binderError
+                            ?: "RootTun root process still alive after stop",
+                )
+        }
     }
 
+    // D-20：以下 query* 全部 query-if-running，无进程返回未运行/空，不拉起。
     suspend fun queryStatus(context: Context): RootTunStatus =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { RootTunStatus() }) { service ->
             val statusJson = service.queryStatus()
             rootTunDecode<RootTunStatus>(statusJson)
         }
 
     suspend fun queryTrafficNow(context: Context): Long =
-        remoteCall(context) { service -> service.queryTrafficNow() }
+        queryCall(context, fallback = { 0L }) { service -> service.queryTrafficNow() }
 
     suspend fun queryTrafficTotal(context: Context): Long =
-        remoteCall(context) { service -> service.queryTrafficTotal() }
+        queryCall(context, fallback = { 0L }) { service -> service.queryTrafficTotal() }
 
     suspend fun queryProxyGroupNames(
         context: Context,
         excludeNotSelectable: Boolean = false,
     ): List<String> =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { emptyList() }) { service ->
             rootTunDecode<List<String>>(service.queryProxyGroupNamesJson(excludeNotSelectable))
         }
 
@@ -126,7 +162,7 @@ internal object RootTunServiceBridge {
         name: String,
         sort: ProxySort = ProxySort.Default,
     ): ProxyGroup? =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { null }) { service ->
             service.queryProxyGroupJson(name, sort.name)?.let {
                 rootTunDecode<ProxyGroup>(it)
             }
@@ -136,24 +172,26 @@ internal object RootTunServiceBridge {
         context: Context,
         excludeNotSelectable: Boolean = false,
     ): List<ProxyGroup> =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { emptyList() }) { service ->
             rootTunDecode<List<ProxyGroup>>(service.queryAllProxyGroupsJson(excludeNotSelectable))
         }
 
     suspend fun queryConnections(context: Context): ConnectionSnapshot =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { ConnectionSnapshot() }) { service ->
             rootTunDecode<ConnectionSnapshot>(service.queryConnectionsJson())
         }
 
     suspend fun queryConnectionsOverview(context: Context): ConnectionOverviewSnapshot =
-        remoteCall(context) { service ->
+        queryCall(context, fallback = { ConnectionOverviewSnapshot() }) { service ->
             rootTunDecode<ConnectionOverviewSnapshot>(service.queryConnectionsOverviewJson())
         }
 
+    // close* 不是纯 query，但无进程时同样不应拉起进程再关连接：走 queryCall。
     suspend fun closeConnection(context: Context, id: String): Boolean =
-        remoteCall(context) { service -> service.closeConnection(id) }
+        queryCall(context, fallback = { false }) { service -> service.closeConnection(id) }
 
     suspend fun closeAllConnections(context: Context) {
-        remoteCall(context) { service -> service.closeAllConnections() }
+        queryCall(context, fallback = { Unit }) { service -> service.closeAllConnections() }
     }
+
 }

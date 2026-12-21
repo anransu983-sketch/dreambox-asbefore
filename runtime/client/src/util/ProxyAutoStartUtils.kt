@@ -31,6 +31,7 @@ import com.suanran.dreambox.core.model.tunnel.RunMode
 import com.suanran.dreambox.core.util.coroutine.AutoStartSessionGate
 import com.suanran.dreambox.runtime.api.contract.AutoStartExecutionGate
 import com.suanran.dreambox.runtime.api.contract.AutoStartUpdatePolicy
+import com.suanran.dreambox.runtime.api.root.RootTunStatusFlow
 import com.suanran.dreambox.runtime.client.ProfilesRepository
 import com.suanran.dreambox.runtime.client.ProxyFacade
 import com.suanran.dreambox.runtime.client.RuntimeContractResolver
@@ -63,10 +64,38 @@ object ProxyAutoStartUtils {
             Timber.tag(TAG).i("Skip auto start: manual pause gate is active in current session")
             return
         }
-        if (AutoStartExecutionGate.isExecuting(serviceCache)) {
-            Timber.tag(TAG).i("Skip auto start: background auto-restart is still executing")
+        // B-50: actually occupy the execution gate (previously this only
+        // peeked at isExecuting, so concurrent cold-start entries could all
+        // run update + start). Only our own token is released, in finally,
+        // and the post-update marker below is consumed only by the holder.
+        val gateToken = AutoStartExecutionGate.tryAcquire(serviceCache)
+        if (gateToken == null) {
+            Timber.tag(TAG).i("Skip auto start: another auto-start sequence is executing")
             return
         }
+        try {
+            checkAndAutoStartLocked(
+                context = context,
+                featureStore = featureStore,
+                proxyFacade = proxyFacade,
+                profilesRepository = profilesRepository,
+                appSettingsStorage = appSettingsStorage,
+                networkSettingsStorage = networkSettingsStorage,
+            )
+        } finally {
+            AutoStartExecutionGate.release(serviceCache, gateToken)
+        }
+    }
+
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun checkAndAutoStartLocked(
+        context: Context,
+        featureStore: FeatureStoreReader,
+        proxyFacade: ProxyFacade,
+        profilesRepository: ProfilesRepository,
+        appSettingsStorage: AppSettingsReader,
+        networkSettingsStorage: NetworkSettingsReader,
+    ) {
         val isPostUpdateColdStart = featureStore.consumePostUpdateColdStartPending()
 
         val activeProfile =
@@ -90,7 +119,8 @@ object ProxyAutoStartUtils {
             return
         }
 
-        if (proxyFacade.runtimeSnapshot.value.running || RuntimeContractResolver.localRuntimeStatus.serviceRunning) {
+        if (isAnyRuntimeActive(context, proxyFacade)) {
+            Timber.tag(TAG).i("Skip auto start: a runtime session is already active")
             return
         }
 
@@ -105,6 +135,15 @@ object ProxyAutoStartUtils {
             return
         }
 
+        // B-50: re-check immediately before setActive+start. The profile
+        // update above can take seconds; a session that came up meanwhile
+        // (user start, root session syncing late) must not be hit with
+        // setActive (override broadcast + root reload) and a restart.
+        if (isAnyRuntimeActive(context, proxyFacade)) {
+            Timber.tag(TAG).i("Skip auto start: runtime became active during update")
+            return
+        }
+
         try {
             profilesRepository.setActiveProfile(activeProfile.uuid)
             proxyFacade.startProxy(mode)
@@ -113,6 +152,22 @@ object ProxyAutoStartUtils {
             if (error is CancellationException) throw error
             Timber.tag(TAG).e(error, "Auto start failed: ${error.message}")
         }
+    }
+
+    /**
+     * B-50: liveness across all owners. The Facade snapshot alone can be
+     * stale-idle while a root session is live, so also consult the local
+     * service flag and the root status flow (seeded from the durable
+     * root-written store and kept fresh by push updates; deliberately not
+     * a binder query, which would bind/start the root service just to ask).
+     * Starting/Stopping count as active: auto-start must not pile onto a
+     * session that is already transitioning.
+     */
+    private fun isAnyRuntimeActive(context: Context, proxyFacade: ProxyFacade): Boolean {
+        val snapshot = proxyFacade.runtimeSnapshot.value
+        if (snapshot.phase.isActive) return true
+        if (RuntimeContractResolver.localRuntimeStatus.serviceRunning) return true
+        return RootTunStatusFlow.current(context).isSessionActive
     }
 
     // Fault barrier: profile auto update on start is best-effort; failure only logs a warning.

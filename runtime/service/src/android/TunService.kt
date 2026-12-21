@@ -64,9 +64,13 @@ class TunService : VpnService(), CoroutineScope by CoroutineScope(SupervisorJob(
     }
 
     override fun onDestroy() {
+        // D-17：与 BaseService 统一顺序——先控制器 teardown（其内部 join
+        // 等待 runtime.destroy 跑完，D-14），再取消并等待 scope 协程收尾，
+        // 最后 super.onDestroy()。scope 必须在控制器之后取消：控制器的
+        // 停止协程跑在本 scope 上，先取消会掐断它。
         controller.onDestroy()
-        super.onDestroy()
         cancelAndJoinBlocking()
+        super.onDestroy()
     }
 
     override fun onRevoke() {

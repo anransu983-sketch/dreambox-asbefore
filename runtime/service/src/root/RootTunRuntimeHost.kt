@@ -28,7 +28,6 @@ import com.suanran.dreambox.runtime.api.contract.RuntimePhase
 import com.suanran.dreambox.runtime.api.contract.RuntimeSnapshot
 import com.suanran.dreambox.runtime.api.root.RootTunStatus
 import com.suanran.dreambox.runtime.api.session.RuntimeSpec
-import com.suanran.dreambox.runtime.service.StatusProvider
 import com.suanran.dreambox.runtime.service.session.RuntimeHost
 import com.suanran.dreambox.runtime.service.util.sendClashStarted
 import com.suanran.dreambox.runtime.service.util.sendClashStopped
@@ -52,26 +51,85 @@ internal class RootTunRuntimeHost(
     private var _mode: RunMode = RunMode.Tun
     override val mode: RunMode get() = _mode
 
-    private val effectiveRunMode: RunMode get() = lastRuntimeSpec?.runMode ?: _mode
-
+    // D-23：root 进程只写 root_tun_state 权威状态（statePublisher），绝不写主进程
+    // service_cache 阶段镜像。旧实现 onStarting/onStarted/onStopped/reportFailure
+    // 都调 StatusProvider.markRuntime*，与主进程 RootTunService.syncStatus 跨进程
+    // 竞写同一 phase 槽（且 syncStatus 恒写 Tun 槽，Ebpf 模式槽位错位在主进程侧，
+    // 见报告越界项）。clearLegacyStateFiles 主进程 RuntimeForegroundController 已调。
     override fun onStarting(spec: RuntimeSpec) {
         startedBroadcastSent = false
         lastRuntimeSpec = spec
         _mode = spec.runMode
-        StatusProvider.clearLegacyStateFiles()
-        StatusProvider.markRuntimeStarting(spec.runMode)
+        val current = statePublisher.snapshot()
+        statePublisher.update(
+            current.copy(
+                state = RuntimePhase.Starting,
+                running = true,
+                profileUuid = spec.profileUuid,
+                profileName = spec.profileName,
+                runtimeReady = false,
+                controllerReady = true,
+                startedAt =
+                    if (current.state == RuntimePhase.Starting) {
+                        current.startedAt ?: System.currentTimeMillis()
+                    } else {
+                        System.currentTimeMillis()
+                    },
+                staticPlanFingerprint = spec.staticPlanFingerprint,
+                transportFingerprint = spec.transportFingerprint,
+                overrideFingerprint = spec.effectiveFingerprint,
+                profileFingerprint = spec.profileFingerprint,
+                lastError = null,
+            )
+        )
     }
 
     override fun onStarted(spec: RuntimeSpec) {
         lastRuntimeSpec = spec
-        StatusProvider.markRuntimeRunning(spec.runMode)
+        _mode = spec.runMode
+        val current = statePublisher.snapshot()
+        if (current.state != RuntimePhase.Failed) {
+            statePublisher.update(
+                current.copy(
+                    state = RuntimePhase.Running,
+                    running = true,
+                    profileUuid = spec.profileUuid,
+                    profileName = spec.profileName,
+                    runtimeReady = true,
+                    controllerReady = true,
+                    staticPlanFingerprint = spec.staticPlanFingerprint,
+                    transportFingerprint = spec.transportFingerprint,
+                    overrideFingerprint = spec.effectiveFingerprint,
+                    profileFingerprint = spec.profileFingerprint,
+                    lastError = null,
+                )
+            )
+        }
         service.sendClashStarted()
         startedBroadcastSent = true
     }
 
     override fun onStopped(reason: String?) {
-        StatusProvider.markRuntimeIdle(effectiveRunMode)
+        val current = statePublisher.snapshot()
+        // 失败态不被随后的 onStopped 抹成 Idle（reportFailure 已写 Failed+error）；
+        // 其余情况补写 Idle，确保主进程镜像同步有据可依。
+        if (current.state != RuntimePhase.Failed && current.state != RuntimePhase.Idle) {
+            statePublisher.update(
+                current.copy(
+                    state = RuntimePhase.Idle,
+                    running = false,
+                    runtimeReady = false,
+                    lastError = reason ?: current.lastError,
+                )
+            )
+        }
         service.sendClashStopped(reason)
+    }
+
+    /** D-22：reload 成功后同步当前 spec，使后续 onSnapshotChanged 的指纹不滞后。 */
+    internal fun noteSpec(spec: RuntimeSpec) {
+        lastRuntimeSpec = spec
+        _mode = spec.runMode
     }
 
     override fun onProfileLoaded(profileUuid: String) {
@@ -96,7 +154,6 @@ internal class RootTunRuntimeHost(
     override fun onLogItem(log: LogMessage) = Unit
 
     override fun reportFailure(error: String) {
-        StatusProvider.markRuntimeFailed(effectiveRunMode)
         statePublisher.update(
             statePublisher
                 .snapshot()

@@ -35,7 +35,10 @@ import timber.log.Timber
 
 class DialerReceiver : BroadcastReceiver() {
     companion object {
-        private const val NOTIFICATION_ID = 1102
+        // D-45: was 1102, colliding with WifiAutomationService's foreground
+        // notification (they overwrote each other). 1103 is unused elsewhere
+        // (1001/1002/1003 runtime, 1101 auto-restart, 1102 wifi, 2001 log).
+        private const val NOTIFICATION_ID = 1103
         private const val CHANNEL_ID = "secret_code"
     }
 

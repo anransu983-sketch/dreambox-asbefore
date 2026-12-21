@@ -54,6 +54,7 @@ import com.suanran.dreambox.runtime.api.root.rootTunDecode
 import com.suanran.dreambox.runtime.api.session.LocalRuntimeSessionHelpers
 import com.suanran.dreambox.runtime.api.session.RuntimeSpec
 import com.suanran.dreambox.runtime.api.session.SpecMode
+import com.suanran.dreambox.runtime.client.manager.parseDelayMillis
 import com.suanran.dreambox.runtime.client.root.RootTunController
 import com.tencent.mmkv.MMKV
 import kotlinx.coroutines.CancellationException
@@ -64,9 +65,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.int
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Single gateway for the mihomo control surface. Dispatches between the remote External Controller,
@@ -88,13 +86,60 @@ class ClashGateway(
 ) : IClashManager {
     private val appContext = context.appContextOrSelf
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var rootLogJob: Job? = null
-    private var rootLogSeq: Long = 0L
 
     private val networkSettings = MMKV.mmkvWithID("network_settings", MMKV.MULTI_PROCESS_MODE)
+
+    /**
+     * Log-observer state (B-31). Local (logcat), root (polling) and remote
+     * (HTTP stream) subscriptions are mutually exclusive: every
+     * [setLogObserver] call tears down all three before installing the new
+     * one. [logGeneration] identifies the current subscription so a stale
+     * job's finally block can only unsubscribe its own generation, never a
+     * newer subscription installed after it.
+     */
+    private val logLock = Any()
+
+    @Volatile
+    private var logGeneration = 0L
+
+    @Volatile
+    private var closed = false
+    private var rootLogJob: Job? = null
+    private var localLogJob: Job? = null
     private var logReceiver: ReceiveChannel<LogMessage>? = null
 
     private fun useRemote(): Boolean = isRemoteControllerActive()
+
+    /**
+     * Records a successful user selection in local memory (B-29). A persist
+     * failure must never turn an already-applied selection into a reported
+     * failure (which would make callers retry / misjudge the switch), so it
+     * is logged and swallowed here; cancellation still propagates.
+     *
+     * Note: the current [LocalRuntimeSessionHelpers] implementation gates on
+     * the local service running and (for force-pin) queries the local core,
+     * so in pure remote mode this call may still no-op until the service
+     * layer offers a persist path that does not depend on the local core.
+     */
+    private fun persistSelectionSafely(force: Boolean, group: String, name: String) {
+        try {
+            if (force) {
+                sessionHelpers.persistForcePinnedSelection(group, name)
+            } else {
+                sessionHelpers.persistManualSelection(group, name)
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Timber.w(
+                error,
+                "Failed to persist %s selection %s -> %s",
+                if (force) "force-pinned" else "manual",
+                group,
+                name,
+            )
+        }
+    }
 
     override suspend fun queryTunnelState(): TunnelState =
         dispatchSuspend(
@@ -131,17 +176,31 @@ class ClashGateway(
             remoteCall = { remote.queryConnectionsOverview() },
         )
 
+    // B-28: the root AIDL (IRootTunService) has no queryRules / setRuleDisabled /
+    // patchTunnelMode methods. The root branches below must NOT fall through to
+    // the in-process Clash core: in RootTun mode that core has not loaded the
+    // running configuration, so it would report empty/stale rules and fake
+    // success for changes that never reached the root kernel. Fail explicitly
+    // until the AIDL + root service grow these operations.
     override suspend fun queryRules(): List<RuntimeRule> =
         dispatchSuspend(
             localCall = { withContext(Dispatchers.IO) { Clash.queryRules() } },
-            rootCall = { withContext(Dispatchers.IO) { Clash.queryRules() } },
+            rootCall = {
+                Timber.w("queryRules is not supported on the RootTun backend (no AIDL method)")
+                throw UnsupportedOperationException(
+                    "queryRules is not supported on the RootTun backend"
+                )
+            },
             remoteCall = { remote.queryRules() },
         )
 
     override suspend fun setRuleDisabled(index: Int, disabled: Boolean): Boolean =
         dispatchSuspend(
             localCall = { withContext(Dispatchers.IO) { Clash.setRuleDisabled(index, disabled) } },
-            rootCall = { withContext(Dispatchers.IO) { Clash.setRuleDisabled(index, disabled) } },
+            rootCall = {
+                Timber.w("setRuleDisabled is not supported on the RootTun backend (no AIDL method)")
+                false
+            },
             remoteCall = { remote.setRuleDisabled(index, disabled) },
         )
 
@@ -204,7 +263,6 @@ class ClashGateway(
             queryWithRuntimeSuspend(
                 localCall = { withContext(Dispatchers.IO) { ProviderList(Clash.queryProviders()).toList() } },
                 rootCall = { withContext(Dispatchers.IO) { RootTunController.queryProviders(appContext) } },
-                fallbackOnRootFailure = false,
             )
         return ProviderList(providers)
     }
@@ -212,7 +270,11 @@ class ClashGateway(
     override suspend fun patchTunnelMode(mode: TunnelState.Mode): Boolean =
         dispatchSuspend(
             localCall = { withContext(Dispatchers.IO) { Clash.patchTunnelMode(mode) } },
-            rootCall = { withContext(Dispatchers.IO) { Clash.patchTunnelMode(mode) } },
+            rootCall = {
+                // See B-28 note on queryRules: no AIDL method, never fake it locally.
+                Timber.w("patchTunnelMode is not supported on the RootTun backend (no AIDL method)")
+                false
+            },
             remoteCall = { remote.patchTunnelMode(mode) },
         )
 
@@ -220,10 +282,16 @@ class ClashGateway(
         dispatchSuspend(
             localCall = {
                 withContext(Dispatchers.IO) { Clash.patchSelector(group, name) }
-                    .also { patched -> if (patched) sessionHelpers.persistManualSelection(group, name) }
+                    .also { patched -> if (patched) persistSelectionSafely(force = false, group, name) }
             },
+            // Root process records the selection itself (SessionRuntime); do not double-record here.
             rootCall = { withContext(Dispatchers.IO) { RootTunController.patchSelector(appContext, group, name) } },
-            remoteCall = { remote.patchSelector(group, name) },
+            // B-29: a remote selection must also land in local memory, or it is
+            // lost when the backend restarts / the user switches back to local.
+            remoteCall = {
+                remote.patchSelector(group, name)
+                    .also { patched -> if (patched) persistSelectionSafely(force = false, group, name) }
+            },
         ).also { patched ->
             // 用户点选才到这里；启动恢复走 Clash.patchSelector 直调，不经过网关，不会误记。
             if (patched) {
@@ -246,10 +314,13 @@ class ClashGateway(
         dispatchSuspend(
             localCall = {
                 withContext(Dispatchers.IO) { Clash.patchForceSelector(group, name) }
-                    .also { patched -> if (patched) sessionHelpers.persistForcePinnedSelection(group, name) }
+                    .also { patched -> if (patched) persistSelectionSafely(force = true, group, name) }
             },
             rootCall = { withContext(Dispatchers.IO) { RootTunController.patchForceSelector(appContext, group, name) } },
-            remoteCall = { remote.patchForceSelector(group, name) },
+            remoteCall = {
+                remote.patchForceSelector(group, name)
+                    .also { patched -> if (patched) persistSelectionSafely(force = true, group, name) }
+            },
         ).also { patched ->
             if (patched) {
                 ToolboxEvents.record(appContext, "node", "切节点（强制）", "$group → $name")
@@ -295,13 +366,11 @@ class ClashGateway(
             localCall = {
                 Timber.d("ClashManager healthCheckProxy: group=%s proxy=%s", group, proxyName)
                 val json = withContext(Dispatchers.IO) { Clash.healthCheckProxy(proxyName).await() }
-                val jsonElement = kotlinx.serialization.json.Json.parseToJsonElement(json)
-                jsonElement.jsonObject["delay"]?.jsonPrimitive?.int ?: -1
+                parseDelayMillis(json)
             },
             rootCall = {
                 val payload = RootTunController.healthCheckProxy(appContext, group, proxyName)
-                val json = kotlinx.serialization.json.Json.parseToJsonElement(payload)
-                json.jsonObject["delay"]?.jsonPrimitive?.int ?: -1
+                parseDelayMillis(payload)
             },
             remoteCall = { remote.healthCheckProxy(group, proxyName) },
         )
@@ -327,72 +396,114 @@ class ClashGateway(
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     override fun setLogObserver(observer: ILogObserver?) {
-        if (useRemote()) {
-            remote.setLogObserver(observer)
-            return
-        }
-        if (useRootRuntime()) {
-            setLocalLogObserver(null)
-            rootLogJob?.cancel()
-            if (observer == null) {
-                rootLogSeq = 0L
+        synchronized(logLock) {
+            if (closed) {
+                Timber.w("setLogObserver ignored: ClashGateway already closed")
                 return
             }
-            rootLogJob = scope.launch {
-                PollingTimers.ticks(PollingTimerSpecs.RuntimeRootLogPolling)
-                    .throttleByScene(
-                        screenOn = AppScreenState.screenOn,
-                        appForeground = AppForegroundState.foreground,
-                        backgroundIntervalMs = PollingTimerSpecs.RootLogPolling.BACKGROUND_INTERVAL_MS,
-                        screenOffIntervalMs = PollingTimerSpecs.RootLogPolling.SCREEN_OFF_INTERVAL_MS,
-                    )
-                    .collect {
-                    runCatching {
-                            val chunk = RootTunController.queryRecentLogs(appContext, rootLogSeq)
-                            if (chunk.items.isNotEmpty()) {
-                                chunk.items.forEach { raw ->
-                                    observer.newItem(rootTunDecode<LogMessage>(raw))
-                                }
-                            }
-                            rootLogSeq = chunk.nextSeq
-                        }
-                        .onFailure { error -> Timber.d(error, "Root runtime log polling skipped") }
-                }
+            val generation = ++logGeneration
+            // Mutual exclusion (B-31): whichever backend the new observer
+            // targets, every previous subscription (local logcat, root
+            // polling, remote stream) is torn down first. In particular,
+            // switching to remote used to leave local/root subscriptions
+            // running and double-delivering.
+            tearDownLogSubscriptionsLocked()
+            if (observer == null) return
+            when {
+                useRemote() -> remote.setLogObserver(observer)
+                useRootRuntime() -> startRootLogPollingLocked(observer, generation)
+                else -> startLocalLogObserverLocked(observer, generation)
             }
-        } else {
-            rootLogJob?.cancel()
-            rootLogSeq = 0L
-            setLocalLogObserver(observer)
         }
     }
 
-    /** In-process logcat subscription (formerly `ClashManager.setLogObserver`). */
-    private fun setLocalLogObserver(observer: ILogObserver?) {
-        synchronized(this) {
-            logReceiver?.apply {
-                cancel()
-            }
-            logReceiver = null
-            Clash.unsubscribeLogcat()
+    /** Cancels root/local log jobs and clears the remote observer. Caller must hold [logLock]. */
+    private fun tearDownLogSubscriptionsLocked() {
+        rootLogJob?.cancel()
+        rootLogJob = null
+        localLogJob?.cancel()
+        localLogJob = null
+        val receiver = logReceiver
+        logReceiver = null
+        receiver?.cancel()
+        if (receiver != null) {
+            unsubscribeLogcatQuietly()
+        }
+        remote.setLogObserver(null)
+    }
 
-            if (observer != null) {
-                logReceiver =
-                    Clash.subscribeLogcat().also { receiver ->
-                        scope.launch(Dispatchers.IO) {
-                            try {
-                                while (isActive) {
-                                    observer.newItem(receiver.receive())
-                                }
-                            } catch (_: CancellationException) {} catch (error: Exception) {
-                                Timber.w("UI crashed", error)
-                            } finally {
-                                withContext(NonCancellable) {
-                                    receiver.cancel()
-                                    Clash.unsubscribeLogcat()
-                                }
-                            }
+    private fun unsubscribeLogcatQuietly() {
+        try {
+            Clash.unsubscribeLogcat()
+        } catch (error: Exception) {
+            // Native core may not be ready (e.g. gateway closed before start).
+            Timber.d(error, "unsubscribeLogcat failed")
+        }
+    }
+
+    /** Caller must hold [logLock]. The polling sequence is per-job, never shared across generations. */
+    private fun startRootLogPollingLocked(observer: ILogObserver, generation: Long) {
+        rootLogJob = scope.launch {
+            var seq = 0L
+            PollingTimers.ticks(PollingTimerSpecs.RuntimeRootLogPolling)
+                .throttleByScene(
+                    screenOn = AppScreenState.screenOn,
+                    appForeground = AppForegroundState.foreground,
+                    backgroundIntervalMs = PollingTimerSpecs.RootLogPolling.BACKGROUND_INTERVAL_MS,
+                    screenOffIntervalMs = PollingTimerSpecs.RootLogPolling.SCREEN_OFF_INTERVAL_MS,
+                )
+                .collect {
+                    try {
+                        val chunk = RootTunController.queryRecentLogs(appContext, seq)
+                        // A newer observer/backend may have replaced this job
+                        // while the binder call was in flight; drop stale items.
+                        if (generation != logGeneration) return@collect
+                        chunk.items.forEach { raw ->
+                            observer.newItem(rootTunDecode<LogMessage>(raw))
+                        }
+                        seq = chunk.nextSeq
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Timber.d(error, "Root runtime log polling skipped")
+                    }
+                }
+        }
+    }
+
+    /** In-process logcat subscription. Caller must hold [logLock]. */
+    private fun startLocalLogObserverLocked(observer: ILogObserver, generation: Long) {
+        val receiver = try {
+            Clash.subscribeLogcat()
+        } catch (error: Exception) {
+            Timber.w(error, "subscribeLogcat failed; local log observer not installed")
+            return
+        }
+        logReceiver = receiver
+        localLogJob = scope.launch(Dispatchers.IO) {
+            try {
+                while (isActive) {
+                    observer.newItem(receiver.receive())
+                }
+            } catch (_: CancellationException) {
+                // Normal teardown.
+            } catch (error: Exception) {
+                Timber.w(error, "Local log observer crashed")
+            } finally {
+                withContext(NonCancellable) {
+                    receiver.cancel()
+                    // Only this generation may unsubscribe (B-31): if a newer
+                    // subscription already replaced this one, teardown has
+                    // unsubscribed/re-subscribed already and this stale
+                    // finally must not kill the new subscription.
+                    synchronized(logLock) {
+                        if (generation == logGeneration && logReceiver === receiver) {
+                            logReceiver = null
+                            localLogJob = null
+                            unsubscribeLogcatQuietly()
                         }
                     }
+                }
             }
         }
     }
@@ -423,43 +534,58 @@ class ClashGateway(
         return spec?.takeIf { it.profileUuid == activeProfileUuid }
     }
 
-    private fun useRootRuntime(): Boolean {
-        val status = RootTunStatusFlow.current(appContext)
-        return status.state.isActiveOrStopping || status.runtimeReady
-    }
+    /**
+     * Single backend decision source for this gateway (B-32): remote is
+     * decided by the remote-controller store, root by the root status flow's
+     * own [com.suanran.dreambox.runtime.api.root.RootTunStatus.isSessionActive].
+     * Each dispatch evaluates this exactly once.
+     *
+     * Residual divergence: ProxyFacade's RuntimeBackendRouter instead keys
+     * off the Facade snapshot owner, which this layer cannot see. Fully
+     * unifying the two needs the Facade to inject an owner provider through
+     * ServiceClient into this gateway (outside this file); until then, during
+     * RootTun start/stop transitions the two layers can still disagree.
+     */
+    private fun useRootRuntime(): Boolean =
+        RootTunStatusFlow.current(appContext).isSessionActive
 
     /** 当远程控制器激活时优先使用，否则通过 [queryWithRuntimeSuspend] 在根运行时和本地服务之间路由。 */
     private suspend inline fun <T> dispatchSuspend(
         crossinline localCall: suspend () -> T,
         crossinline rootCall: suspend () -> T,
         crossinline remoteCall: suspend () -> T,
-        fallbackOnRootFailure: Boolean = false,
     ): T {
         if (useRemote()) return remoteCall()
-        return queryWithRuntimeSuspend({ localCall() }, { rootCall() }, fallbackOnRootFailure)
+        return queryWithRuntimeSuspend({ localCall() }, { rootCall() })
     }
 
     private suspend inline fun <T> queryWithRuntimeSuspend(
         crossinline localCall: suspend () -> T,
         crossinline rootCall: suspend () -> T,
-        fallbackOnRootFailure: Boolean = true,
     ): T {
         if (!useRootRuntime()) {
             return localCall()
         }
         return try {
             rootCall()
-        } catch (error: Throwable) {
+        } catch (error: CancellationException) {
+            // B-30: cancellation is not a root failure; never convert it into
+            // a local fallback call or a binder-death recovery.
+            throw error
+        } catch (error: Exception) {
+            // B-30: a root failure is reported as-is. Falling back to the
+            // local core would mask the fault behind empty/stale local data.
             handleRootRuntimeFailure(error)
-            if (fallbackOnRootFailure) localCall() else throw error
+            throw error
         }
     }
 
     private fun handleRootRuntimeFailure(error: Throwable) {
         if (rootTunRecovery.isBinderConnectionFailure(error)) {
-            rootLogJob?.cancel()
-            rootLogJob = null
-            rootLogSeq = 0L
+            synchronized(logLock) {
+                rootLogJob?.cancel()
+                rootLogJob = null
+            }
             rootTunRecovery.handleBinderGone(
                 appContext,
                 rootTunRecovery.binderFailureReason(error),
@@ -470,7 +596,18 @@ class ClashGateway(
         Timber.w(error, "Root runtime query failed")
     }
 
+    /**
+     * Tears down every log subscription (local logcat, root polling, remote
+     * stream) and cancels the gateway scope (B-21/B-31). Idempotent; called
+     * by ServiceClient.disconnect().
+     */
     fun close() {
+        synchronized(logLock) {
+            if (closed) return
+            closed = true
+            logGeneration++
+            tearDownLogSubscriptionsLocked()
+        }
         scope.cancel()
     }
 }

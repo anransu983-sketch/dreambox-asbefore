@@ -26,6 +26,8 @@ import android.content.Intent
 import android.os.DeadObjectException
 import android.os.IInterface
 import android.os.RemoteException
+import android.os.ServiceSpecificException
+import android.os.TransactionTooLargeException
 import com.suanran.dreambox.core.appContextOrSelf
 import com.suanran.dreambox.core.model.tunnel.RunMode
 import com.suanran.dreambox.runtime.api.constants.Intents
@@ -39,21 +41,51 @@ object RootTunRuntimeRecovery : RootTunRuntimeRecoveryContract {
     private val bindingFailureMarkers =
         listOf("root tun binder is null", "root tun service returned null binding", "binding died")
 
+    // D-24：通用 RemoteException 的连接失败消息特征。业务异常（ServiceSpecific /
+    // TransactionTooLarge / 服务端抛错被封送）不带这些特征，不应触发整套恢复。
+    private val connectionFailureMarkers =
+        listOf(
+            "died",
+            "dead object",
+            "binder has died",
+            "remote process",
+            "disconnected",
+            "not alive",
+            "broken pipe",
+            "transaction failed",
+        )
+
     override fun isBinderAlive(service: IInterface?): Boolean {
         val remote = service?.asBinder() ?: return false
         return remote.isBinderAlive && remote.pingBinder()
     }
 
-    override fun isBinderConnectionFailure(error: Throwable): Boolean =
-        generateSequence(error) { it.cause }
-            .any { cause ->
-                cause is DeadObjectException ||
-                    cause is RemoteException ||
-                    (cause is IllegalStateException &&
-                        bindingFailureMarkers.any { marker ->
-                            cause.message?.contains(marker, ignoreCase = true) == true
-                        })
+    override fun isBinderConnectionFailure(error: Throwable): Boolean {
+        val causes = generateSequence(error) { it.cause }.toList()
+        // D-24：区分连接失败与业务异常。旧实现把所有 RemoteException 都算连接
+        // 失败，服务端业务异常也触发 handleBinderGone 整套恢复（误抹 phase/误停服务）。
+        if (causes.any { it is DeadObjectException }) return true
+        if (
+            causes.any {
+                it is ServiceSpecificException || it is TransactionTooLargeException
             }
+        ) {
+            return false
+        }
+        return causes.any { cause ->
+            when (cause) {
+                is RemoteException ->
+                    connectionFailureMarkers.any { marker ->
+                        cause.message?.contains(marker, ignoreCase = true) == true
+                    }
+                is IllegalStateException ->
+                    bindingFailureMarkers.any { marker ->
+                        cause.message?.contains(marker, ignoreCase = true) == true
+                    }
+                else -> false
+            }
+        }
+    }
 
     override fun binderFailureReason(error: Throwable): String =
         generateSequence(error) { it.cause }
@@ -70,9 +102,24 @@ object RootTunRuntimeRecovery : RootTunRuntimeRecoveryContract {
             RootTunStatusFlow.markIdle(message)
         }
 
-        StatusProvider.markRuntimeIdle(StatusProvider.runningMode ?: RunMode.Tun)
-        runCatching { RootTunService.stop(appContext) }
-        runCatching { RootService.stop(Intent(appContext, RootTunRootService::class.java)) }
+        // D-24：只清 root 模式（Tun/Ebpf）自己的 phase 槽并判模式。旧实现无条件
+        // markRuntimeIdle(runningMode ?: Tun) + stop RootTunService，bind 重试路径
+        // cachedBinder 判死时也会触发，可能误抹正在运行的 VpnService phase、
+        // 误停前台服务。持久化槽位模式为 VpnService 时 queryRuntimePhase(Tun/Ebpf)
+        // 均为 Idle，不清任何槽。
+        val rootModes = listOf(RunMode.Tun, RunMode.Ebpf)
+        val activeRootModes =
+            rootModes.filter { StatusProvider.queryRuntimePhase(it).isNotIdle }
+        activeRootModes.forEach { StatusProvider.markRuntimeIdle(it) }
+
+        val rootSessionEvidence =
+            hadRuntime ||
+                activeRootModes.isNotEmpty() ||
+                StatusProvider.runningMode?.let { it in rootModes } == true
+        if (rootSessionEvidence) {
+            runCatching { RootTunService.stop(appContext) }
+            runCatching { RootService.stop(Intent(appContext, RootTunRootService::class.java)) }
+        }
 
         if (!hadRuntime) return
 

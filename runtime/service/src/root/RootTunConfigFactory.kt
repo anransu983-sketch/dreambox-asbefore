@@ -32,8 +32,8 @@ import com.suanran.dreambox.runtime.service.config.ServiceStore
 import com.suanran.dreambox.runtime.service.records.ImportedDao
 import com.suanran.dreambox.runtime.service.records.ProfileStore
 import com.suanran.dreambox.runtime.service.session.telemetry.RuntimeStartupLogStore
-import com.suanran.dreambox.runtime.service.util.directoryLastModified
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 
 class RootTunConfigFactory(
@@ -62,6 +62,11 @@ class RootTunConfigFactory(
         val fakeIpRange6: String?,
         val allowIpv6: Boolean,
         val missingPackages: Set<String>,
+        /** Isolation-bound apps present (or binding store corrupt): safe geometry forced. */
+        val isolationActive: Boolean = false,
+        val missingBoundPackages: Set<String> = emptySet(),
+        /** Non-silent leak tradeoffs kept from user settings (D-30), for the startup log. */
+        val warnings: List<String> = emptyList(),
     )
 
     data class DynamicRootTunOverrides(
@@ -103,6 +108,10 @@ class RootTunConfigFactory(
 
         val stack = firstNonBlank(store.tunStackMode) ?: "system"
         val allowIpv6 = staticPlan.allowIpv6
+        // C-10: normalize once here so every consumer of this config — the
+        // TunOverride YAML (via overrideDocument, which re-normalizes
+        // idempotently), RootTunTransport, the transport fingerprint — sees
+        // the same clamped/cleaned geometry instead of the raw settings.
         val config =
             TunConfig(
                 ifName = staticPlan.ifName,
@@ -124,13 +133,12 @@ class RootTunConfigFactory(
                 fakeIpRange6 = staticPlan.fakeIpRange6,
                 allowIpv6 = allowIpv6,
                 debugLogPath = startupLogStore.path(),
-            )
+            ).normalized()
         val transportFingerprint = buildTransportFingerprint(config)
         val dynamicOverrides =
             DynamicRootTunOverrides(
                 transportFingerprint = transportFingerprint,
-                profileFingerprint =
-                    buildProfileFingerprint(imported.uuid, profileDir.directoryLastModified ?: -1L),
+                profileFingerprint = buildProfileFingerprint(imported.uuid, profileDir),
             )
         log("ROOT_TUN factory: derived TunConfig transportFingerprint=$transportFingerprint")
 
@@ -151,8 +159,21 @@ class RootTunConfigFactory(
                 append(", missingPackages=")
                 append(staticPlan.missingPackages)
             }
+            if (staticPlan.missingBoundPackages.isNotEmpty()) {
+                append(", missingBoundPackages=")
+                append(staticPlan.missingBoundPackages)
+            }
+            append(", isolationActive=")
+            append(staticPlan.isolationActive)
+            append(", allowIpv6=")
+            append(staticPlan.allowIpv6)
+            append(", autoRoute=")
+            append(staticPlan.autoRoute)
+            append(", strictRoute=")
+            append(staticPlan.strictRoute)
         }
         log(summary)
+        staticPlan.warnings.forEach { warning -> log("ROOT_TUN factory: WARNING $warning") }
         log("ROOT_TUN factory: config=" + rootTunEncode(config))
 
         return Result(
@@ -166,33 +187,133 @@ class RootTunConfigFactory(
     }
 
     private fun resolveStaticPlan(): StaticRootTunPlan {
-        val fingerprint = buildStaticPlanFingerprint()
-        val cached = cachedStaticPlan
-        if (cached != null && cached.fingerprint == fingerprint) {
-            return cached
+        // D-28: the UID plan is resolved on every create() and folded into the
+        // fingerprint. The old cache key contained only package names/switches,
+        // so an app reinstall (new UID), a newly installed selected/bound app,
+        // or a changed binding set kept serving the stale includeUid until some
+        // unrelated setting changed. Resolving first costs a package query per
+        // spec creation (RootPackageShell caches its own shell query); the
+        // process cache below now only dedupes identical plans.
+        val uidPlan = packageResolver.resolve()
+        val bindings = AppBindingStore.load(context.filesDir).filter { it.enabled }
+        // Corrupt binding store reads as "no bindings"; never let that disable
+        // the isolation geometry below (resolver already captures all apps).
+        val isolationActive = bindings.isNotEmpty() || uidPlan.corruptBindings
+        val dnsMode = store.tunDnsMode
+        val warnings = mutableListOf<String>()
+
+        // D-30: user-visible defaults keep their product semantics when no
+        // isolation binding is active (allowIpv6=false, bypassPrivate=true,
+        // strictRoute=false stay as the user set them), but each leak tradeoff
+        // is surfaced as a warning instead of passing silently. While
+        // isolation is active the safe value is forced: a bound app must not
+        // be able to leave except through the tun, whatever the toggles say.
+        val captureIpv6 = store.allowIpv6 || isolationActive
+        if (!captureIpv6) {
+            warnings +=
+                "allowIpv6=false: IPv6 is not captured by RootTun and may bypass " +
+                    "the tun (dns.ipv6 is off, direct IPv6 destinations still leak)"
+        }
+        val bypassPrivate = store.bypassPrivateNetwork && !isolationActive
+        if (isolationActive && store.bypassPrivateNetwork) {
+            warnings +=
+                "isolation active: bypassPrivateNetwork forced off so bound apps " +
+                    "cannot reach LAN/private DNS directly"
+        } else if (bypassPrivate) {
+            warnings +=
+                "bypassPrivateNetwork=true: private/LAN destinations (incl. LAN DNS) " +
+                    "bypass the tun by design"
+        }
+        val dnsHijack =
+            if (store.dnsHijacking || isolationActive) {
+                if (isolationActive && !store.dnsHijacking) {
+                    warnings +=
+                        "isolation active: dnsHijacking forced on so bound apps " +
+                            "cannot resolve outside the tun"
+                }
+                defaultDnsHijack
+            } else {
+                warnings +=
+                    "dnsHijacking=false: DNS follows ordinary UDP rules; a DIRECT " +
+                        "rule or private-DNS bypass can leak queries"
+                emptyList()
+            }
+        val autoRoute = store.rootTunAutoRoute || isolationActive
+        if (isolationActive && !store.rootTunAutoRoute) {
+            warnings += "isolation active: autoRoute forced on so bound apps are routed into the tun"
+        } else if (!autoRoute) {
+            warnings +=
+                "autoRoute=false: RootTun installs no routes; capture depends on " +
+                    "external routing and may not happen at all"
+        }
+        val strictRoute = store.rootTunStrictRoute || isolationActive
+        if (isolationActive && !store.rootTunStrictRoute) {
+            warnings +=
+                "isolation active: strictRoute forced on (unreachable fallback " +
+                    "instead of direct leak when the tun route is absent)"
+        }
+        if (isolationActive && !store.rootTunAutoRedirect) {
+            // Not forced: auto-redirect needs iptables REDIRECT support and
+            // forcing it can fail startup on devices without it; routed
+            // capture still applies, but the tradeoff must not be silent.
+            warnings +=
+                "isolation active but autoRedirect=false: TCP capture relies on " +
+                    "routing only, without the iptables redirect"
+        }
+        val userRouteExcludeAddress =
+            store.rootTunRouteExcludeAddress.map(String::trim).filter(String::isNotEmpty)
+        val routeExcludeAddress =
+            if (isolationActive && userRouteExcludeAddress.isNotEmpty()) {
+                warnings +=
+                    "isolation active: routeExcludeAddress $userRouteExcludeAddress " +
+                        "ignored so bound apps cannot bypass capture by destination"
+                emptyList()
+            } else {
+                userRouteExcludeAddress
+            }
+        // A restrictive include-android-user list must not drop the Android
+        // user a bound app lives in.
+        val includeAndroidUser =
+            resolveIncludeAndroidUser(store.rootTunIncludeAndroidUser).let { users ->
+                if (!isolationActive || users.isEmpty()) {
+                    users
+                } else {
+                    val boundUsers =
+                        bindings
+                            .flatMap { binding ->
+                                binding.userIds.ifEmpty {
+                                    listOf(context.applicationInfo.uid / ANDROID_USER_ID_DIVISOR)
+                                }
+                            }
+                            .filter { it >= 0 }
+                    (users + boundUsers).distinct().sorted()
+                }
+            }
+        if (uidPlan.missingBoundPackages.isNotEmpty()) {
+            warnings +=
+                "isolation-bound packages unresolved and NOT captured: " +
+                    uidPlan.missingBoundPackages
+        }
+        if (uidPlan.corruptBindings) {
+            warnings +=
+                "app-binding store corrupt: capturing all apps with isolation " +
+                    "geometry until the binding file is repaired"
         }
 
-        val uidPlan = packageResolver.resolve()
-        val dnsMode = store.tunDnsMode
-        // Capture IPv6 whenever isolation is active so bound apps cannot leak around the tun;
-        // non-bound apps keep the user's IPv6 policy via the rule layer (see AppBindingOverride).
-        val isolationActive = AppBindingStore.load(context.filesDir).any { it.enabled }
-        val captureIpv6 = store.allowIpv6 || isolationActive
-        val plan =
+        val planWithoutFingerprint =
             StaticRootTunPlan(
-                fingerprint = fingerprint,
+                fingerprint = "",
                 ifName = firstNonBlank(store.rootTunIfName) ?: IF_NAME,
                 mtu = store.rootTunMtu.coerceAtLeast(1),
-                dnsHijack = resolveDnsHijack(),
-                autoRoute = store.rootTunAutoRoute,
-                strictRoute = store.rootTunStrictRoute,
+                dnsHijack = dnsHijack,
+                autoRoute = autoRoute,
+                strictRoute = strictRoute,
                 autoRedirect = store.rootTunAutoRedirect,
                 includeUid = uidPlan.includeUid,
                 excludeUid = uidPlan.excludeUid,
-                includeAndroidUser = resolveIncludeAndroidUser(store.rootTunIncludeAndroidUser),
-                routeAddress = resolveRouteAddress(captureIpv6),
-                routeExcludeAddress =
-                    store.rootTunRouteExcludeAddress.map(String::trim).filter(String::isNotEmpty),
+                includeAndroidUser = includeAndroidUser,
+                routeAddress = if (bypassPrivate) resolveRouteAddress(captureIpv6) else emptyList(),
+                routeExcludeAddress = routeExcludeAddress,
                 dnsMode = dnsMode,
                 fakeIpRange =
                     resolveFakeIpRange(
@@ -208,55 +329,87 @@ class RootTunConfigFactory(
                     ),
                 allowIpv6 = captureIpv6,
                 missingPackages = uidPlan.missingPackages,
+                isolationActive = isolationActive,
+                missingBoundPackages = uidPlan.missingBoundPackages,
+                warnings = warnings,
             )
+        val fingerprint =
+            buildStaticPlanFingerprint(planWithoutFingerprint, uidPlan, bindings.map {
+                it.packageName to it.userIds
+            })
+        val cached = cachedStaticPlan
+        if (cached != null && cached.fingerprint == fingerprint) {
+            return cached
+        }
+        val plan = planWithoutFingerprint.copy(fingerprint = fingerprint)
         cachedStaticPlan = plan
         return plan
     }
 
-    private fun buildStaticPlanFingerprint(): String =
-        buildString {
-                append(store.accessControlMode.name)
-                append('|')
-                append(store.accessControlPackages.sorted().joinToString(","))
-                append('|')
-                append(store.allowIpv6)
-                append('|')
-                append(AppBindingStore.load(context.filesDir).any { it.enabled })
-                append('|')
-                append(store.bypassPrivateNetwork)
-                append('|')
-                append(store.dnsHijacking)
-                append('|')
-                append(store.tunStackMode)
-                append('|')
-                append(store.rootTunIfName.trim())
-                append('|')
-                append(store.rootTunMtu)
-                append('|')
-                append(store.rootTunAutoRoute)
-                append('|')
-                append(store.rootTunStrictRoute)
-                append('|')
-                append(store.rootTunAutoRedirect)
-                append('|')
-                append(store.rootTunIncludeAndroidUser.joinToString(","))
-                append('|')
-                append(store.rootTunRouteExcludeAddress.joinToString(","))
-                append('|')
-                append(store.tunDnsMode.name)
-                append('|')
-                append(store.rootTunFakeIpRange.trim())
-                append('|')
-                append(store.rootTunFakeIpRange6.trim())
-            }
-            .hashCode()
-            .toString()
+    /**
+     * D-28: SHA-256 (was a 32-bit hashCode, where a collision silently reused
+     * the wrong plan) over every plan field plus the inputs that produced it:
+     * access-control mode/packages, the resolved package -> UID mapping, the
+     * bound package set with its Android users, and the raw toggles. Any UID
+     * remapping therefore changes the fingerprint.
+     */
+    private fun buildStaticPlanFingerprint(
+        plan: StaticRootTunPlan,
+        uidPlan: RootTunPackageResolver.Result,
+        boundBindings: List<Pair<String, List<Int>>>,
+    ): String =
+        sha256Hex(
+            buildList {
+                add("mode=" + store.accessControlMode.name)
+                add("selected=" + store.accessControlPackages.sorted().joinToString(","))
+                add(
+                    "packageUid=" +
+                        uidPlan.packageUidMap.entries
+                            .sortedBy { it.key }
+                            .joinToString(",") { "${it.key}=${it.value}" },
+                )
+                add(
+                    "bound=" +
+                        boundBindings
+                            .sortedBy { it.first }
+                            .joinToString(",") { (pkg, users) ->
+                                pkg + "@" + users.sorted().joinToString("/")
+                            },
+                )
+                add("corruptBindings=" + uidPlan.corruptBindings)
+                add("allowIpv6Setting=" + store.allowIpv6)
+                add("bypassPrivateSetting=" + store.bypassPrivateNetwork)
+                add("dnsHijackingSetting=" + store.dnsHijacking)
+                add("stack=" + store.tunStackMode)
+                add("ifName=" + plan.ifName)
+                add("mtu=" + plan.mtu)
+                add("dnsHijack=" + plan.dnsHijack.joinToString(","))
+                add("autoRoute=" + plan.autoRoute)
+                add("strictRoute=" + plan.strictRoute)
+                add("autoRedirect=" + plan.autoRedirect)
+                add("includeUid=" + plan.includeUid.joinToString(","))
+                add("excludeUid=" + plan.excludeUid.joinToString(","))
+                add("includeAndroidUser=" + plan.includeAndroidUser.joinToString(","))
+                add("routeAddress=" + plan.routeAddress.joinToString(","))
+                add("routeExcludeAddress=" + plan.routeExcludeAddress.joinToString(","))
+                add("dnsMode=" + plan.dnsMode.name)
+                add("fakeIpRange=" + plan.fakeIpRange.orEmpty())
+                add("fakeIpRange6=" + plan.fakeIpRange6.orEmpty())
+                add("allowIpv6=" + plan.allowIpv6)
+                add("isolationActive=" + plan.isolationActive)
+                add("missing=" + plan.missingPackages.sorted().joinToString(","))
+                add("missingBound=" + plan.missingBoundPackages.sorted().joinToString(","))
+            },
+        )
 
     private fun buildTransportFingerprint(config: TunConfig): String =
-        listOf(
+        sha256Hex(
+            listOf(
                 config.ifName,
                 config.mtu.toString(),
                 config.stack,
+                config.inet4Address.joinToString(","),
+                config.inet6Address.joinToString(","),
                 config.dnsMode.name,
                 config.fakeIpRange.orEmpty(),
                 config.fakeIpRange6.orEmpty(),
@@ -266,17 +419,93 @@ class RootTunConfigFactory(
                 config.routeExcludeAddress.joinToString(","),
                 config.includeUid.joinToString(","),
                 config.excludeUid.joinToString(","),
+                config.excludeUidRange.joinToString(","),
                 config.includeAndroidUser.joinToString(","),
                 config.autoRoute.toString(),
                 config.strictRoute.toString(),
                 config.autoRedirect.toString(),
-            )
-            .joinToString("|")
-            .hashCode()
-            .toString()
+            ),
+        )
 
-    private fun buildProfileFingerprint(profileUuid: UUID, updatedAt: Long): String =
-        "$profileUuid|$updatedAt"
+    /**
+     * D-28: content-based profile fingerprint. The old value was only the
+     * newest mtime in the directory, so an in-place config edit that kept
+     * mtimes (restore, touch -r, coarse timestamp granularity) was invisible.
+     * Now: SHA-256 over the uuid, the sorted file inventory (relative path +
+     * size) and file contents (config.yaml always; other files up to
+     * [PROFILE_HASH_MAX_FILE_BYTES], larger ones contribute path+size+mtime).
+     * Generated override files and runtime.yaml are excluded: they are
+     * rewritten by materialize after this fingerprint is taken, so including
+     * them would lag one generation and churn on every spec creation.
+     */
+    private fun buildProfileFingerprint(profileUuid: UUID, profileDir: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun update(text: String) {
+            digest.update(text.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        update(profileUuid.toString())
+        val files =
+            if (profileDir.isDirectory) {
+                profileDir
+                    .walkTopDown()
+                    .filter { it.isFile }
+                    .filterNot { file ->
+                        val name = file.name
+                        name == "runtime.yaml" ||
+                            name.contains(".tmp-") ||
+                            (file.parentFile == profileDir &&
+                                name.startsWith("__") &&
+                                (name.endsWith(".yaml") || name.endsWith(".js")))
+                    }
+                    .sortedBy { it.relativeTo(profileDir).path }
+                    .toList()
+            } else {
+                emptyList()
+            }
+        if (files.isEmpty()) {
+            update("missing-profile-dir")
+        }
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        for (file in files) {
+            val relative = file.relativeTo(profileDir).path
+            update(relative)
+            update(file.length().toString())
+            val hashContent =
+                relative == "config.yaml" || file.length() <= PROFILE_HASH_MAX_FILE_BYTES
+            if (!hashContent) {
+                update("mtime=" + file.lastModified())
+                continue
+            }
+            val readOk =
+                runCatching {
+                        file.inputStream().use { input ->
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                digest.update(buffer, 0, read)
+                            }
+                        }
+                    }
+                    .isSuccess
+            if (!readOk) {
+                // Unreadable profile content must not fingerprint as if it
+                // were the empty/known content: mark it distinctly.
+                update("unreadable")
+            }
+            digest.update(0)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sha256Hex(parts: List<String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        parts.forEach { part ->
+            digest.update(part.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
 
     private fun formatProfilesStoreLine(): String {
         val keyCount = runCatching { ProfileStore.countStoredKeys() }.getOrDefault(0)
@@ -296,13 +525,8 @@ class RootTunConfigFactory(
         return filtered // empty = all users; non-empty = specific users
     }
 
-    private fun resolveDnsHijack(): List<String> {
-        if (!store.dnsHijacking) return emptyList()
-        return defaultDnsHijack
-    }
-
+    /** Complement-of-private route set; caller decides whether bypass applies (D-30). */
     private fun resolveRouteAddress(allowIpv6: Boolean): List<String> {
-        if (!store.bypassPrivateNetwork) return emptyList()
 
         val values = buildList {
             addAll(
@@ -342,6 +566,8 @@ class RootTunConfigFactory(
         private const val FAKE_IP_RANGE = "198.18.0.1/16"
         private const val FAKE_IP_RANGE6 = "fc00::/18"
         private val defaultDnsHijack = listOf("any:53", "tcp://any:53")
+        private const val ANDROID_USER_ID_DIVISOR = 100_000
+        private const val PROFILE_HASH_MAX_FILE_BYTES = 4L * 1024 * 1024
 
         @Volatile private var cachedStaticPlan: StaticRootTunPlan? = null
     }

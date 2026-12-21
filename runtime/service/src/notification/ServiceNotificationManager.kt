@@ -53,6 +53,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import timber.log.Timber
 
 class ServiceNotificationManager(
     private val service: Service,
@@ -71,6 +73,9 @@ class ServiceNotificationManager(
     private var smoothedTrafficNow: Long = 0L
     private var speedHoldCounter: Int = 0
     // 一旦释放，流量更新协程绝不能再重发通知——否则服务停止后迟到的刷新会复活常驻通知。
+    // D-46: guarded by [deliverLock] so the released check and the
+    // startForeground call in deliver() are atomic with respect to release().
+    private val deliverLock = Any()
     @Volatile private var released = false
     // 缓存终端节点，避免每次流量刷新都触发一次核心 IPC 列出全部代理组。
     private var currentNode: String? = null
@@ -124,7 +129,17 @@ class ServiceNotificationManager(
                 }
             } finally {
                 // 取消也必须恢复防火墙。被取消的 withLock 会立即返回，故置于 NonCancellable 中。
-                withContext(NonCancellable) { releaseBypass() }
+                // D-46: bound the wait — a hung Shizuku restore must not drag
+                // scope cancellation (and service teardown) forever. If it
+                // times out the bypass flag stays set and the next acquire
+                // path will retry the release.
+                withContext(NonCancellable) {
+                    val releasedBypass =
+                        withTimeoutOrNull(BYPASS_RELEASE_TIMEOUT_MS) { releaseBypass() }
+                    if (releasedBypass == null) {
+                        Timber.w("XMSF bypass release timed out during traffic job teardown")
+                    }
+                }
             }
         }
 
@@ -195,9 +210,14 @@ class ServiceNotificationManager(
 
     private fun deliver(notification: Notification) {
         // 服务可能在（较慢的）核心查询期间停止；此刻重发会复活通知。
-        if (!released) {
-            lastNotifyTime = System.currentTimeMillis()
-            service.startForeground(config.notificationId, notification)
+        // D-46: check-and-post under the same lock release() takes, so a
+        // stop landing between the check and startForeground cannot let a
+        // foreground notification resurrect after teardown.
+        synchronized(deliverLock) {
+            if (!released) {
+                lastNotifyTime = System.currentTimeMillis()
+                service.startForeground(config.notificationId, notification)
+            }
         }
     }
 
@@ -319,7 +339,9 @@ class ServiceNotificationManager(
 
     /** 停止更新并防止迟到的流量刷新复活常驻通知。调用方取消流量任务，由该任务的 finally 释放 XMSF bypass。 */
     fun release() {
-        released = true
+        synchronized(deliverLock) {
+            released = true
+        }
         islandShown = false
         lastFrame = null
     }
@@ -330,6 +352,7 @@ class ServiceNotificationManager(
         private const val ISLAND_MIN_NOTIFY_INTERVAL_MS = 5000L
         /** 首帧 startForeground 之后再多保留片刻：HyperOS 在通知投递的同时决定是否显示超级岛入口。 */
         private const val ISLAND_SETTLE_DELAY_MS = 100L
+        private const val BYPASS_RELEASE_TIMEOUT_MS = 3_000L
         // 解析终端节点需要一次核心 IPC 批量列出代理组，节点仅在用户切换时变化，故缓存放宽。
         private const val CURRENT_NODE_REFRESH_MS = 10_000L
         // 订阅用量信息变化不频繁，缓存避免每次刷新全量反序列化订阅列表。

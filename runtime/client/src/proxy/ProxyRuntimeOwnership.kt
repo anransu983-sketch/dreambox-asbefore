@@ -62,6 +62,8 @@ internal object ProxyRuntimeOwnership {
         rootStatus: RootTunStatus,
         localPhase: LocalRuntimePhase = LocalRuntimePhase.Idle,
         localStartedAt: Long? = null,
+        // B-15: 调用方传入单调代次，禁止默认 0 使代次回退。
+        generation: Long,
     ): RuntimeSnapshot =
         RuntimeSnapshot(
             owner = owner,
@@ -84,6 +86,7 @@ internal object ProxyRuntimeOwnership {
                     RuntimeOwner.RemoteController -> null
                     RuntimeOwner.None -> null
                 },
+            generation = generation,
         )
 
     fun startedSnapshot(

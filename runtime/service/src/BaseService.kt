@@ -37,8 +37,10 @@ abstract class BaseService : Service(), CoroutineScope by CoroutineScope(Supervi
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-
+        // D-17：与 TunService 统一顺序——先停自身 scope 协程并等待收尾
+        // （D-14 真阻塞 join），最后 super.onDestroy()。
         cancelAndJoinBlocking()
+
+        super.onDestroy()
     }
 }

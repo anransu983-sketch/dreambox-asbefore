@@ -35,8 +35,11 @@ import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.suanran.dreambox.core.contract.ServiceBootstrapHolder
+import com.suanran.dreambox.core.model.tunnel.RunMode
 import com.suanran.dreambox.core.util.coroutine.AutoStartSessionGate
+import com.suanran.dreambox.runtime.api.root.RootTunStatusFlow
 import com.suanran.dreambox.runtime.service.StatusProvider
+import com.tencent.mmkv.MMKV
 import java.util.concurrent.TimeUnit
 import timber.log.Timber
 
@@ -52,12 +55,29 @@ class RuntimeRecoveryWorker(appContext: Context, params: WorkerParameters) : Wor
         if (bootstrap.isRemoteControllerActive()) return Result.success()
         // Doze 模式下跳过——用户正在休眠，唤醒 CPU 仅为空检查不值得。
         if (!force && isDeviceIdle()) return Result.success()
-        if (AutoStartSessionGate.shouldSkipAutoStart()) return Result.success()
+        // D-42: AutoStartSessionGate persists the manual-pause marker in
+        // MMKV (mark writes it, clear on resume removes it), so after the
+        // process is killed the periodic worker does not resurrect a proxy
+        // the user stopped by hand. Persisting an observed pause here too is
+        // belt-and-braces for a pause marked before MMKV was ready. The
+        // marker is cleared once a running runtime is observed (user
+        // resumed through a path that did not clear the gate).
+        if (AutoStartSessionGate.shouldSkipAutoStart()) {
+            persistManualPauseMarker()
+            return Result.success()
+        }
         // 自动启动链路进行中（冷启动/包替换/其他恢复）不抢跑，避免双链路互踩 TunService 的 startForegroundService 兑现。
         if (bootstrap.isAutoStartInFlight()) return Result.success()
         // 进程刚冷启动时 App 自身的 auto-start 链路会兜底，本周期让行防止竞态；显式恢复（force）除外。
         if (!force && SystemClock.elapsedRealtime() - Process.getStartUptimeMillis() < 2 * 60 * 1000L) return Result.success()
-        if (StatusProvider.isTunStarting() || StatusProvider.serviceRunning) return Result.success()
+        if (isRuntimeActuallyRunning(bootstrap.runMode)) {
+            clearManualPauseMarker()
+            return Result.success()
+        }
+        if (hasPersistedManualPauseMarker()) {
+            Timber.tag(TAG).i("Runtime recovery skipped: persisted manual-pause marker present")
+            return Result.success()
+        }
         val intent = Intent(applicationContext, AutoRestartService::class.java).putExtra(AutoRestartService.EXTRA_REASON, AutoRestartService.REASON_RUNTIME_RECOVERY)
         val started = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -76,6 +96,46 @@ class RuntimeRecoveryWorker(appContext: Context, params: WorkerParameters) : Wor
             Result.retry()
         }
     }
+    /**
+     * D-42: [StatusProvider.serviceRunning] is a process-local mirror that is
+     * always false in a fresh process. Judge by reconciled persisted phase
+     * (which cross-checks the root-side state for Tun/Ebpf) plus, for root
+     * modes, the root TUN status seeded from the root-written store, so a
+     * root TUN that is actually running is not kicked a second time.
+     */
+    private fun isRuntimeActuallyRunning(runMode: RunMode): Boolean {
+        if (StatusProvider.isTunStarting()) return true
+        if (runCatching { StatusProvider.isRuntimeActive(runMode) }.getOrDefault(false)) {
+            return true
+        }
+        if (runMode == RunMode.Tun || runMode == RunMode.Ebpf) {
+            return runCatching {
+                    RootTunStatusFlow.current(applicationContext).isSessionActive
+                }
+                .getOrDefault(false)
+        }
+        return StatusProvider.serviceRunning
+    }
+
+    private fun manualPauseStore(): MMKV? =
+        runCatching { MMKV.mmkvWithID(MANUAL_PAUSE_STORE_ID, MMKV.MULTI_PROCESS_MODE) }
+            .onFailure { error -> Timber.tag(TAG).w(error, "Manual-pause store unavailable") }
+            .getOrNull()
+
+    private fun persistManualPauseMarker() {
+        val store = manualPauseStore() ?: return
+        if (!store.containsKey(KEY_MANUAL_PAUSED_AT)) {
+            store.encode(KEY_MANUAL_PAUSED_AT, System.currentTimeMillis())
+        }
+    }
+
+    private fun hasPersistedManualPauseMarker(): Boolean =
+        manualPauseStore()?.containsKey(KEY_MANUAL_PAUSED_AT) == true
+
+    private fun clearManualPauseMarker() {
+        manualPauseStore()?.removeValueForKey(KEY_MANUAL_PAUSED_AT)
+    }
+
     private fun isDeviceIdle(): Boolean {
         val pm = applicationContext.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
         return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M && pm?.isDeviceIdleMode == true
@@ -87,6 +147,11 @@ class RuntimeRecoveryWorker(appContext: Context, params: WorkerParameters) : Wor
         private const val RUN_ONCE_WORK_NAME = "runtime_recovery_once"
         private const val INTERVAL_MINUTES = 15L
         private const val KEY_FORCE = "force"
+        // D-42 persistent manual-pause marker: single source of truth is
+        // AutoStartSessionGate (core), whose mark/clear write/remove this
+        // same store key; do not reintroduce local literals.
+        private const val MANUAL_PAUSE_STORE_ID = AutoStartSessionGate.MANUAL_PAUSE_STORE_ID
+        private const val KEY_MANUAL_PAUSED_AT = AutoStartSessionGate.KEY_MANUAL_PAUSED_AT
         /** 显式恢复一次（如覆盖安装后直接拉起被拒）：入队一次性任务，失败时由 WorkManager 退避重试。 */
         fun runOnce(context: Context) {
             val request = OneTimeWorkRequestBuilder<RuntimeRecoveryWorker>()

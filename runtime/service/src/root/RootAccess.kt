@@ -27,10 +27,24 @@ import com.suanran.dreambox.runtime.api.root.RootAccessStatus
 import com.suanran.dreambox.runtime.api.root.RootAccessSupportContract
 import com.suanran.dreambox.runtime.api.root.RootPackageQueryContract
 import com.topjohnwu.superuser.Shell
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 object RootPackageShell : RootPackageQueryContract {
+    /**
+     * D-32：per-entry 时间戳。旧实现整表一个 cachedAt，部分查询合并后把
+     * 整体 TTL 刷新，频繁查询可使陈旧 UID 映射无限续命；UID 复用后隔离/
+     * 捕获规则打到错误应用。现每条映射独立过期，部分查询只刷新被查条目，
+     * 全量查询才整体替换（并清掉已卸载包的旧条目）。
+     */
+    private data class UidEntry(val uid: Int, val cachedAt: Long) {
+        fun isFresh(now: Long): Boolean = now - cachedAt <= CACHE_TTL_MS
+    }
+
     private data class CacheEntry<T>(
         val value: T,
         val cachedAt: Long,
@@ -41,11 +55,43 @@ object RootPackageShell : RootPackageQueryContract {
     private val packageUidRegex = Regex("""^package:([^\s]+).*(?:uid|userId):(\d+)\b""")
     private val packageNameRegex = Regex("""^package:([^\s]+)""")
 
-    @Volatile private var packageUidCache: CacheEntry<Map<String, Int>>? = null
+    private val cacheLock = Any()
+
+    // Guarded by cacheLock.
+    private var packageUidCache: Map<String, UidEntry> = emptyMap()
 
     @Volatile private var packageNameCache: CacheEntry<Set<String>>? = null
 
-    override fun hasRootAccess(): Boolean = runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+    /**
+     * D-04：本文件内 shell 超时（仿 RootPrivilegedActions.runShellWithTimeout）。
+     * getShell 可能等 Magisk 授权弹窗、pm/cmd 可能挂起；超时=失败+日志，
+     * 不无限阻塞调用方（bind 的 requireRootTunAccess、包解析等）。
+     */
+    private fun <T> runShellWithTimeout(label: String, timeoutMs: Long, block: () -> T): T? {
+        val task = FutureTask(block)
+        Thread(task, "root-access-$label").apply {
+            isDaemon = true
+            start()
+        }
+        return try {
+            task.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (error: TimeoutException) {
+            task.cancel(true)
+            android.util.Log.w("RootAccess", "shell timeout label=$label after ${timeoutMs}ms")
+            null
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            android.util.Log.w("RootAccess", "shell interrupted label=$label")
+            null
+        } catch (error: ExecutionException) {
+            android.util.Log.w("RootAccess", "shell failed label=$label: ${error.cause}")
+            null
+        }
+    }
+
+    override fun hasRootAccess(): Boolean =
+        runShellWithTimeout("get-shell", SHELL_GET_TIMEOUT_MS) { Shell.getShell().isRoot }
+            ?: false
 
     fun queryPackageUidMap(packages: Set<String>? = null): Map<String, Int>? {
         if (!hasRootAccess()) return null
@@ -59,28 +105,33 @@ object RootPackageShell : RootPackageQueryContract {
                 ?.toSortedSet()
                 ?.takeIf { it.isNotEmpty() }
 
-        if (normalizedPackages == null) {
-            packageUidCache
-                ?.takeIf { it.isFresh(now) }
-                ?.value
-                ?.takeIf { it.isNotEmpty() }
-                ?.let {
-                    return it
+        synchronized(cacheLock) {
+            if (normalizedPackages == null) {
+                // 全量缓存只在每条都新鲜时才整体返回；任一条过期即重新全量查，
+                // 避免陈旧条目借整体 TTL 续命。
+                val cached = packageUidCache
+                if (cached.isNotEmpty() && cached.values.all { it.isFresh(now) }) {
+                    return cached.mapValues { it.value.uid }
                 }
-        } else {
-            packageUidCache
-                ?.takeIf { it.isFresh(now) }
-                ?.value
-                ?.takeIf { cached -> normalizedPackages.all(cached::containsKey) }
-                ?.let { cached ->
-                    return normalizedPackages.associateWith { cached.getValue(it) }
+            } else {
+                val cached = packageUidCache
+                if (
+                    normalizedPackages.all { pkg ->
+                        cached[pkg]?.isFresh(now) == true
+                    }
+                ) {
+                    return normalizedPackages.associateWith { cached.getValue(it).uid }
                 }
+            }
         }
 
         val stdout = mutableListOf<String>()
-        val result = Shell.cmd(buildUidQueryCommand(normalizedPackages)).to(stdout).exec()
+        val result =
+            runShellWithTimeout("query-uid-map", SHELL_EXEC_TIMEOUT_MS) {
+                Shell.cmd(buildUidQueryCommand(normalizedPackages)).to(stdout).exec()
+            }
 
-        if (!result.isSuccess) return null
+        if (result?.isSuccess != true) return null
 
         val resolved =
             stdout
@@ -98,13 +149,21 @@ object RootPackageShell : RootPackageQueryContract {
                 .ifEmpty { null }
 
         resolved?.let { value ->
-            val cacheEntry = CacheEntry(value = value, cachedAt = now)
-            if (normalizedPackages == null) {
-                packageUidCache = cacheEntry
-                packageNameCache = CacheEntry(value = value.keys, cachedAt = now)
-            } else {
-                val merged = (packageUidCache?.value.orEmpty() + value)
-                packageUidCache = CacheEntry(value = merged, cachedAt = now)
+            val fetchedAt = System.currentTimeMillis()
+            synchronized(cacheLock) {
+                if (normalizedPackages == null) {
+                    // 全量结果整体替换：已卸载/换 UID 的旧条目一并失效。
+                    packageUidCache = value.mapValues { (_, uid) -> UidEntry(uid, fetchedAt) }
+                    packageNameCache = CacheEntry(value = value.keys, cachedAt = fetchedAt)
+                } else {
+                    // D-32：部分查询只刷新被查条目的时间戳，其余条目保持原
+                    // cachedAt 独立过期，不再整体续命。
+                    val merged = packageUidCache.toMutableMap()
+                    value.forEach { (pkg, uid) -> merged[pkg] = UidEntry(uid, fetchedAt) }
+                    // 被查但查不到的包（已卸载）删除旧映射，防 UID 复用误打。
+                    (normalizedPackages - value.keys).forEach { merged.remove(it) }
+                    packageUidCache = merged
+                }
             }
         }
 
@@ -115,14 +174,12 @@ object RootPackageShell : RootPackageQueryContract {
         if (!hasRootAccess()) return null
 
         val now = System.currentTimeMillis()
-        packageUidCache
-            ?.takeIf { it.isFresh(now) }
-            ?.value
-            ?.keys
-            ?.takeIf { it.isNotEmpty() }
-            ?.let {
-                return it
+        synchronized(cacheLock) {
+            val cached = packageUidCache
+            if (cached.isNotEmpty() && cached.values.all { it.isFresh(now) }) {
+                return cached.keys
             }
+        }
 
         packageNameCache
             ?.takeIf { it.isFresh(now) }
@@ -133,20 +190,25 @@ object RootPackageShell : RootPackageQueryContract {
             }
 
         val stdout = mutableListOf<String>()
-        val result = Shell.cmd("cmd package list packages || pm list packages").to(stdout).exec()
+        val result =
+            runShellWithTimeout("query-package-names", SHELL_EXEC_TIMEOUT_MS) {
+                Shell.cmd("cmd package list packages || pm list packages").to(stdout).exec()
+            }
 
-        if (!result.isSuccess) return null
+        if (result?.isSuccess != true) return null
 
         return stdout
             .asSequence()
             .mapNotNull { line -> packageNameRegex.find(line.trim())?.groupValues?.getOrNull(1) }
             .toSet()
             .ifEmpty { null }
-            ?.also { packageNameCache = CacheEntry(it, now) }
+            ?.also { packageNameCache = CacheEntry(it, System.currentTimeMillis()) }
     }
 
     fun invalidateCaches() {
-        packageUidCache = null
+        synchronized(cacheLock) {
+            packageUidCache = emptyMap()
+        }
         packageNameCache = null
     }
 
@@ -167,6 +229,10 @@ object RootPackageShell : RootPackageQueryContract {
     private fun escapeShellArg(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     private const val CACHE_TTL_MS = 5 * 60 * 1000L
+
+    // D-04：getShell 等授权弹窗给足时间但有界；pm/cmd 查询正常应秒级返回。
+    private const val SHELL_GET_TIMEOUT_MS = 10_000L
+    private const val SHELL_EXEC_TIMEOUT_MS = 15_000L
 }
 
 object RootAccessSupport : RootAccessSupportContract {

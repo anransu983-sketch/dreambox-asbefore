@@ -19,6 +19,7 @@ import com.suanran.dreambox.core.model.ConnectionOverviewSnapshot
 import com.suanran.dreambox.core.model.ConnectionSnapshot
 import com.suanran.dreambox.core.model.RemoteBackend
 import com.suanran.dreambox.core.model.RuntimeRule
+import com.suanran.dreambox.core.model.override.OverrideMetadata
 import com.suanran.dreambox.core.model.profile.Profile
 import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.model.proxy.ProxyGroup
@@ -57,11 +58,15 @@ import com.suanran.dreambox.runtime.client.remote.ServiceClient
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -75,11 +80,13 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 
@@ -87,6 +94,8 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
     private companion object {
         const val DEFAULT_SYNC_PRIORITY_SOURCE = "default"
         const val TCP_PING_TIMEOUT_MS = 5_000
+        const val TCP_DNS_TIMEOUT_MS = 3_000L
+        const val RULES_QUERY_TIMEOUT_MS = 5_000L
     }
 
     private val appContext: Context = context.appContextOrSelf
@@ -143,13 +152,14 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
     val reliableConnectionCloseEvents get() = traffic.reliableConnectionCloseEvents
     val reliableConnectionJoinEvents get() = traffic.reliableConnectionJoinEvents
     override val tunnelMode: StateFlow<TunnelState.Mode?> get() = traffic.tunnelMode
-    private var proxyGroupSyncJob: Job? = null
-    private var previewWarmupJob: Job? = null
+    @Volatile private var proxyGroupSyncJob: Job? = null
+    @Volatile private var previewWarmupJob: Job? = null
+    private val isShutdown = AtomicBoolean(false)
     private val operationMutex = Mutex()
     private val proxyGroupSyncMutex = Mutex()
     private val syncPriorityRequests =
         MutableStateFlow<Map<String, ProxySyncPriority>>(emptyMap())
-    private var activeProxyGroupSyncPriority = ProxySyncPriority.OFF
+    @Volatile private var activeProxyGroupSyncPriority = ProxySyncPriority.OFF
     private val generationCounter = AtomicLong(0L)
     private val remoteSwitch = RemoteSwitch(
         scope = scope,
@@ -193,6 +203,20 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
     }
 
     fun shutdown() {
+        if (!isShutdown.compareAndSet(false, true)) return
+        // B-20: 退订 native 流量/连接回调并停 bootstrap/sync/remote 探测，避免旧 Facade 回调与新实例双写。
+        safeRunSilent("ProxyFacade", "Shutdown remote switch") { remoteSwitch.shutdown() }
+        safeRunSilent("ProxyFacade", "Stop traffic poller") { traffic.stop() }
+        safeRunSilent("ProxyFacade", "Stop root bootstrap") { rootTunManager.stopRootTunBootstrap() }
+        safeRunSilent("ProxyFacade", "Cancel proxy group sync") {
+            proxyGroupSyncJob?.cancel()
+            proxyGroupSyncJob = null
+            activeProxyGroupSyncPriority = ProxySyncPriority.OFF
+        }
+        safeRunSilent("ProxyFacade", "Cancel preview warmup") {
+            previewWarmupJob?.cancel()
+            previewWarmupJob = null
+        }
         safeRunSilent("ProxyFacade", "Unregister event bus") { eventBus.unregister() }
         safeRunSilent("ProxyFacade", "Disconnect service client") { ServiceClient.disconnect() }
         safeRunSilent("ProxyFacade", "Cancel scope") { scope.cancel() }
@@ -216,18 +240,24 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
     }
 
     private fun markRemoteControllerLost(error: Throwable) {
-        val snapshot = _runtimeSnapshot.value
-        if (snapshot.owner != RuntimeOwner.RemoteController) return
-
-        publishRuntimeSnapshot(
-            snapshot.copy(
-                phase = RuntimePhase.Failed,
-                trafficReady = false,
-                lastError = error.message ?: error::class.simpleName ?: "remote backend lost",
-                generation = nextGeneration(),
-            )
-        )
-        traffic.reset()
+        var lost = false
+        // B-15/B-17: 在 CAS transform 内按当前快照判定，避免旧快照把已切走的会话打成 Failed。
+        updateRuntimeSnapshot { current ->
+            if (current.owner != RuntimeOwner.RemoteController) {
+                current
+            } else {
+                lost = true
+                current.copy(
+                    phase = RuntimePhase.Failed,
+                    trafficReady = false,
+                    lastError = error.message ?: error::class.simpleName ?: "remote backend lost",
+                    generation = nextGeneration(),
+                )
+            }
+        }
+        if (lost) {
+            traffic.reset()
+        }
     }
 
     private fun observeServiceEvents() {
@@ -311,7 +341,12 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
             if (owner == RuntimeOwner.None) {
                 stopTrafficPolling()
                 clearRuntimeState(resetGroups = false)
-                publishRuntimeSnapshot(RuntimeStateMapper.idleSnapshot(configuredMode))
+                publishRuntimeSnapshot(
+                    RuntimeStateMapper.idleSnapshot(
+                        configuredMode,
+                        generation = generationForOwnerChange(RuntimeOwner.None),
+                    )
+                )
                 if (shouldBootstrapRootTun) {
                     scheduleRootTunBootstrap()
                 } else {
@@ -335,6 +370,7 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
                     rootStatus = rootStatus,
                     localPhase = localRuntimePhaseForOwner(owner),
                     localStartedAt = localRuntimeStartedAtForOwner(owner),
+                    generation = generationForOwnerChange(owner),
                 )
             )
 
@@ -381,24 +417,26 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
             }
         Timber.i("Start proxy: mode=$mode")
 
-        if (isRemoteControllerActive()) {
-            Timber.i("Ignoring startProxy: remote controller mode active")
-            return
-        }
-
-        ServiceClient.connect(appContext)
-
-        val activeProfile = ServiceClient.profile().queryActive()
-        check(activeProfile != null) { "No profile selected" }
-
-        if (mode == RunMode.VpnService) {
-            val vpnIntent = VpnService.prepare(context)
-            if (vpnIntent != null) {
-                throw VpnPermissionRequired(vpnIntent)
-            }
-        }
-
+        // B-12: remote 检查、connect、查 activeProfile、VPN 权限检查全部进 operationMutex 内复核，
+        // 避免等待锁期间 stop/切 profile/开远程后仍按锁外捕获的旧状态启动。
         operationMutex.withLock {
+            if (isRemoteControllerActive()) {
+                Timber.i("Ignoring startProxy: remote controller mode active")
+                return@withLock
+            }
+
+            ServiceClient.connect(appContext)
+
+            val activeProfile = ServiceClient.profile().queryActive()
+            check(activeProfile != null) { "No profile selected" }
+
+            if (mode == RunMode.VpnService) {
+                val vpnIntent = VpnService.prepare(context)
+                if (vpnIntent != null) {
+                    throw VpnPermissionRequired(vpnIntent)
+                }
+            }
+
             val targetOwner = ProxyRuntimeOwnership.ownerForMode(mode)
             val currentOwner =
                 detectActiveOwner().takeIf { it != RuntimeOwner.None }
@@ -427,20 +465,33 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
                 )
             )
 
-            safeRun("ProxyFacade", "Start runtime control") { runtimeControl.start(targetOwner, mode) }
-                .onFailure { error ->
-                    clearRuntimeState(resetGroups = false)
-                    publishRuntimeSnapshot(
-                        RuntimeStateMapper.idleSnapshot(
-                            configuredMode = mode,
-                            generation = generation,
-                            lastError = error.message,
-                        )
-                    )
-                    stopTrafficPolling()
-                    scope.launch { refreshPreviewStateSafely() }
+            // B-13: 启动部分失败必须回滚 stop 清理，不能只发 idle 让已半启动的代理继续跑。
+            val startResult =
+                try {
+                    safeRun("ProxyFacade", "Start runtime control") {
+                        runtimeControl.start(targetOwner, mode)
+                    }
+                } catch (error: CancellationException) {
+                    withContext(NonCancellable) { rollbackFailedStart(targetOwner, error) }
                     throw error
                 }
+            if (startResult.isFailure) {
+                val error =
+                    startResult.exceptionOrNull()
+                        ?: IllegalStateException("Start runtime control failed")
+                rollbackFailedStart(targetOwner, error)
+                clearRuntimeState(resetGroups = false)
+                publishRuntimeSnapshot(
+                    RuntimeStateMapper.idleSnapshot(
+                        configuredMode = mode,
+                        generation = generation,
+                        lastError = error.message,
+                    )
+                )
+                stopTrafficPolling()
+                scope.launch { refreshPreviewStateSafely() }
+                throw error
+            }
             if (targetOwner == RuntimeOwner.RootTun) {
                 rootTunManager.applyRootTunStatus(
                     RootTunStatus(
@@ -450,8 +501,25 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
                 scheduleRootTunBootstrap()
             }
         }
-        if (ProxyRuntimeOwnership.ownerForMode(mode) == RuntimeOwner.RootTun) {
+        if (
+            ProxyRuntimeOwnership.ownerForMode(mode) == RuntimeOwner.RootTun &&
+                !isRemoteControllerActive() &&
+                _runtimeSnapshot.value.owner == RuntimeOwner.RootTun &&
+                _runtimeSnapshot.value.phase == RuntimePhase.Starting
+        ) {
             handleRuntimeStarted(forceOwner = RuntimeOwner.RootTun)
+        }
+    }
+
+    /** B-13: 启动失败回滚——停掉可能已部分拉起的运行时，避免 UI idle 而代理仍在跑。 */
+    private suspend fun rollbackFailedStart(owner: RuntimeOwner, error: Throwable) {
+        if (owner == RuntimeOwner.LocalTun) {
+            safeRunSilent("ProxyFacade", "Rollback TUN fd") { Clash.stopTun() }
+        }
+        safeRun("ProxyFacade", "Rollback failed start") { runtimeControl.stop(owner) }
+        if (owner == RuntimeOwner.RootTun) {
+            rootTunManager.stopRootTunBootstrap()
+            rootTunManager.markIdle(error.message)
         }
     }
 
@@ -498,46 +566,114 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
     private val _tcpDelays = MutableStateFlow<Map<String, Int>>(emptyMap())
     override val tcpDelays: StateFlow<Map<String, Int>> = _tcpDelays.asStateFlow()
 
-    private var tcpPingAddrCacheProfileId: String? = null
-    private var tcpPingAddrCache: Map<String, Pair<String, Int>> = emptyMap()
+    // B-18: 缓存键含 profileId+updatedAt+config 文件 mtime/length，订阅更新同 id 也失效；
+    // 字段 volatile + 双重检查锁，迟到结果按缓存键/代次丢弃。
+    private data class TcpPingAddressCache(
+        val key: String,
+        val addresses: Map<String, Pair<String, Int>>,
+    )
+
+    private data class ResolvedProxyAddress(
+        val cacheKey: String,
+        val host: String,
+        val port: Int,
+    )
+
+    @Volatile private var tcpPingAddrCache: TcpPingAddressCache? = null
+    private val tcpPingCacheLock = Any()
 
     override suspend fun tcpPingProxy(proxyName: String): Int =
         withContext(Dispatchers.IO) {
-            val address = resolveProxyAddress(proxyName)
-            if (address == null) {
+            val resolved = resolveProxyAddress(proxyName)
+            if (resolved == null) {
                 _tcpDelays.update { it - proxyName }
                 return@withContext -1
             }
-            val (host, port) = address
+            val generationAtStart = _runtimeSnapshot.value.generation
             // 绕开自家 VPN：把 socket 绑到非 VPN 的物理网络上，否则握手会被 TUN 吃掉绕回代理。
             val bypassNetwork = findBypassNetwork()
+            val snapshot = _runtimeSnapshot.value
+            if (
+                bypassNetwork == null &&
+                    snapshot.phase == RuntimePhase.Running &&
+                    snapshot.owner != RuntimeOwner.RemoteController
+            ) {
+                // B-18: 代理运行中无物理网络时不回落系统解析（VPN Fake-IP 污染），明确失败。
+                Timber.w("TCP ping aborted: no bypass network while proxy running")
+                _tcpDelays.update { it - proxyName }
+                return@withContext -1
+            }
+            val inetAddr = resolveHostAddress(resolved.host, bypassNetwork)
+            if (inetAddr == null) {
+                if (isTcpPingResultCurrent(resolved.cacheKey, generationAtStart)) {
+                    _tcpDelays.update { it - proxyName }
+                }
+                return@withContext -1
+            }
+            // DNS 时间不计入握手延迟。
             val startMs = SystemClock.elapsedRealtime()
             val ok =
                 runCatching {
-                    // DNS 同样走物理网络，避免 VPN 的 Fake-IP 污染解析结果。
-                    val inetAddr =
-                        runCatching {
-                            if (bypassNetwork != null) bypassNetwork.getAllByName(host) else null
-                        }.getOrNull()?.firstOrNull()
-                            ?: InetAddress.getByName(host)
                     Socket().use { socket ->
                         bypassNetwork?.bindSocket(socket)
-                        socket.connect(InetSocketAddress(inetAddr, port), TCP_PING_TIMEOUT_MS)
+                        socket.connect(
+                            InetSocketAddress(inetAddr, resolved.port),
+                            TCP_PING_TIMEOUT_MS,
+                        )
                     }
                 }.isSuccess
-            if (ok) {
-                val ms = (SystemClock.elapsedRealtime() - startMs).toInt().coerceAtLeast(1)
-                _tcpDelays.update { it + (proxyName to ms) }
-                ms
-            } else {
-                _tcpDelays.update { it - proxyName }
-                -1
+            val ms =
+                if (ok) {
+                    (SystemClock.elapsedRealtime() - startMs).toInt().coerceAtLeast(1)
+                } else {
+                    -1
+                }
+            // B-18: 测速期间切 profile/启停则迟到结果不发布。
+            if (isTcpPingResultCurrent(resolved.cacheKey, generationAtStart)) {
+                _tcpDelays.update { current ->
+                    if (ms > 0) current + (proxyName to ms) else current - proxyName
+                }
             }
+            ms
         }
 
     /**
+     * DNS 解析带超时；有物理网络时只走物理网络，失败不回落系统解析（避免 Fake-IP）。
+     * 阻塞式 DNS 放在独立 async 中，超时后遗弃其结果（线程自行结束）。
+     */
+    private suspend fun resolveHostAddress(host: String, bypassNetwork: Network?): InetAddress? {
+        val deferred =
+            scope.async(Dispatchers.IO) {
+                runCatching {
+                    if (bypassNetwork != null) {
+                        bypassNetwork.getAllByName(host).firstOrNull()
+                    } else {
+                        InetAddress.getAllByName(host).firstOrNull()
+                    }
+                }.getOrNull()
+            }
+        return withTimeoutOrNull(TCP_DNS_TIMEOUT_MS) { deferred.await() }
+    }
+
+    private suspend fun isTcpPingResultCurrent(cacheKey: String, generation: Long): Boolean {
+        if (_runtimeSnapshot.value.generation != generation) return false
+        return currentTcpPingCacheKey() == cacheKey
+    }
+
+    private suspend fun currentTcpPingCacheKey(): String? {
+        val profile = ServiceClient.profile().queryActive() ?: return null
+        return tcpPingCacheKey(profile)
+    }
+
+    private fun tcpPingCacheKey(profile: Profile): String {
+        val configFile =
+            appContext.importedDir.resolve(profile.uuid.toString()).resolve("config.yaml")
+        return "${profile.uuid}:${profile.updatedAt}:${configFile.lastModified()}:${configFile.length()}"
+    }
+
+    /**
      * 找到一条非 VPN、有公网能力的物理网络（Wi-Fi/蜂窝），用于 TCP 握手测速绕开 TUN。
-     * 找不到时返回 null，调用方降级为普通直连（VPN 开启时结果可能经过代理，仅供参考）。
+     * 找不到时返回 null；代理运行中调用方明确失败，不回落系统解析。
      */
     private fun findBypassNetwork(): Network? =
         runCatching {
@@ -549,17 +685,36 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
             }
         }.getOrNull()
 
-    private suspend fun resolveProxyAddress(proxyName: String): Pair<String, Int>? {
+    private suspend fun resolveProxyAddress(proxyName: String): ResolvedProxyAddress? {
         val profile = ServiceClient.profile().queryActive() ?: return null
-        val profileId = profile.uuid.toString()
-        if (profileId != tcpPingAddrCacheProfileId) {
-            tcpPingAddrCache = loadProxyAddresses(profileId)
-            tcpPingAddrCacheProfileId = profileId
-        }
-        return tcpPingAddrCache[proxyName]
+        val key = tcpPingCacheKey(profile)
+        val cached = tcpPingAddrCache
+        val addresses =
+            if (cached != null && cached.key == key) {
+                cached.addresses
+            } else {
+                synchronized(tcpPingCacheLock) {
+                    val again = tcpPingAddrCache
+                    if (again != null && again.key == key) {
+                        again.addresses
+                    } else {
+                        loadProxyAddresses(profile.uuid.toString()).also { loaded ->
+                            tcpPingAddrCache = TcpPingAddressCache(key, loaded)
+                            // 配置已变，旧延迟展示一并失效。
+                            _tcpDelays.value = emptyMap()
+                        }
+                    }
+                }
+            }
+        val (host, port) = addresses[proxyName] ?: return null
+        return ResolvedProxyAddress(cacheKey = key, host = host, port = port)
     }
 
     private fun loadProxyAddresses(profileId: String): Map<String, Pair<String, Int>> {
+        // C-34: profileId is spliced into a path; fail closed on an unsafe id
+        // instead of reading config.yaml outside imported/ (callers pass a UUID
+        // string today, this keeps that true if the source ever changes).
+        if (!OverrideMetadata.isSafeId(profileId)) return emptyMap()
         val configFile = appContext.importedDir.resolve(profileId).resolve("config.yaml")
         if (!configFile.isFile) return emptyMap()
         return runCatching {
@@ -583,14 +738,32 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
 
     override suspend fun queryConnectionsOverview(): ConnectionOverviewSnapshot = traffic.queryConnectionsOverview()
 
+    // B-55: 规则查询/禁用在 Facade 层做 running 检查+超时；未运行不 connect、不直达 native。
+    // Root 模式 root 内核规则未经 AIDL 暴露（B-28），明确失败而非查主进程本地内核。
     override suspend fun queryRules(): List<RuntimeRule> {
+        checkRulesQueryable("queryRules")
         connectCurrentBackend()
-        return ServiceClient.clash().queryRules()
+        checkRulesQueryable("queryRules")
+        return withTimeout(RULES_QUERY_TIMEOUT_MS) { ServiceClient.clash().queryRules() }
     }
 
     override suspend fun setRuleDisabled(index: Int, disabled: Boolean): Boolean {
+        checkRulesQueryable("setRuleDisabled")
         connectCurrentBackend()
-        return ServiceClient.clash().setRuleDisabled(index, disabled)
+        checkRulesQueryable("setRuleDisabled")
+        return withTimeout(RULES_QUERY_TIMEOUT_MS) {
+            ServiceClient.clash().setRuleDisabled(index, disabled)
+        }
+    }
+
+    private fun checkRulesQueryable(operation: String) {
+        val snapshot = _runtimeSnapshot.value
+        check(snapshot.phase == RuntimePhase.Running) {
+            "$operation requires a running runtime (phase=${snapshot.phase})"
+        }
+        check(snapshot.owner != RuntimeOwner.RootTun) {
+            "$operation is not supported in RootTun mode: root kernel rules are not exposed via AIDL"
+        }
     }
 
     override suspend fun closeConnection(id: String): Boolean = traffic.closeConnection(id)
@@ -694,9 +867,18 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
         }
     }
 
-    suspend fun refreshAll() {
+    suspend fun refreshAll() = refreshAll(expectedGeneration = null)
+
+    private suspend fun refreshAll(expectedGeneration: Long?) {
         refreshCurrentProfile()
+        // B-17: 刷新期间会话代次变化（启停/切换）则中止，迟到结果不发布到新会话。
+        if (expectedGeneration != null && _runtimeSnapshot.value.generation != expectedGeneration) {
+            return
+        }
         refreshProxyGroups(force = true)
+        if (expectedGeneration != null && _runtimeSnapshot.value.generation != expectedGeneration) {
+            return
+        }
         if (_runtimeSnapshot.value.phase == RuntimePhase.Running) {
             traffic.queryTrafficNow(notify = false)
             traffic.queryTrafficTotal(notify = false)
@@ -747,18 +929,33 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
         }
 
         safeRun("ProxyFacade", "Stop runtime control") { runtimeControl.stop(owner) }
-            .onFailure {
-                // Publish what is actually true now: still running only if the owner
-                // is still active, otherwise idle with the stop error attached.
+            .onFailure { error ->
+                // B-14: stop 失败不恢复旧 Running 快照（LocalTun 的 TUN fd 已关、旧 generation 倒退）。
+                // owner 仍在发 Failed 并保留错误，owner 已消失发 idle+错误；代次一律前进。
+                stopTrafficPolling()
                 if (detectActiveOwner() != RuntimeOwner.None) {
-                    publishRuntimeSnapshot(previousSnapshot)
+                    publishRuntimeSnapshot(
+                        previousSnapshot.copy(
+                            owner = owner,
+                            phase = RuntimePhase.Failed,
+                            targetMode = targetMode.toRuntimeTargetMode(),
+                            profileReady = false,
+                            groupsReady = false,
+                            trafficReady = false,
+                            lastError = error.message ?: "stop failed",
+                            generation = nextGeneration(),
+                        )
+                    )
                 } else {
                     publishRuntimeSnapshot(
-                        RuntimeStateMapper.idleSnapshot(targetMode, generation = generation)
-                            .copy(lastError = it.message)
+                        RuntimeStateMapper.idleSnapshot(
+                            targetMode,
+                            generation = nextGeneration(),
+                            lastError = error.message,
+                        )
                     )
                 }
-                throw it
+                throw error
             }
         if (owner == RuntimeOwner.RootTun) {
             rootTunManager.stopRootTunBootstrap()
@@ -807,7 +1004,12 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
 
         if (owner == RuntimeOwner.None) {
             clearRuntimeState(resetGroups = false)
-            publishRuntimeSnapshot(RuntimeStateMapper.idleSnapshot(configuredMode))
+            publishRuntimeSnapshot(
+                RuntimeStateMapper.idleSnapshot(
+                    configuredMode,
+                    generation = generationForOwnerChange(RuntimeOwner.None),
+                )
+            )
             if (shouldBootstrapRootTun) {
                 scheduleRootTunBootstrap()
             } else {
@@ -831,6 +1033,7 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
                 rootStatus = rootStatus,
                 localPhase = localRuntimePhaseForOwner(owner),
                 localStartedAt = localRuntimeStartedAtForOwner(owner),
+                generation = generationForOwnerChange(owner),
             )
         )
         if (_runtimeSnapshot.value.phase.running) {
@@ -895,51 +1098,138 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
         refreshAllSafely()
     }
 
+    private fun scheduleDelayedReconcile() {
+        scope.launch {
+            delay(1_500L)
+            if (!isShutdown.get()) {
+                reconcileRuntimeState()
+            }
+        }
+    }
+
+    // B-16: stopped 事件不带代次，持 operationMutex 并核实 owner 真实状态后才清，
+    // 快速停→启时旧事件不得打停新会话；状态未反映时延迟 reconcile 兜底。
     private suspend fun handleRuntimeStopped(reason: String?) {
         if (isRemoteControllerActive()) {
             applyRemoteControllerState()
             return
         }
-        val configuredMode = networkSettingsStorage.runMode.value
-        val generation = nextGeneration()
-        rootTunManager.stopRootTunBootstrap()
-
-        if (!rootTunManager.isRootSessionActive()) {
-            rootTunManager.markIdle(reason)
-        }
-
-        clearRuntimeState(resetGroups = false)
-        publishRuntimeSnapshot(
-            RuntimeStateMapper.idleSnapshot(
-                configuredMode = configuredMode,
-                generation = generation,
-                lastError = reason,
+        val before = _runtimeSnapshot.value
+        if (before.owner == RuntimeOwner.None || before.phase == RuntimePhase.Idle) return
+        // root 先活查（锁外，避免 binder 探测拖住启停），锁内再核实。
+        val liveRootStatus =
+            if (before.owner == RuntimeOwner.RootTun) {
+                rootTunManager.queryLiveRootTunStatus()
+            } else {
+                null
+            }
+        operationMutex.withLock {
+            val snapshot = _runtimeSnapshot.value
+            if (
+                snapshot.owner == RuntimeOwner.None ||
+                    snapshot.phase == RuntimePhase.Idle ||
+                    snapshot.phase == RuntimePhase.Failed
+            ) {
+                return@withLock
+            }
+            if (liveRootStatus != null && snapshot.owner == RuntimeOwner.RootTun) {
+                rootTunManager.applyRootTunStatus(liveRootStatus)
+                if (liveRootStatus.state.isActive || liveRootStatus.runtimeReady) {
+                    Timber.w("Ignoring ClashStopped: root runtime still active")
+                    scheduleDelayedReconcile()
+                    return@withLock
+                }
+            }
+            val detected = detectActiveOwner()
+            if (detected == snapshot.owner) {
+                Timber.w("Ignoring stale ClashStopped: owner $detected still active")
+                scheduleDelayedReconcile()
+                return@withLock
+            }
+            if (detected != RuntimeOwner.None) {
+                Timber.w(
+                    "Ignoring ClashStopped for ${snapshot.owner}: active owner is $detected"
+                )
+                scheduleDelayedReconcile()
+                return@withLock
+            }
+            if (
+                snapshot.phase == RuntimePhase.Starting ||
+                    snapshot.phase == RuntimePhase.Stopping
+            ) {
+                // 启停进行中，状态由操作本身发布；延迟 reconcile 核实最终态。
+                scheduleDelayedReconcile()
+                return@withLock
+            }
+            val configuredMode = networkSettingsStorage.runMode.value
+            val generation = nextGeneration()
+            rootTunManager.stopRootTunBootstrap()
+            if (!rootTunManager.isRootSessionActive()) {
+                rootTunManager.markIdle(reason)
+            }
+            clearRuntimeState(resetGroups = false)
+            publishRuntimeSnapshot(
+                RuntimeStateMapper.idleSnapshot(
+                    configuredMode = configuredMode,
+                    generation = generation,
+                    lastError = reason,
+                )
             )
-        )
-        stopTrafficPolling()
-        scope.launch { refreshPreviewStateSafely() }
+            stopTrafficPolling()
+            scope.launch { refreshPreviewStateSafely() }
+        }
     }
 
-    private fun handleRuntimeFailure(error: String?) {
+    // B-36: reload 失败也会广播 RootRuntimeFailed；先核实 root 是否仍 Running，
+    // 仍在跑则不打 idle、不停轮询/bootstrap，只记录错误。
+    private suspend fun handleRuntimeFailure(error: String?) {
         if (isRemoteControllerActive()) {
             applyRemoteControllerState()
             return
         }
-        val generation = nextGeneration()
-        rootTunManager.stopRootTunBootstrap()
-        if (!rootTunManager.isRootSessionActive()) {
-            rootTunManager.markIdle(error)
+        val before = _runtimeSnapshot.value
+        if (before.owner != RuntimeOwner.RootTun) {
+            Timber.w("Ignoring root runtime failure for owner ${before.owner}: $error")
+            return
         }
-        clearRuntimeState(resetGroups = false)
-        publishRuntimeSnapshot(
-            RuntimeStateMapper.idleSnapshot(
-                configuredMode = networkSettingsStorage.runMode.value,
-                generation = generation,
-                lastError = error ?: "root runtime failed",
+        val liveRootStatus = rootTunManager.queryLiveRootTunStatus()
+        operationMutex.withLock {
+            val snapshot = _runtimeSnapshot.value
+            if (snapshot.owner != RuntimeOwner.RootTun) {
+                return@withLock
+            }
+            rootTunManager.applyRootTunStatus(liveRootStatus)
+            if (liveRootStatus.state.isActive || liveRootStatus.runtimeReady) {
+                Timber.w("Root runtime failure reported but root still active: $error")
+                updateRuntimeSnapshot { current ->
+                    if (current.owner == RuntimeOwner.RootTun) {
+                        current.copy(lastError = error ?: current.lastError)
+                    } else {
+                        current
+                    }
+                }
+                if (snapshot.phase == RuntimePhase.Running) {
+                    startTrafficPolling()
+                }
+                scheduleDelayedReconcile()
+                return@withLock
+            }
+            val generation = nextGeneration()
+            rootTunManager.stopRootTunBootstrap()
+            if (!rootTunManager.isRootSessionActive()) {
+                rootTunManager.markIdle(error)
+            }
+            clearRuntimeState(resetGroups = false)
+            publishRuntimeSnapshot(
+                RuntimeStateMapper.idleSnapshot(
+                    configuredMode = networkSettingsStorage.runMode.value,
+                    generation = generation,
+                    lastError = error ?: "root runtime failed",
+                )
             )
-        )
-        stopTrafficPolling()
-        scope.launch { refreshPreviewStateSafely() }
+            stopTrafficPolling()
+            scope.launch { refreshPreviewStateSafely() }
+        }
     }
 
     private suspend fun refreshAllSafely() {
@@ -947,13 +1237,41 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
         if (snapshot.phase != RuntimePhase.Running && snapshot.owner != RuntimeOwner.RemoteController) {
             return
         }
+        val capturedGeneration = snapshot.generation
+        val capturedOwner = snapshot.owner
         safeRun("ProxyFacade", "Refresh all runtime data") {
-            withTimeoutOrNull(10_000L) { refreshAll() } ?: Timber.w("refreshAll timed out after 10s")
-        }.onFailure { error ->
-                if (snapshot.owner == RuntimeOwner.RemoteController) {
-                    markRemoteControllerLost(error)
+            val completed =
+                withTimeoutOrNull(10_000L) {
+                    refreshAll(expectedGeneration = capturedGeneration)
+                    true
+                } ?: false
+            if (!completed) {
+                Timber.w("refreshAll timed out after 10s")
+                // B-17: 超时后遗弃的底层查询可能迟到发布；若会话已变，清掉 ready 标记，
+                // 且 update*Ready 的 CAS/running 守卫保证迟到发布不复活已停状态。
+                updateRuntimeSnapshot { current ->
+                    if (
+                        current.generation != capturedGeneration &&
+                            current.phase != RuntimePhase.Running
+                    ) {
+                        current.copy(groupsReady = false, trafficReady = false)
+                    } else {
+                        current
+                    }
                 }
-                Timber.d(error, "Refresh runtime data skipped") }
+            }
+        }.onFailure { error ->
+            // B-17: 按当前快照（且代次未变）判 remote 丢失，不用刷新前捕获的旧快照。
+            val current = _runtimeSnapshot.value
+            if (
+                capturedOwner == RuntimeOwner.RemoteController &&
+                    current.owner == RuntimeOwner.RemoteController &&
+                    current.generation == capturedGeneration
+            ) {
+                markRemoteControllerLost(error)
+            }
+            Timber.d(error, "Refresh runtime data skipped")
+        }
     }
 
     private suspend fun refreshPreviewStateSafely() {
@@ -998,41 +1316,44 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
         return requests.values.maxByOrNull { it.ordinal } ?: ProxySyncPriority.OFF
     }
 
+    // B-19: 在 collect 协程内串行执行重启（不再 launch 排队抢锁），保证最后优先级胜出；
+    // FAST→OFF 连发时 OFF 必为最终态。
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private fun restartProxyGroupSyncLoop(priority: ProxySyncPriority) {
-        scope.launch {
-            proxyGroupSyncMutex.withLock {
-                if (activeProxyGroupSyncPriority == priority && proxyGroupSyncJob?.isActive == true) {
-                    return@withLock
-                }
-                activeProxyGroupSyncPriority = priority
-                proxyGroupSyncJob?.cancel()
-                proxyGroupSyncJob = null
-                if (priority == ProxySyncPriority.OFF) {
-                    return@withLock
-                }
-                val timerSpec = when (priority) {
-                    ProxySyncPriority.FAST -> PollingTimerSpecs.RuntimeProxyGroupSyncFast
-                    ProxySyncPriority.SLOW -> PollingTimerSpecs.RuntimeProxyGroupSyncSlow
-                    ProxySyncPriority.OFF -> return@withLock
-                }
-                val (bgInterval, screenOffInterval) = when (priority) {
-                    ProxySyncPriority.FAST -> PollingTimerSpecs.ProxyGroupSync.FAST_BACKGROUND_MS to PollingTimerSpecs.ProxyGroupSync.FAST_SCREEN_OFF_MS
-                    ProxySyncPriority.SLOW -> PollingTimerSpecs.ProxyGroupSync.SLOW_BACKGROUND_MS to PollingTimerSpecs.ProxyGroupSync.SLOW_SCREEN_OFF_MS
-                    ProxySyncPriority.OFF -> return@withLock
-                }
-                proxyGroupSyncJob = scope.launch {
-                    PollingTimers.ticks(timerSpec)
-                        .throttleByScene(
-                            screenOn = screenOn,
-                            appForeground = AppForegroundState.foreground,
-                            backgroundIntervalMs = bgInterval,
-                            screenOffIntervalMs = screenOffInterval,
-                        )
-                        .collect {
+    private suspend fun restartProxyGroupSyncLoop(priority: ProxySyncPriority) {
+        proxyGroupSyncMutex.withLock {
+            if (isShutdown.get()) {
+                return@withLock
+            }
+            if (activeProxyGroupSyncPriority == priority && proxyGroupSyncJob?.isActive == true) {
+                return@withLock
+            }
+            activeProxyGroupSyncPriority = priority
+            proxyGroupSyncJob?.cancel()
+            proxyGroupSyncJob = null
+            if (priority == ProxySyncPriority.OFF) {
+                return@withLock
+            }
+            val timerSpec = when (priority) {
+                ProxySyncPriority.FAST -> PollingTimerSpecs.RuntimeProxyGroupSyncFast
+                ProxySyncPriority.SLOW -> PollingTimerSpecs.RuntimeProxyGroupSyncSlow
+                ProxySyncPriority.OFF -> return@withLock
+            }
+            val (bgInterval, screenOffInterval) = when (priority) {
+                ProxySyncPriority.FAST -> PollingTimerSpecs.ProxyGroupSync.FAST_BACKGROUND_MS to PollingTimerSpecs.ProxyGroupSync.FAST_SCREEN_OFF_MS
+                ProxySyncPriority.SLOW -> PollingTimerSpecs.ProxyGroupSync.SLOW_BACKGROUND_MS to PollingTimerSpecs.ProxyGroupSync.SLOW_SCREEN_OFF_MS
+                ProxySyncPriority.OFF -> return@withLock
+            }
+            proxyGroupSyncJob = scope.launch {
+                PollingTimers.ticks(timerSpec)
+                    .throttleByScene(
+                        screenOn = screenOn,
+                        appForeground = AppForegroundState.foreground,
+                        backgroundIntervalMs = bgInterval,
+                        screenOffIntervalMs = screenOffInterval,
+                    )
+                    .collect {
                         refreshRuntimeProxyGroupsSafely()
                     }
-                }
             }
         }
     }
@@ -1049,7 +1370,8 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
         }
         safeRun("ProxyFacade", "Sync runtime proxy groups") { refreshProxyGroupsTryLock() }
             .onFailure { error ->
-                if (snapshot.owner == RuntimeOwner.RemoteController) {
+                // B-17: 失败时按当前快照判 remote，不用同步前捕获的旧快照。
+                if (_runtimeSnapshot.value.owner == RuntimeOwner.RemoteController) {
                     markRemoteControllerLost(error)
                 }
                 Timber.d(error, "Runtime proxy group sync skipped")
@@ -1069,20 +1391,31 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
     }
 
     private fun scheduleRootTunBootstrap() {
+        val scheduledGeneration = _runtimeSnapshot.value.generation
         rootTunManager.scheduleRootTunBootstrap(
             scope = scope,
             snapshotProvider = { _runtimeSnapshot.value },
             onStatusResolved = { status, snapshot ->
-                val configuredMode = networkSettingsStorage.runMode.value
-                publishRuntimeSnapshot(
-                    ProxyRuntimeOwnership.activeSnapshot(
-                        owner = RuntimeOwner.RootTun,
-                        configuredMode = configuredMode,
-                        rootStatus = status,
-                        localPhase = localRuntimePhaseForOwner(RuntimeOwner.RootTun),
-                        localStartedAt = localRuntimeStartedAtForOwner(RuntimeOwner.RootTun),
+                val current = _runtimeSnapshot.value
+                // B-15/B-16: 调度后会话已变（停/切）且当前不是 RootTun 时，迟到 bootstrap 不发布。
+                if (
+                    current.generation != scheduledGeneration &&
+                        current.owner != RuntimeOwner.RootTun
+                ) {
+                    Timber.w("Ignoring stale root bootstrap result")
+                } else {
+                    val configuredMode = networkSettingsStorage.runMode.value
+                    publishRuntimeSnapshot(
+                        ProxyRuntimeOwnership.activeSnapshot(
+                            owner = RuntimeOwner.RootTun,
+                            configuredMode = configuredMode,
+                            rootStatus = status,
+                            localPhase = localRuntimePhaseForOwner(RuntimeOwner.RootTun),
+                            localStartedAt = localRuntimeStartedAtForOwner(RuntimeOwner.RootTun),
+                            generation = generationForOwnerChange(RuntimeOwner.RootTun),
+                        )
                     )
-                )
+                }
             },
             onStartTrafficPolling = { startTrafficPolling() },
             onRefreshAll = { refreshAllSafely() },
@@ -1097,19 +1430,25 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
         }
     }
 
+    // B-15: ready 标记一律 CAS update{} 基于当前快照变换，迟到回调不复活已停状态。
     private fun updateProfileReady(profile: Profile?) {
-        val snapshot = _runtimeSnapshot.value
-        publishRuntimeSnapshot(
-            snapshot.copy(
+        updateRuntimeSnapshot { current ->
+            current.copy(
                 profileReady = profile != null,
-                profileUuid = profile?.uuid?.toString() ?: snapshot.profileUuid,
-                profileName = profile?.name ?: snapshot.profileName,
+                profileUuid = profile?.uuid?.toString() ?: current.profileUuid,
+                profileName = profile?.name ?: current.profileName,
             )
-        )
+        }
     }
 
     private fun updateGroupsReady(ready: Boolean) {
-        publishRuntimeSnapshot(_runtimeSnapshot.value.copy(groupsReady = ready))
+        updateRuntimeSnapshot { current ->
+            if (current.owner == RuntimeOwner.None && ready) {
+                current
+            } else {
+                current.copy(groupsReady = ready)
+            }
+        }
     }
 
     private fun handleProxyGroupsPublished(groups: List<ProxyGroupInfo>) {
@@ -1118,14 +1457,47 @@ class ProxyFacade(private val context: Context, private val networkSettingsStora
     }
 
     private fun updateTrafficReady() {
-        if (!_runtimeSnapshot.value.trafficReady) {
-            publishRuntimeSnapshot(_runtimeSnapshot.value.copy(trafficReady = true))
+        updateRuntimeSnapshot { current ->
+            if (current.phase == RuntimePhase.Running && !current.trafficReady) {
+                current.copy(trafficReady = true)
+            } else {
+                current
+            }
         }
     }
 
     private fun publishRuntimeSnapshot(snapshot: RuntimeSnapshot) {
-        val normalized = snapshot.copy(running = snapshot.phase.running)
-        _runtimeSnapshot.value = normalized
+        _runtimeSnapshot.update { current ->
+            when {
+                // B-15: 代次更旧的迟到发布直接丢弃；generation 单调不回退、不回 0。
+                snapshot.generation != 0L && snapshot.generation < current.generation -> current
+                else ->
+                    snapshot.copy(
+                        running = snapshot.phase.running,
+                        generation = maxOf(snapshot.generation, current.generation),
+                    )
+            }
+        }
+    }
+
+    private fun updateRuntimeSnapshot(transform: (RuntimeSnapshot) -> RuntimeSnapshot) {
+        _runtimeSnapshot.update { current ->
+            val next = transform(current)
+            next.copy(
+                running = next.phase.running,
+                generation = maxOf(next.generation, current.generation),
+            )
+        }
+    }
+
+    /** 同 owner 延续会话保持代次，owner 变化才推进代次（B-15）。 */
+    private fun generationForOwnerChange(owner: RuntimeOwner): Long {
+        val current = _runtimeSnapshot.value
+        return if (current.owner == owner && current.generation != 0L) {
+            current.generation
+        } else {
+            nextGeneration()
+        }
     }
 
     private suspend fun refreshRootCurrentProfile(status: RootTunStatus) {

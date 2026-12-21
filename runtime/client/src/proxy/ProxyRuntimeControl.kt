@@ -52,8 +52,10 @@ internal class ProxyRuntimeControl(
                 }
             }
 
-            RuntimeOwner.RemoteController,
-            RuntimeOwner.None -> Unit
+            // B-13: Remote/None 不是可启动的本地运行时，不假报成功。
+            RuntimeOwner.RemoteController ->
+                error("RemoteController cannot be started via ProxyRuntimeControl")
+            RuntimeOwner.None -> error("No runtime owner to start")
         }
     }
 
