@@ -31,6 +31,12 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -48,12 +54,9 @@ object EnvironmentProbe {
     fun resolveHostIp(host: String): String? {
         val target = host.trim().trim('[', ']')
         if (target.isEmpty()) return null
-        return runCatching {
-                val addresses = InetAddress.getAllByName(target)
-                val ipv4 = addresses.firstOrNull { it.hostAddress?.contains(':') == false }
-                (ipv4 ?: addresses.firstOrNull())?.hostAddress
-            }
-            .getOrNull()
+        val addresses = resolveWithTimeout(target) ?: return null
+        val ipv4 = addresses.firstOrNull { it.hostAddress?.contains(':') == false }
+        return (ipv4 ?: addresses.firstOrNull())?.hostAddress
     }
 
     /**
@@ -113,7 +116,7 @@ object EnvironmentProbe {
                 val host = echoHost.toByteArray(Charsets.US_ASCII)
                 val request =
                     byteArrayOf(0x05, 0x01, 0x00, 0x03, host.size.toByte()) + host +
-                        byteArrayOf(0x00, 0x50)
+                        byteArrayOf(0x01, 0xBB.toByte())
                 out.write(request)
                 out.flush()
                 val header = ByteArray(4)
@@ -131,14 +134,32 @@ object EnvironmentProbe {
                         else -> return null
                     }
                 if (readFully(input, ByteArray(boundLength + 2)) != boundLength + 2) return null
-                out.write(
-                    "GET / HTTP/1.0\r\nHost: $echoHost\r\nConnection: close\r\n\r\n"
-                        .toByteArray(Charsets.US_ASCII),
-                )
-                out.flush()
-                val body = BufferedReader(InputStreamReader(input, Charsets.US_ASCII)).readText()
-                val ip = body.substringAfter("\r\n\r\n", "").trim()
-                ip.takeIf { it.isNotEmpty() && it.length <= 45 && it.none(Char::isWhitespace) }
+                // TB-C10：echo 请求走 TLS（443）并校验证书主机名，明文 HTTP 可被
+                // 被测节点劫持伪造出口 IP 骗过隔离守卫。
+                val ssl =
+                    (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                        .createSocket(socket, echoHost, 443, true) as SSLSocket
+                ssl.use {
+                    ssl.soTimeout = TIMEOUT_MS
+                    ssl.sslParameters =
+                        ssl.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                    ssl.startHandshake()
+                    val sslOut = ssl.getOutputStream()
+                    sslOut.write(
+                        "GET / HTTP/1.0\r\nHost: $echoHost\r\nConnection: close\r\n\r\n"
+                            .toByteArray(Charsets.US_ASCII),
+                    )
+                    sslOut.flush()
+                    val response =
+                        BufferedReader(InputStreamReader(ssl.getInputStream(), Charsets.US_ASCII))
+                            .readText()
+                    val statusLine = response.substringBefore("\r\n", "")
+                    if (!statusLine.startsWith("HTTP/") || !statusLine.contains(" 200")) {
+                        return null
+                    }
+                    val ip = response.substringAfter("\r\n\r\n", "").trim()
+                    ip.takeIf { isIpLiteral(it) }
+                }
             }
         } catch (error: Exception) {
             null
@@ -156,7 +177,7 @@ object EnvironmentProbe {
             runCatching { File(filesDir, "appbind_probe_auth.txt").readText().trim() }
                 .getOrNull()
                 .orEmpty()
-        val parts = text.split(":")
+        val parts = text.split(":", limit = 2)
         return if (parts.size == 2 && parts.all { it.isNotEmpty() }) {
             parts[0] to parts[1]
         } else {
@@ -201,11 +222,8 @@ object EnvironmentProbe {
         stunPort: Int,
     ): Pair<String?, String> {
         val ipv4 =
-            try {
-                InetAddress.getAllByName(host).firstOrNull { it.address.size == 4 }
-            } catch (error: Exception) {
-                null
-            } ?: return null to "解析失败"
+            resolveWithTimeout(host)?.firstOrNull { it.address.size == 4 }
+                ?: return null to "解析失败"
         val hostIp = ipv4.hostAddress ?: return null to "解析失败"
         return try {
             udp.soTimeout = TIMEOUT_MS
@@ -240,14 +258,15 @@ object EnvironmentProbe {
             associate.first.use {
                 DatagramSocket().use { udp ->
                     udp.soTimeout = TIMEOUT_MS
-                    val query = buildDnsQuery("api.ipify.org")
+                    val (queryId, query) = buildDnsQuery("api.ipify.org")
                     val packet = socksUdpPacketIp("8.8.8.8", 53, query)
                     udp.send(DatagramPacket(packet, packet.size, relay))
                     val buffer = ByteArray(2048)
                     val received = DatagramPacket(buffer, buffer.size)
                     udp.receive(received)
                     val payload = socksUdpPayload(received.data, received.length) ?: return false
-                    if (payload.size < 12) return false
+                    // TB-F2：验事务 ID、QR=1、问题段与查询一致，防伪造/串话应答。
+                    if (!isValidDnsResponse(payload, queryId, "api.ipify.org")) return false
                     val rcode = payload[3].toInt() and 0x0F
                     val answers =
                         ((payload[6].toInt() and 0xFF) shl 8) or (payload[7].toInt() and 0xFF)
@@ -265,6 +284,11 @@ object EnvironmentProbe {
         password: String,
     ): Pair<Socket, InetSocketAddress>? {
         val socket = Socket()
+        // TB-E5：所有失败出口先关 socket，旧实现 return null 泄漏连接。
+        fun fail(): Pair<Socket, InetSocketAddress>? {
+            runCatching { socket.close() }
+            return null
+        }
         try {
             socket.connect(InetSocketAddress("127.0.0.1", port), TIMEOUT_MS)
             socket.soTimeout = TIMEOUT_MS
@@ -274,9 +298,9 @@ object EnvironmentProbe {
             out.write(if (useAuth) byteArrayOf(0x05, 0x01, 0x02) else byteArrayOf(0x05, 0x01, 0x00))
             out.flush()
             val greeting = ByteArray(2)
-            if (readFully(input, greeting) != 2 || greeting[0] != 0x05.toByte()) return null
+            if (readFully(input, greeting) != 2 || greeting[0] != 0x05.toByte()) return fail()
             if (useAuth) {
-                if (greeting[1] != 0x02.toByte()) return null
+                if (greeting[1] != 0x02.toByte()) return fail()
                 val user = username.toByteArray(Charsets.US_ASCII)
                 val pass = password.toByteArray(Charsets.US_ASCII)
                 out.write(
@@ -290,45 +314,45 @@ object EnvironmentProbe {
                         authReply[0] != 0x01.toByte() ||
                         authReply[1] != 0x00.toByte()
                 ) {
-                    return null
+                    return fail()
                 }
             }
             // UDP ASSOCIATE，绑定地址给 0.0.0.0:0。
             out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             out.flush()
             val header = ByteArray(4)
-            if (readFully(input, header) != 4) return null
-            if (header[0] != 0x05.toByte() || header[1] != 0x00.toByte()) return null
+            if (readFully(input, header) != 4) return fail()
+            if (header[0] != 0x05.toByte() || header[1] != 0x00.toByte()) return fail()
             val relayHost: String =
                 when (header[3].toInt()) {
                     0x01 -> {
                         val addr = ByteArray(4)
-                        if (readFully(input, addr) != 4) return null
-                        InetAddress.getByAddress(addr).hostAddress ?: return null
+                        if (readFully(input, addr) != 4) return fail()
+                        InetAddress.getByAddress(addr).hostAddress ?: return fail()
                     }
                     0x03 -> {
                         val lenByte = ByteArray(1)
-                        if (readFully(input, lenByte) != 1) return null
+                        if (readFully(input, lenByte) != 1) return fail()
                         val addr = ByteArray(lenByte[0].toInt() and 0xFF)
-                        if (readFully(input, addr) != addr.size) return null
+                        if (readFully(input, addr) != addr.size) return fail()
                         String(addr, Charsets.US_ASCII)
                     }
                     0x04 -> {
                         val addr = ByteArray(16)
-                        if (readFully(input, addr) != 16) return null
-                        InetAddress.getByAddress(addr).hostAddress ?: return null
+                        if (readFully(input, addr) != 16) return fail()
+                        InetAddress.getByAddress(addr).hostAddress ?: return fail()
                     }
-                    else -> return null
+                    else -> return fail()
                 }
             val portBytes = ByteArray(2)
-            if (readFully(input, portBytes) != 2) return null
+            if (readFully(input, portBytes) != 2) return fail()
             val relayPort =
                 ((portBytes[0].toInt() and 0xFF) shl 8) or (portBytes[1].toInt() and 0xFF)
             val host = if (relayHost == "0.0.0.0" || relayHost == "::") "127.0.0.1" else relayHost
             return socket to InetSocketAddress(host, relayPort)
         } catch (error: Exception) {
             runCatching { socket.close() }
-            return null
+            return fail()
         }
     }
 
@@ -401,7 +425,7 @@ object EnvironmentProbe {
         return mapped
     }
 
-    private fun buildDnsQuery(host: String): ByteArray {
+    private fun buildDnsQuery(host: String): Pair<Int, ByteArray> {
         val id = java.security.SecureRandom().nextInt(0x10000)
         val header =
             byteArrayOf(
@@ -423,13 +447,11 @@ object EnvironmentProbe {
             val bytes = label.toByteArray(Charsets.US_ASCII)
             qname += byteArrayOf(bytes.size.toByte()) + bytes
         }
-        return header + qname + byteArrayOf(0x00, 0x00, 0x01, 0x00, 0x01)
+        return id to (header + qname + byteArrayOf(0x00, 0x00, 0x01, 0x00, 0x01))
     }
 
     private val STUN_ENDPOINTS =
         listOf(
-            "216.167.106.4" to 40000,
-            "216.167.106.4" to 3478,
             "stun.l.google.com" to 19302,
             "stun.cloudflare.com" to 3478,
             "stun1.l.google.com" to 19302,
@@ -449,13 +471,79 @@ object EnvironmentProbe {
 
     private val ECHO_HOSTS = listOf("api.ipify.org", "icanhazip.com", "ifconfig.me")
 
+    /** TB-E2：getAllByName 无超时参数，放守护线程里限时等，解析器黑洞不永久卡住。 */
+    private fun resolveWithTimeout(host: String): Array<InetAddress>? {
+        val executor =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "env-probe-dns").apply { isDaemon = true }
+            }
+        return try {
+            executor.submit<Array<InetAddress>> { InetAddress.getAllByName(host) }
+                .get(TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+        } catch (error: TimeoutException) {
+            null
+        } catch (error: Exception) {
+            null
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    /** 严格 IP 字面量校验（不触发 DNS）：IPv4 四段 0-255 或可解析的 IPv6 字面量。 */
+    internal fun isIpLiteral(value: String): Boolean {
+        val v = value.trim()
+        if (v.isEmpty() || v.length > 45) return false
+        if (v.contains(':')) {
+            if (!v.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+                return false
+            }
+            return runCatching { InetAddress.getByName(v).hostAddress != null }.getOrDefault(false)
+        }
+        val parts = v.split(".")
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all(Char::isDigit) &&
+                (part == "0" || !part.startsWith("0")) && part.toInt() in 0..255
+        }
+    }
+
+    /** TB-F2：DNS 应答校验——ID 匹配、QR=1、QDCOUNT=1、问题段域名/QTYPE/QCLASS 与查询一致。 */
+    private fun isValidDnsResponse(payload: ByteArray, queryId: Int, host: String): Boolean {
+        if (payload.size < 12) return false
+        val id = ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+        if (id != queryId) return false
+        if (payload[2].toInt() and 0x80 == 0) return false // QR 必须为应答
+        val qdCount = ((payload[4].toInt() and 0xFF) shl 8) or (payload[5].toInt() and 0xFF)
+        if (qdCount != 1) return false
+        var offset = 12
+        val labels = mutableListOf<String>()
+        while (true) {
+            if (offset >= payload.size) return false
+            val len = payload[offset].toInt() and 0xFF
+            if (len == 0) {
+                offset++
+                break
+            }
+            if (len and 0xC0 != 0 || offset + 1 + len > payload.size) return false
+            labels += String(payload, offset + 1, len, Charsets.US_ASCII)
+            offset += 1 + len
+        }
+        if (!labels.joinToString(".").equals(host, ignoreCase = true)) return false
+        if (offset + 4 > payload.size) return false
+        val qType = ((payload[offset].toInt() and 0xFF) shl 8) or (payload[offset + 1].toInt() and 0xFF)
+        val qClass =
+            ((payload[offset + 2].toInt() and 0xFF) shl 8) or (payload[offset + 3].toInt() and 0xFF)
+        return qType == 1 && qClass == 1
+    }
+
     /** ASN (e.g. `AS7018`) owning [ip]; empty string when the lookup fails or has no answer. */
     fun lookupAsn(ip: String): String {
         val target = ip.trim()
-        if (target.isEmpty()) return ""
+        if (!isIpLiteral(target)) return ""
+        val encoded = URLEncoder.encode(target, Charsets.UTF_8.name())
         return runCatching {
                 val connection =
-                    (URL("https://ipapi.co/$target/json/").openConnection() as HttpURLConnection)
+                    (URL("https://ipapi.co/$encoded/json/").openConnection() as HttpURLConnection)
                         .apply {
                             connectTimeout = 5_000
                             readTimeout = 5_000

@@ -136,6 +136,7 @@ fun RouteContent(route: Route, navigator: Navigator, mainPage: Int = 0) {
         Route.OpenSourceLicenses -> OpenSourceLicensesScreen(navigator, librariesResId = R.raw.aboutlibraries)
         Route.Override -> OverrideScreen(navigator)
         Route.OverrideConfigPreview -> OverrideConfigPreviewRoute(navigator)
+        is Route.OverrideEditor -> OverrideConfigPreviewRoute(navigator, configId = route.configId)
         Route.Providers -> ProvidersScreen(navigator)
         Route.ProviderFilePreview -> ProviderFilePreviewRoute(navigator)
         Route.CustomRouting -> CustomRoutingRoute(navigator)
@@ -186,8 +187,8 @@ class AppNavigationComponent(
     private val mainPageState = mutableIntStateOf(0)
     private var boundMainRoute: Route.Main? = null
     val navigator = Navigator(mutableStateListOf<Any>(Route.AppStart))
-    // 横竖屏切换时暂存待迁移到 detailNavigator 的二级路由
-    var pendingDetailRoute by mutableStateOf<Route?>(null)
+    // 横竖屏切换时暂存待迁移到 detailNavigator 的二级路由（整栈，保层级）
+    var pendingDetailRoutes by mutableStateOf<List<Route>>(emptyList())
     internal val childStack =
         componentContext.childStack(
             source = navigator.navigation,
@@ -226,8 +227,8 @@ internal class RouteChild(
                 is Route.Main, is Route.AppStart -> MainScreen(
                     navigator = navigator,
                     initialPage = if (route is Route.Main) navigationComponent.mainPage else 0,
-                    pendingDetailRoute = navigationComponent.pendingDetailRoute,
-                    onConsumePendingDetailRoute = { navigationComponent.pendingDetailRoute = null },
+                    pendingDetailRoutes = navigationComponent.pendingDetailRoutes,
+                    onConsumePendingDetailRoute = { navigationComponent.pendingDetailRoutes = emptyList() },
                 )
                 else -> RouteContent(route, navigator, navigationComponent.mainPage)
             }
@@ -261,12 +262,19 @@ fun AppNavContainer(component: AppNavigationComponent) {
     val windowLayoutMode = rememberWindowLayoutMode()
     LaunchedEffect(windowLayoutMode) {
         if (windowLayoutMode.usesSplitShell && navigator.backStack.size > 1) {
-            val topRoute = navigator.backStack.lastOrNull()
-            if (topRoute is Route && topRoute !is Route.AppStart && topRoute !is Route.Main) {
-                component.pendingDetailRoute = topRoute
+            // 整栈迁移（不只栈顶），详情栏里返回能逐级退回。
+            val secondaryRoutes =
+                navigator.backStack.filterIsInstance<Route>().filter {
+                    it !is Route.AppStart && it !is Route.Main
+                }
+            if (secondaryRoutes.isNotEmpty()) {
+                component.pendingDetailRoutes = secondaryRoutes
                 // 弹出所有二级路由，使 MainScreen 回到栈顶
                 repeat(navigator.backStack.size - 1) { navigator.pop() }
             }
+        } else if (!windowLayoutMode.usesSplitShell) {
+            // 未被消费就转回单栏的待迁移路由直接作废，避免下次进双栏拿旧路由覆盖详情。
+            component.pendingDetailRoutes = emptyList()
         }
     }
 

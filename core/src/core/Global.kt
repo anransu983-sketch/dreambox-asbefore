@@ -25,8 +25,8 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import java.io.File
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Global application-level [CoroutineScope].
@@ -36,7 +36,27 @@ import java.io.File
  * **Do not** launch long-running or blocking I/O operations on this scope — use [Dispatchers.IO] or [Dispatchers.Default] explicitly for those workloads.
  */
 object Global : CoroutineScope {
-    override val coroutineContext = Dispatchers.Main.immediate + SupervisorJob()
+    private val jobLock = Any()
+
+    @Volatile
+    private var job = SupervisorJob()
+
+    /**
+     * Recreated after [destroy]: a cancelled [SupervisorJob] can never be
+     * reused, so resolving the context per access (instead of capturing one
+     * job forever) keeps `Global.launch {}` working after a destroy/init
+     * cycle instead of silently cancelling every coroutine.
+     */
+    override val coroutineContext: CoroutineContext
+        get() = Dispatchers.Main.immediate + currentJob()
+
+    private fun currentJob(): SupervisorJob {
+        val current = job
+        if (current.isActive) return current
+        return synchronized(jobLock) {
+            if (job.isActive) job else SupervisorJob().also { job = it }
+        }
+    }
 
     val application: Context
         get() = _application ?: throw IllegalStateException("Global.init() must be called before accessing application context")
@@ -45,12 +65,17 @@ object Global : CoroutineScope {
     private var _application: Context? = null
 
     fun init(application: Context) {
+        // Ensure a live job even when the context was already set (e.g.
+        // destroy() ran between two init() calls).
+        currentJob()
         if (_application != null) return
         _application = application.applicationContext ?: application
     }
 
     fun destroy() {
-        cancel()
+        synchronized(jobLock) {
+            job.cancel()
+        }
     }
 }
 

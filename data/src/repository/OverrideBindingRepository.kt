@@ -34,6 +34,16 @@ import kotlinx.coroutines.withContext
 class OverrideBindingRepository(private val configStore: OverrideConfigStore, private val bindingProvider: ProfileBindingProvider) : ProfileBindingReader {
     override fun getAllBindingsFlow(): Flow<List<ProfileBinding>> = bindingProvider.getAllBindingsFlow()
 
+    /**
+     * C-05: call after backup restore replaces the `overrides/`
+     * directory on disk. Reloads the metadata index, profile bindings
+     * and override config list from the restored files; without it the
+     * pre-restore in-memory caches would be written back over the
+     * restored data on the next mutation.
+     */
+    suspend fun reloadFromDiskAfterExternalChange() =
+        configStore.reloadFromDiskAfterExternalChange()
+
     suspend fun resolveIds(profileId: String): List<String> { val binding = bindingProvider.getBinding(profileId); return resolveBindingIds(binding) }
 
     suspend fun resolveSpecs(overrideIds: List<String>): List<OverrideSpec> = resolveOrderedSpecs(overrideIds)
@@ -51,8 +61,12 @@ class OverrideBindingRepository(private val configStore: OverrideConfigStore, pr
     suspend fun bindOverride(profileId: String, overrideId: String, index: Int? = null) { bindingProvider.addOverride(profileId, overrideId, index) }
 
     suspend fun setOverrides(profileId: String, overrideIds: List<String>) {
-        val binding = bindingProvider.getBinding(profileId)
-        if (binding != null) { bindingProvider.setBinding(binding.setOverrides(overrideIds)) } else { bindingProvider.setBinding(ProfileBinding.withOverrides(profileId, overrideIds)) }
+        // ED-13: atomic read-modify-write inside the store lock instead of
+        // getBinding()+setBinding() on a possibly stale snapshot.
+        bindingProvider.updateBinding(profileId) { binding ->
+            binding?.setOverrides(overrideIds)
+                ?: ProfileBinding.withOverrides(profileId, overrideIds)
+        }
     }
 
     suspend fun clearBinding(profileId: String) { bindingProvider.removeBinding(profileId) }

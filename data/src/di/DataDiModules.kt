@@ -104,6 +104,7 @@ val dataBackupModule: Module = module {
             serviceState = get(),
             profileStore = get(),
             subStoreBackupSupport = get(),
+            overrideBindingRepository = get(),
             archiveManager = get(),
         )
     }

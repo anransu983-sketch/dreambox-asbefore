@@ -23,9 +23,11 @@ package com.suanran.dreambox.core.model.proxy
 
 import android.os.Parcel
 import android.os.Parcelable
-import com.suanran.dreambox.core.util.serialization.createListFromParcelSlice
+import com.suanran.dreambox.core.util.serialization.SliceListResult
+import com.suanran.dreambox.core.util.serialization.createListFromParcelSliceWithStatus
 import com.suanran.dreambox.core.util.serialization.writeToParcelSlice
 import kotlinx.serialization.Serializable
+import timber.log.Timber
 
 @Serializable
 data class ProxyGroup(
@@ -37,12 +39,35 @@ data class ProxyGroup(
     val hidden: Boolean = false,
     val fixed: String = "",
 ) : Parcelable {
-    class SliceProxyList(proxies: List<Proxy>) : List<Proxy> by proxies, Parcelable {
-        constructor(parcel: Parcel) : this(Proxy.createListFromParcelSlice(parcel, 0, 50))
+    /**
+     * Member list transferred in Binder slices. When the peer dies mid-transfer
+     * the list is a prefix of the real members: [isTruncated] (and a log line)
+     * makes that observable instead of silently presenting a partial group;
+     * [expectedCount] is how many members the peer originally announced.
+     */
+    class SliceProxyList private constructor(
+        proxies: List<Proxy>,
+        val expectedCount: Int,
+        val isTruncated: Boolean,
+    ) : List<Proxy> by proxies, Parcelable {
+        constructor(proxies: List<Proxy>) : this(proxies, proxies.size, false)
+
+        private constructor(result: SliceListResult<Proxy>) :
+            this(result.items, result.expectedCount, result.isTruncated)
+
+        constructor(parcel: Parcel) :
+            this(Proxy.createListFromParcelSliceWithStatus(parcel, 0, 50))
 
         override fun describeContents(): Int = 0
 
         override fun writeToParcel(dest: Parcel, flags: Int) {
+            if (isTruncated) {
+                Timber.tag("ProxyGroup").w(
+                    "Re-parcelling truncated member list: %d/%d members",
+                    size,
+                    expectedCount,
+                )
+            }
             writeToParcelSlice(dest, flags)
         }
 
@@ -88,4 +113,8 @@ val ProxyGroup.isSelectable: Boolean
     get() = type.isManuallySelectable
 
 val ProxyGroup.isProxyGroup: Boolean
-    get() = type in Proxy.Type.groupTypes || now.isNotBlank() || proxies.isNotEmpty()
+    get() = Proxy.Type.isGroupType(type) || now.isNotBlank() || proxies.isNotEmpty()
+
+/** True when [ProxyGroup.proxies] arrived truncated (peer died mid-transfer). */
+val ProxyGroup.isMemberListTruncated: Boolean
+    get() = (proxies as? ProxyGroup.SliceProxyList)?.isTruncated == true

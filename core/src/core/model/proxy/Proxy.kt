@@ -32,7 +32,7 @@ data class Proxy(
     val subtitle: String,
     val type: String,
     val delay: Int,
-    val isGroup: Boolean = type in Type.groupTypes,
+    val isGroup: Boolean = Type.isGroupType(type),
 ) : Parcelable {
     @Suppress("unused")
     object Type {
@@ -72,8 +72,40 @@ data class Proxy(
         const val PassRule = "PassRule"
         const val Unknown = "Unknown"
 
-        val groupTypes = setOf(Relay, Selector, Fallback, URLTest, LoadBalance, Smart)
-        val manuallySelectable = setOf(Selector, URLTest, Fallback)
+        /**
+         * Canonical group types plus the spellings mihomo YAML / inspect paths
+         * actually emit (`select`, `url-test`, `load-balance`, all-lowercase).
+         * Aliases live in the sets themselves so existing `type in groupTypes`
+         * checks across the app recognise those forms too; [canonicalGroupType]
+         * maps any of them back to the canonical constant. Only group spellings
+         * are aliased — node types (direct/reject/ss/…) never match.
+         */
+        val groupTypes = setOf(
+            Relay, Selector, Fallback, URLTest, LoadBalance, Smart,
+            "relay", "select", "selector", "fallback",
+            "url-test", "urltest", "load-balance", "loadbalance", "smart",
+        )
+        val manuallySelectable = setOf(
+            Selector, URLTest, Fallback,
+            "select", "selector", "url-test", "urltest", "fallback",
+        )
+
+        /** Canonical group type for [type] in any known spelling, or null if not a group. */
+        fun canonicalGroupType(type: String): String? =
+            when (type.trim().lowercase().replace("-", "").replace("_", "").replace(" ", "")) {
+                "relay" -> Relay
+                "select", "selector" -> Selector
+                "fallback" -> Fallback
+                "urltest" -> URLTest
+                "loadbalance" -> LoadBalance
+                "smart" -> Smart
+                else -> null
+            }
+
+        fun isGroupType(type: String): Boolean = canonicalGroupType(type) != null
+
+        fun isManuallySelectableType(type: String): Boolean =
+            canonicalGroupType(type) in setOf(Selector, URLTest, Fallback)
     }
 
     override fun writeToParcel(parcel: Parcel, flags: Int) {
@@ -102,7 +134,7 @@ data class Proxy(
 }
 
 val Proxy.isProxyGroup: Boolean
-    get() = isGroup || type in Proxy.Type.groupTypes
+    get() = isGroup || Proxy.Type.isGroupType(type)
 
 internal val String.isManuallySelectable: Boolean
-    get() = this in Proxy.Type.manuallySelectable
+    get() = Proxy.Type.isManuallySelectableType(this)

@@ -88,6 +88,8 @@ class FeatureStore(externalMmkv: MMKV) : MMKVPreference(externalMmkv = externalM
         mmkv.decodeInt("asset_version_" + assetPath, -1)
 
     fun clearAll() {
-        mmkv.edit().clear().apply()
+        mmkv.clearAll()
+        // C-26: refresh live Preference StateFlows so the UI does not keep pre-clear values.
+        MMKVPreferenceRegistry.refreshStore(mmkv)
     }
 }

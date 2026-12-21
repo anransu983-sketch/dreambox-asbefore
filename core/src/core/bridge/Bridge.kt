@@ -31,14 +31,78 @@ import com.suanran.dreambox.core.util.NativeLibraryLoader
 import com.suanran.dreambox.core.util.path.runtimeHomeDir
 import kotlinx.coroutines.CompletableDeferred
 import java.io.File
+import timber.log.Timber
 
 @Keep
 object Bridge {
     /**
-     * Triggers native library loading and JNI initialization on the calling thread.
-     * Call this from a background thread during app startup so the main thread is never blocked by the synchronous [init] block.
+     * C-02：原生初始化不再放在 object init 里。旧实现同步加载 .so/读包信息/nativeInit，
+     * 任一步失败（Global 未 init、.so 加载瞬时失败等）都抛 ExceptionInInitializerError，
+     * 此后本进程再触碰 Bridge 恒 NoClassDefFoundError，补调 Global.init() 也救不回，
+     * 只能杀进程。改为显式惰性初始化：失败记录原因并可重试，类本身永不毒化；
+     * 调用方经 [preload]/[ensureInitialized] 拿到成败、经 [initError] 拿到原因，
+     * 或用 [requireReady] 在调 native 前得到带 cause 的明确异常。
      */
-    fun preload() { /* accessing this object triggers init */ }
+    @Volatile
+    private var ready = false
+
+    @Volatile
+    private var lastInitError: Throwable? = null
+
+    private val initLock = Any()
+
+    /** codePath fd 只 detach 一次，重试初始化不重复泄漏 fd（仅在 initLock 内访问）。 */
+    private var codePathFdDetached = false
+
+    val isReady: Boolean
+        get() = ready
+
+    /** 最近一次初始化失败的原因；成功后为 null。 */
+    fun initError(): Throwable? = lastInitError
+
+    /**
+     * Triggers native library loading and JNI initialization on the calling thread.
+     * Call this from a background thread during app startup so the main thread is never blocked.
+     * Returns false (instead of throwing) when initialization failed; see [initError].
+     * A later call retries, so a transient failure does not poison the process.
+     */
+    fun preload(): Boolean = ensureInitialized()
+
+    /** 初始化（已就绪直接返回 true）；失败捕获一切 Throwable 记录原因并返回 false，可重试。 */
+    fun ensureInitialized(): Boolean {
+        if (ready) return true
+        synchronized(initLock) {
+            if (ready) return true
+            return try {
+                initializeNative()
+                ready = true
+                lastInitError = null
+                true
+            } catch (error: Throwable) {
+                // UnsatisfiedLinkError（.so 缺失/架构不符）、IllegalStateException
+                // （Global 未 init）、NameNotFoundException、IOException 等一律降级为
+                // 明确错误状态，绝不让 object 初始化失败毒化整个进程。
+                lastInitError = error
+                Timber.e(error, "Bridge native initialization failed; will retry on next call")
+                false
+            }
+        }
+    }
+
+    /**
+     * 调 native 方法前的门：确保已初始化并返回 this 以便链式调用
+     * （`Bridge.requireReady().nativeX(...)`）。失败抛带原始 cause 的
+     * IllegalStateException，调用方能拿到确切原因而非 NoClassDefFoundError。
+     */
+    fun requireReady(): Bridge {
+        if (!ensureInitialized()) {
+            throw IllegalStateException(
+                "Bridge native library failed to initialize: ${lastInitError?.message}",
+                lastInitError,
+            )
+        }
+        return this
+    }
 
     external fun nativeCompile(requestJson: String): String
 
@@ -207,13 +271,16 @@ object Bridge {
 
     private external fun nativeInit(home: String, versionName: String, sdkVersion: Int, kernelGitVersion: String)
 
-    init {
+    private fun initializeNative() {
         val ctx = Global.application
 
         NativeLibraryLoader.loadCoreLibraries(ctx)
 
-        ParcelFileDescriptor.open(File(ctx.packageCodePath), ParcelFileDescriptor.MODE_READ_ONLY)
-            .detachFd()
+        if (!codePathFdDetached) {
+            ParcelFileDescriptor.open(File(ctx.packageCodePath), ParcelFileDescriptor.MODE_READ_ONLY)
+                .detachFd()
+            codePathFdDetached = true
+        }
 
         val home = ctx.runtimeHomeDir.apply { mkdirs() }.absolutePath
         val versionName =

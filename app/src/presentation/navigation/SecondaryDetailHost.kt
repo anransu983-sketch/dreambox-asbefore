@@ -11,6 +11,7 @@
 
 package com.suanran.dreambox.presentation.navigation
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -40,6 +41,14 @@ fun SecondaryDetailHost(navigator: Navigator, placeholderContent: (@Composable (
         }
     }
     val stack by childStack.subscribeAsState()
+    // 详情栈自己的系统返回：多级时逐级 pop；单级非占位页时退回占位页；
+    // 占位页本身不拦截，交给主界面（切回首页/退出）。
+    val detailTop = navigator.backStack.lastOrNull()
+    BackHandler(enabled = navigator.backStack.size > 1 || (detailTop != null && detailTop !is Route.About)) {
+        if (!navigator.pop()) {
+            navigator.replaceAll(listOf(Route.About))
+        }
+    }
     val animation: StackAnimation<Any, DetailRouteChild> = remember { flyStackAnimation() }
     Children(
         stack = stack,

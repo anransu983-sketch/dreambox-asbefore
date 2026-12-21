@@ -40,6 +40,8 @@ dependencies {
     implementation(libs.snakeyaml.engine)
     implementation(libs.androidx.annotation.jvm)
     implementation(libs.timber)
+    // D-42: AutoStartSessionGate persists the manual-pause marker in MMKV.
+    implementation(libs.mmkv)
     implementation(libs.xz)
     implementation(libs.ktor.client.core)
     implementation(libs.ktor.client.okhttp)

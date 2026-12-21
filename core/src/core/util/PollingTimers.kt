@@ -50,8 +50,18 @@ object AppForegroundState {
     private val resumedCount = AtomicInteger(0)
     private val _foreground = MutableStateFlow(false)
     val foreground: StateFlow<Boolean> = _foreground.asStateFlow()
-    fun onActivityResumed() { if (resumedCount.incrementAndGet() == 1) _foreground.value = true }
-    fun onActivityPaused() { if (resumedCount.decrementAndGet() == 0) _foreground.value = false }
+
+    fun onActivityResumed() {
+        if (resumedCount.incrementAndGet() > 0) _foreground.value = true
+    }
+
+    fun onActivityPaused() {
+        // Clamp at zero: unpaired pause callbacks must not drive the count
+        // negative, which would pin foreground=false until enough extra
+        // resumes happened to compensate.
+        val remaining = resumedCount.updateAndGet { count -> maxOf(0, count - 1) }
+        if (remaining == 0) _foreground.value = false
+    }
 }
 
 data class PollingTimerSpec(
@@ -135,22 +145,33 @@ object PollingTimers {
     fun ticks(spec: PollingTimerSpec): Flow<Long> {
         val key = TimerKey(spec.intervalMillis, spec.initialDelayMillis)
         return tickerCache.computeIfAbsent(key) {
-            flow {
-                    if (spec.initialDelayMillis > 0L) {
-                        delay(spec.initialDelayMillis)
+            // Holder so onCompletion can remove only THIS ticker's cache entry.
+            // An unconditional remove(key) races with a fresh ticker cached
+            // under the same key after rapid unsubscribe/resubscribe: the old
+            // ticker completing would evict the new one, and the next ticks()
+            // call would spawn a duplicate ticker alongside it.
+            val self = arrayOfNulls<SharedFlow<Long>>(1)
+            val ticker =
+                flow {
+                        if (spec.initialDelayMillis > 0L) {
+                            delay(spec.initialDelayMillis)
+                        }
+                        while (currentCoroutineContext().isActive) {
+                            emit(SystemClock.elapsedRealtime())
+                            delay(spec.intervalMillis)
+                        }
                     }
-                    while (currentCoroutineContext().isActive) {
-                        emit(SystemClock.elapsedRealtime())
-                        delay(spec.intervalMillis)
+                    .onCompletion {
+                        self[0]?.let { tickerCache.remove(key, it) }
                     }
-                }
-                .onCompletion { tickerCache.remove(key) }
-                .shareIn(
-                    scope = schedulerScope,
-                    started =
-                        SharingStarted.WhileSubscribed(stopTimeoutMillis = STOP_TIMEOUT_MILLIS),
-                    replay = 0,
-                )
+                    .shareIn(
+                        scope = schedulerScope,
+                        started =
+                            SharingStarted.WhileSubscribed(stopTimeoutMillis = STOP_TIMEOUT_MILLIS),
+                        replay = 0,
+                    )
+            self[0] = ticker
+            ticker
         }
     }
 
@@ -173,7 +194,8 @@ fun Flow<Long>.throttleWhenScreenOff(screenOn: StateFlow<Boolean>): Flow<Long> =
  * 按前台/灭屏场景节流上游 tick。
  *
  * - 亮屏 + 前台：原速透传上游
- * - 亮屏 + 后台：以 [backgroundIntervalMs] 自建定时器
+ * - 亮屏 + 后台：以 [backgroundIntervalMs] 自建定时器；<= 0 时完全挂起（与灭屏 0 同义，
+ *   避免 delay(<=0) 立即返回形成 emit 忙循环）
  * - 灭屏：[screenOffIntervalMs] > 0 时以该间隔降频；= 0 时完全挂起（省电首选）
  *
  * 灭屏挂起时不会持有上游 ticks 订阅，共享 ticker 可在 WhileSubscribed 超时后真正停下。
@@ -193,12 +215,18 @@ fun Flow<Long>.throttleByScene(screenOn: StateFlow<Boolean>, appForeground: Stat
                 }.collect { emit(it) }
             }
         }
-        !isForeground -> flow {
-            while (currentCoroutineContext().isActive) {
-                emit(SystemClock.elapsedRealtime())
-                delay(backgroundIntervalMs)
+        !isForeground -> {
+            if (backgroundIntervalMs <= 0L) {
+                awaitCancellation()
+            } else {
+                flow {
+                    while (currentCoroutineContext().isActive) {
+                        emit(SystemClock.elapsedRealtime())
+                        delay(backgroundIntervalMs)
+                    }
+                }.collect { emit(it) }
             }
-        }.collect { emit(it) }
+        }
         else -> this@throttleByScene.collect { emit(it) }
     }
 }

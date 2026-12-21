@@ -135,10 +135,83 @@ interface SubStoreNavigationHandler {
     val openUrlEvents: SharedFlow<String>
 }
 
+/**
+ * 恢复前检查结果（只检查不恢复）。[sensitiveItems]/[warnings] 为可直接展示的
+ * 清单文案，不含任何密钥原文。
+ */
+data class BackupRestoreInspection(
+    /** true=口令加密包；false=旧明文 zip。 */
+    val encrypted: Boolean,
+    val appId: String,
+    val appVersion: String,
+    val createdAt: Long,
+    /** 恢复会落地的敏感项清单（供 UI 逐项展示确认），不含任何密钥原文。 */
+    val sensitiveItems: List<String>,
+    /** 非阻断警告，如旧明文包、恢复后 WebDAV http 地址将被拒绝。 */
+    val warnings: List<String>,
+) {
+    /** 有敏感项或明文包时，恢复前必须经用户确认。 */
+    val requiresConfirmation: Boolean
+        get() = sensitiveItems.isNotEmpty() || !encrypted
+}
+
+/** 加密包未提供口令。UI 应弹口令框后带口令重试。 */
+class BackupPasswordRequiredException :
+    IllegalStateException("该备份已加密，请输入备份口令后重试")
+
+/** 口令错误或加密包被篡改/损坏（不区分以免给猜测口令提供 oracle）。 */
+class BackupPasswordException :
+    IllegalStateException("备份口令错误，或备份文件已损坏")
+
+/**
+ * 恢复含敏感项/明文警告且尚未确认。UI 应展示 [inspection] 清单，
+ * 用户确认后以 confirmSensitiveItems/acknowledgePlaintextBackup=true 重开输入流重试。
+ */
+class BackupRestoreConfirmationRequiredException(
+    val inspection: BackupRestoreInspection,
+) : IllegalStateException(
+    buildString {
+        append("恢复前需要确认：")
+        if (!inspection.encrypted) append("这是旧明文备份（无加密、无完整性校验）；")
+        if (inspection.sensitiveItems.isNotEmpty()) {
+            append("将恢复敏感项：")
+            append(inspection.sensitiveItems.joinToString("、"))
+        }
+    }
+)
+
 /** Contract for backup export/restore operations. */
 interface BackupDataSource {
+    /** 旧明文导出（兼容存量入口）；新入口应走 [exportEncryptedBackup]。 */
     suspend fun exportBackup(output: OutputStream)
+
+    /** 口令加密导出。口令至少 8 位，丢失不可恢复；调用方负责用后清零 [password]。 */
+    suspend fun exportEncryptedBackup(output: OutputStream, password: CharArray)
+
+    /**
+     * 只检查不恢复，消费 [input]；UI 展示清单后需重新打开输入流调用恢复重载。
+     * 加密包需传 [password]，否则抛 [BackupPasswordRequiredException]；
+     * 口令错误抛 [BackupPasswordException]。
+     */
+    suspend fun inspectBackup(
+        input: InputStream,
+        password: CharArray? = null,
+    ): BackupRestoreInspection
+
+    /**
+     * 旧签名恢复：不带口令、不带确认。加密包抛 [BackupPasswordRequiredException]；
+     * 含敏感项或为旧明文包时抛 [BackupRestoreConfirmationRequiredException]。
+     */
     suspend fun restoreBackup(input: InputStream)
+
+    /** 带口令与确认标志的恢复；确认语义见 [BackupRestoreConfirmationRequiredException]。 */
+    suspend fun restoreBackup(
+        input: InputStream,
+        password: CharArray?,
+        confirmSensitiveItems: Boolean,
+        acknowledgePlaintextBackup: Boolean,
+    )
+
     fun defaultBackupFileName(now: Long = System.currentTimeMillis()): String
 }
 

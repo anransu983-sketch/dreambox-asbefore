@@ -3,26 +3,28 @@ package com.suanran.dreambox.core.util
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
 
 object ProxyChainResolver {
-    /** Walks the proxy-group hierarchy from [startNodeName] and returns the resolved chain path. */
+    /**
+     * Walks the proxy-group hierarchy from [startNodeName] and returns the
+     * resolved chain path. Names are matched exactly — group/member names may
+     * legitimately carry leading/trailing spaces, so nothing is trimmed.
+     * Iterative (with a visited set against cycles) so arbitrarily deep group
+     * chains cannot overflow the stack. Duplicate group names resolve to the
+     * first group with that name, as before.
+     */
     fun buildChainPath(startNodeName: String, groups: List<ProxyGroupInfo>): List<String> {
+        if (startNodeName.isEmpty()) return emptyList()
+        val byName = HashMap<String, ProxyGroupInfo>(groups.size)
+        for (group in groups) byName.putIfAbsent(group.name, group)
         val path = mutableListOf<String>()
-        buildChainPathRecursive(startNodeName, groups, mutableSetOf(), path)
-        return path
-    }
-
-    private fun buildChainPathRecursive(
-        proxyName: String,
-        groups: List<ProxyGroupInfo>,
-        visited: MutableSet<String>,
-        path: MutableList<String>,
-    ) {
-        if (proxyName in visited) return
-        visited.add(proxyName)
-        path.add(proxyName)
-        val asGroup = groups.find { it.name == proxyName }
-        if (asGroup != null && asGroup.now.isNotBlank()) {
-            buildChainPathRecursive(asGroup.now.trim(), groups, visited, path)
+        val visited = mutableSetOf<String>()
+        var current: String? = startNodeName
+        while (true) {
+            val name = current?.takeIf { it.isNotEmpty() } ?: break
+            if (!visited.add(name)) break
+            path.add(name)
+            current = byName[name]?.now
         }
+        return path
     }
 
     /** Reverses a resolved chain for display (leaf-first → root-first by default). */

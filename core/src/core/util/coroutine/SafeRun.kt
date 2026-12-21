@@ -40,7 +40,7 @@ inline fun <T> safeRun(
     Result.success(block())
 } catch (error: Exception) {
     if (error is CancellationException) throw error
-    Timber.tag(tag).w(error, operation)
+    Timber.tag(tag).w(error, "%s", operation)
     Result.failure(error)
 }
 
@@ -57,7 +57,7 @@ inline fun <T> safeRunOrNull(
     block()
 } catch (error: Exception) {
     if (error is CancellationException) throw error
-    Timber.tag(tag).w(error, operation)
+    Timber.tag(tag).w(error, "%s", operation)
     null
 }
 
@@ -75,7 +75,7 @@ inline fun <T> safeRunOr(
     block()
 } catch (error: Exception) {
     if (error is CancellationException) throw error
-    Timber.tag(tag).w(error, operation)
+    Timber.tag(tag).w(error, "%s", operation)
     default
 }
 
@@ -94,6 +94,6 @@ inline fun safeRunSilent(
         block()
     } catch (error: Exception) {
         if (error is CancellationException) throw error
-        Timber.tag(tag).d(error, operation)
+        Timber.tag(tag).d(error, "%s", operation)
     }
 }

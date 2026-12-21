@@ -23,16 +23,21 @@ package com.suanran.dreambox.core.kernel
 
 import android.content.Context
 import android.os.Build
+import android.os.Process
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsChannel
-import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.isSuccess
-import io.ktor.utils.io.jvm.javaio.copyTo
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readAvailable
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.zip.ZipFile
@@ -83,6 +88,11 @@ object KernelManager {
     private const val CORE_METADATA_SUFFIX = ".json"
     private const val ACTIVE_FILE = "active-kernel"
     private const val MAX_PLUGIN_BYTES = 128L * 1024 * 1024
+    private const val MAX_INDEX_BYTES = 4L * 1024 * 1024
+    private const val MAX_EXPANDED_BYTES = 512L * 1024 * 1024
+    private const val MIN_EXPANDED_LIMIT_BYTES = 128L * 1024 * 1024
+    private const val DOWNLOAD_DEADLINE_MS = 15L * 60 * 1000
+    private const val INDEX_DEADLINE_MS = 60L * 1000
     private const val CUSTOM_PLUGIN_FORMAT = "kernel-plugin-v1"
     private const val CERTIFIED_WORKFLOW = ".github/workflows/build-kernels.yml"
     const val CAPABILITY_EBPF = "ebpf"
@@ -90,8 +100,23 @@ object KernelManager {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val installMutex = Mutex()
+
+    /**
+     * Guards the on-disk kernel state (`.so` + metadata pair and the active
+     * marker) within this process: [activate] and the install swap take it,
+     * as do the readers, so nobody observes a half-swapped pair. Installs
+     * additionally serialise on [installMutex] for the download/expand phase.
+     */
+    private val stateLock = Any()
     private val client: HttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        HttpClient(OkHttp) { expectSuccess = false }
+        HttpClient(OkHttp) {
+            expectSuccess = false
+            install(HttpTimeout) {
+                connectTimeoutMillis = 15_000
+                socketTimeoutMillis = 30_000
+                requestTimeoutMillis = 60_000
+            }
+        }
     }
 
     /** 返回 ABI 特定的清单 URL (例如 `kernel-index-x86_64.json`)。 */
@@ -102,14 +127,26 @@ object KernelManager {
 
     private val DEFAULT_ABI = "arm64-v8a"
 
+    /**
+     * ABI of *this process*. The downloaded `.so` is `System.load`ed into the
+     * app process, so it must match the process ABI — on a multi-ABI device
+     * merely being in [Build.SUPPORTED_ABIS] is not enough (a 32-bit APK on a
+     * 64-bit device still needs an armeabi-v7a kernel, and vice versa).
+     */
     private fun currentAbi(): String {
-        val primary = Build.SUPPORTED_ABIS.firstOrNull() ?: return DEFAULT_ABI
+        val candidates =
+            if (Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS
+        val primary = candidates.firstOrNull()
+            ?: Build.SUPPORTED_ABIS.firstOrNull()
+            ?: return DEFAULT_ABI
         return when {
             primary.startsWith("arm64") -> "arm64-v8a"
             primary.startsWith("armeabi") -> "armeabi-v7a"
             primary == "x86_64" -> "x86_64"
             primary == "x86" -> "x86"
-            else -> DEFAULT_ABI
+            // Unknown ABI: return it verbatim so index/kernel validation fails
+            // loudly instead of silently fetching an arm64 kernel that cannot load.
+            else -> primary
         }
     }
 
@@ -163,34 +200,55 @@ object KernelManager {
 
     suspend fun fetchIndex(context: Context, url: String = indexUrlForAbi(currentAbi()), forceNetwork: Boolean = false,): Index = withContext(Dispatchers.IO) {
         require(url.startsWith("https://")) { "Kernel index must use HTTPS" }
-        // 如果缓存索引仍然有效且未被强制更新，则返回该缓存索引。
+        // Cache is keyed by URL (+ ABI): a custom index URL must never be
+        // answered with the cached default index, or vice versa.
         if (!forceNetwork) {
-            readCachedIndex(context)?.let { return@withContext it }
+            readCachedIndex(context, url)?.let { return@withContext it }
         }
         val response = client.get(url)
         check(response.status.isSuccess()) { "Kernel index request failed: ${response.status}" }
-        val index = json.decodeFromString<Index>(response.bodyAsText())
+        response.headers[HttpHeaders.ContentLength]?.toLongOrNull()?.let { length ->
+            check(length in 1..MAX_INDEX_BYTES) { "Kernel index size is invalid" }
+        }
+        val body = ByteArrayOutputStream()
+        copyChannelLimited(
+            response.bodyAsChannel(), body, MAX_INDEX_BYTES, INDEX_DEADLINE_MS, "Kernel index",
+        )
+        check(body.size() > 0) { "Kernel index is empty" }
+        val index = json.decodeFromString<Index>(body.toString(StandardCharsets.UTF_8.name()))
         validateIndex(index)
-        writeCachedIndex(context, index)
+        writeCachedIndex(context, url, index)
         index
     }
 
-    private const val INDEX_CACHE_FILE = "kernel-index-cache.json"
     private const val INDEX_CACHE_TTL_MS = 60 * 60 * 1000L // 1小时
 
-    private fun readCachedIndex(context: Context): Index? = runCatching {
-        val file = File(context.filesDir, INDEX_CACHE_FILE)
+    private fun indexCacheFile(context: Context, url: String): File =
+        File(
+            context.filesDir,
+            "kernel-index-cache-${sha256("$url\n${currentAbi()}").take(16)}.json",
+        )
+
+    private fun readCachedIndex(context: Context, url: String): Index? = runCatching {
+        val file = indexCacheFile(context, url)
         if (!file.isFile) return null
+        if (file.length() !in 1..MAX_INDEX_BYTES) return null
         if (System.currentTimeMillis() - file.lastModified() > INDEX_CACHE_TTL_MS) return null
         val index = json.decodeFromString<Index>(file.readText())
         validateIndex(index)
         index
     }.getOrNull()
 
-    private fun writeCachedIndex(context: Context, index: Index) {
+    private fun writeCachedIndex(context: Context, url: String, index: Index) {
         runCatching {
-            val file = File(context.filesDir, INDEX_CACHE_FILE)
-            file.writeText(json.encodeToString(index))
+            val file = indexCacheFile(context, url)
+            val pending = File(file.parentFile, "${file.name}.pending-${System.nanoTime()}")
+            try {
+                pending.writeText(json.encodeToString(index))
+                check(pending.renameTo(file)) { "Unable to write kernel index cache" }
+            } finally {
+                pending.delete()
+            }
         }
     }
 
@@ -212,10 +270,14 @@ object KernelManager {
     suspend fun installPlugin(context: Context, source: InputStream): Kernel = installMutex.withLock {
         withContext(Dispatchers.IO) {
             val plugin = File(context.cacheDir, "kernel-plugin-${System.nanoTime()}.zip")
-            source.use { input ->
-                plugin.outputStream().buffered().use { output -> input.copyTo(output) }
-            }
             try {
+                // Enforce the cap while streaming: an oversized source is
+                // aborted at the limit instead of filling the cache first.
+                source.use { input ->
+                    plugin.outputStream().buffered().use { output ->
+                        copyLimited(input, output, MAX_PLUGIN_BYTES, "Kernel plugin")
+                    }
+                }
                 check(plugin.length() in 1..MAX_PLUGIN_BYTES) { "Invalid kernel plugin size" }
                 installPluginFile(context, plugin)
             } finally {
@@ -229,13 +291,22 @@ object KernelManager {
             require(url.startsWith("https://")) { "Kernel plugin must use HTTPS" }
             val plugin = File(context.cacheDir, "kernel-plugin-${System.nanoTime()}.zip")
             try {
-                val response = client.get(url)
+                val response = client.get(url) {
+                    timeout {
+                        requestTimeoutMillis = DOWNLOAD_DEADLINE_MS
+                        socketTimeoutMillis = 60_000
+                    }
+                }
                 check(response.status.isSuccess()) { "Kernel plugin request failed: ${response.status}" }
                 response.headers[HttpHeaders.ContentLength]?.toLongOrNull()?.let { length ->
                     check(length in 1..MAX_PLUGIN_BYTES) { "Invalid kernel plugin size" }
                 }
-                plugin.outputStream().buffered()
-                    .use { output -> response.bodyAsChannel().copyTo(output) }
+                plugin.outputStream().buffered().use { output ->
+                    copyChannelLimited(
+                        response.bodyAsChannel(), output,
+                        MAX_PLUGIN_BYTES, DOWNLOAD_DEADLINE_MS, "Kernel plugin",
+                    )
+                }
                 check(plugin.length() in 1..MAX_PLUGIN_BYTES) { "Invalid kernel plugin size" }
                 installPluginFile(context, plugin)
             } finally {
@@ -248,9 +319,16 @@ object KernelManager {
         ZipFile(plugin).use { zip ->
             val names = zip.entries().asSequence().map { it.name }.toSet()
             check("kernel-index.json" in names) { "Kernel plugin index is missing" }
+            val indexEntry = zip.getEntry("kernel-index.json")
+            check(indexEntry.size == -1L || indexEntry.size in 1..MAX_INDEX_BYTES) {
+                "Kernel plugin index size is invalid"
+            }
+            val indexBytes = ByteArrayOutputStream()
+            zip.getInputStream(indexEntry).use { input ->
+                copyLimited(input, indexBytes, MAX_INDEX_BYTES, "Kernel plugin index")
+            }
             val index = json.decodeFromString<Index>(
-                zip.getInputStream(zip.getEntry("kernel-index.json")).bufferedReader()
-                    .use { it.readText() },
+                indexBytes.toString(StandardCharsets.UTF_8.name()),
             )
             validateCustomIndex(index)
             check(names == setOf("kernel-index.json", index.kernels.single().asset)) {
@@ -261,8 +339,12 @@ object KernelManager {
             val archive =
                 File(libraryDirectory(context), "$CORE_FILE_PREFIX${kernel.id}.so.xz.download")
             try {
+                // Cap extraction at the declared size while streaming, so a
+                // zip bomb entry is aborted instead of expanded in full.
                 zip.getInputStream(zip.getEntry(kernel.asset)).use { input ->
-                    archive.outputStream().buffered().use { output -> input.copyTo(output) }
+                    archive.outputStream().buffered().use { output ->
+                        copyLimited(input, output, kernel.sizeBytes, "Kernel plugin archive")
+                    }
                 }
                 check(archive.length() == kernel.sizeBytes) { "Kernel plugin archive size mismatch" }
                 installArchive(context, kernel, archive)
@@ -279,18 +361,30 @@ object KernelManager {
         val directory = libraryDirectory(context).apply { mkdirs() }
         val expanded = File(directory, "$CORE_FILE_PREFIX${kernel.id}.so.expanded")
         val target = libraryFile(context, kernel.id)
+        var pendingMetadata: File? = null
         try {
+            // Bound XZ expansion (absolute cap + ratio cap) while streaming:
+            // a small archive must not expand to fill the disk.
+            val expandedLimit = (archive.length() * 16)
+                .coerceIn(MIN_EXPANDED_LIMIT_BYTES, MAX_EXPANDED_BYTES)
             XZInputStream(archive.inputStream().buffered()).use { input ->
-                expanded.outputStream().buffered().use { output -> input.copyTo(output) }
+                expanded.outputStream().buffered().use { output ->
+                    copyLimited(input, output, expandedLimit, "Expanded kernel")
+                }
             }
             check(expanded.length() > 0L) { "Kernel archive is empty" }
-            check(isValidCore(expanded, kernel.abi)) { "Downloaded file is not a valid Android core" }
-            val pendingMetadata = writeInstalledKernelPending(context, kernel)
-            replace(target, expanded)
+            check(isValidCore(expanded, currentAbi())) { "Downloaded file is not a valid Android core" }
+            val pending = writeInstalledKernelPending(context, kernel)
+            pendingMetadata = pending
             val metadata = metadataFile(context, kernel.id)
-            check(pendingMetadata.renameTo(metadata)) { "Unable to install kernel metadata" }
+            // Swap .so + metadata as one pair under the state lock; on any
+            // failure the previous pair is restored (see installPair).
+            synchronized(stateLock) {
+                installPair(target, expanded, metadata, pending)
+            }
         } finally {
             expanded.delete()
+            pendingMetadata?.delete()
         }
         return target
     }
@@ -298,34 +392,47 @@ object KernelManager {
     fun libraryFile(context: Context, id: String): File =
         File(libraryDirectory(context), "$CORE_FILE_PREFIX$id.so")
 
-    fun activeKernelId(context: Context): String =
+    fun activeKernelId(context: Context): String = synchronized(stateLock) {
         runCatching {
             File(libraryDirectory(context), ACTIVE_FILE).takeIf(File::isFile)?.readText()?.trim()
         }
             .getOrNull()
             ?.takeIf { it == BUNDLED_ALPHA_ID || (isKernelId(it) && isInstalled(context, it)) }
             ?: BUNDLED_ALPHA_ID
+    }
 
     fun activate(context: Context, id: String) {
-        require(id == BUNDLED_ALPHA_ID || isKernelId(id)) { "Invalid kernel id" }
-        if (id != BUNDLED_ALPHA_ID) {
-            check(libraryFile(context, id).isFile) { "Kernel is not downloaded" }
+        // Same lock as the install swap: activation can neither observe nor
+        // point at a half-installed kernel, and concurrent activations use
+        // unique pending files instead of clobbering one shared name.
+        synchronized(stateLock) {
+            require(id == BUNDLED_ALPHA_ID || isKernelId(id)) { "Invalid kernel id" }
+            if (id != BUNDLED_ALPHA_ID) {
+                check(libraryFile(context, id).isFile) { "Kernel is not downloaded" }
+            }
+            val directory = libraryDirectory(context).apply { mkdirs() }
+            val marker = File(directory, ACTIVE_FILE)
+            val pending = File(directory, "$ACTIVE_FILE.pending-${System.nanoTime()}")
+            try {
+                pending.writeText(id)
+                check(pending.renameTo(marker)) { "Unable to select active kernel" }
+            } finally {
+                pending.delete()
+            }
         }
-        val directory = libraryDirectory(context).apply { mkdirs() }
-        val marker = File(directory, ACTIVE_FILE)
-        val pending = File(directory, "$ACTIVE_FILE.pending")
-        pending.writeText(id)
-        check(pending.renameTo(marker)) { "Unable to select active kernel" }
     }
 
-    fun isEbpfKernelActive(context: Context): Boolean {
+    fun isEbpfKernelActive(context: Context): Boolean = synchronized(stateLock) {
         val id = activeKernelId(context)
-        if (id == BUNDLED_ALPHA_ID || !isInstalled(context, id)) return false
-        return CAPABILITY_EBPF in readInstalledKernel(context, id)?.capabilities.orEmpty() ||
-            id == LEGACY_EBPF_ID
+        if (id == BUNDLED_ALPHA_ID || !isInstalled(context, id)) {
+            false
+        } else {
+            CAPABILITY_EBPF in readInstalledKernel(context, id)?.capabilities.orEmpty() ||
+                id == LEGACY_EBPF_ID
+        }
     }
 
-    fun installedKernelIds(context: Context): List<String> =
+    fun installedKernelIds(context: Context): List<String> = synchronized(stateLock) {
         libraryDirectory(context).listFiles().orEmpty()
             .asSequence()
             .map { it.name }
@@ -335,49 +442,152 @@ object KernelManager {
             .distinct()
             .sorted()
             .toList()
-
-    fun installedName(context: Context, id: String): String =
-        readInstalledKernel(context, id)?.name?.takeIf { it.isNotBlank() } ?: id
-
-    fun installedCommit(context: Context, id: String): String? {
-        if (id == BUNDLED_ALPHA_ID || !isInstalled(context, id)) return null
-        return readInstalledKernel(context, id)?.commit
     }
 
-    fun installed(context: Context): File? =
+    fun installedName(context: Context, id: String): String = synchronized(stateLock) {
+        readInstalledKernel(context, id)?.name?.takeIf { it.isNotBlank() } ?: id
+    }
+
+    fun installedCommit(context: Context, id: String): String? = synchronized(stateLock) {
+        if (id == BUNDLED_ALPHA_ID || !isInstalled(context, id)) {
+            null
+        } else {
+            readInstalledKernel(context, id)?.commit
+        }
+    }
+
+    fun installed(context: Context): File? = synchronized(stateLock) {
         activeKernelId(context)
             .takeIf { it != BUNDLED_ALPHA_ID }
             ?.let { libraryFile(context, it).takeIf(File::isFile) }
+    }
 
-    fun isInstalled(context: Context, id: String): Boolean =
+    fun isInstalled(context: Context, id: String): Boolean = synchronized(stateLock) {
         id == BUNDLED_ALPHA_ID || (isKernelId(id) && libraryFile(context, id).isFile)
+    }
 
     private suspend fun download(kernel: Kernel, target: File) {
         target.delete()
-        val response = client.get(kernel.downloadUrl)
-        check(response.status.isSuccess()) { "Kernel download failed: ${response.status}" }
-        response.headers[HttpHeaders.ContentLength]?.toLongOrNull()?.let { length ->
-            check(length == kernel.sizeBytes) { "Kernel archive size does not match the index" }
+        try {
+            val response = client.get(kernel.downloadUrl) {
+                timeout {
+                    requestTimeoutMillis = DOWNLOAD_DEADLINE_MS
+                    socketTimeoutMillis = 60_000
+                }
+            }
+            check(response.status.isSuccess()) { "Kernel download failed: ${response.status}" }
+            response.headers[HttpHeaders.ContentLength]?.toLongOrNull()?.let { length ->
+                check(length == kernel.sizeBytes) { "Kernel archive size does not match the index" }
+            }
+            // Cap at the declared size and overall deadline while streaming,
+            // so an endless/slow-drip body cannot fill the disk or hold the
+            // install mutex forever.
+            target.outputStream().buffered().use { output ->
+                copyChannelLimited(
+                    response.bodyAsChannel(), output,
+                    kernel.sizeBytes, DOWNLOAD_DEADLINE_MS, "Kernel download",
+                )
+            }
+            check(target.length() == kernel.sizeBytes) { "Kernel archive size does not match the index" }
+        } catch (error: Throwable) {
+            target.delete()
+            throw error
         }
-        target.outputStream().buffered().use { output ->
-            response.bodyAsChannel().copyTo(output)
-        }
-        check(target.length() == kernel.sizeBytes) { "Kernel archive size does not match the index" }
     }
 
-    private fun replace(target: File, replacement: File) {
+    /** Copies at most [maxBytes] from [input] to [output], aborting as soon
+     *  as the source exceeds the cap (the partial output is the caller's to
+     *  delete). Returns the byte count copied. */
+    private fun copyLimited(
+        input: InputStream,
+        output: OutputStream,
+        maxBytes: Long,
+        description: String,
+    ): Long {
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            if (count == 0) continue
+            total += count
+            check(total <= maxBytes) { "$description exceeds $maxBytes bytes" }
+            output.write(buffer, 0, count)
+        }
+        output.flush()
+        return total
+    }
+
+    /** Channel variant of [copyLimited] with an overall [deadlineMs] budget,
+     *  so a slow-drip body (which socket inactivity timeouts never trip) is
+     *  still bounded. */
+    private suspend fun copyChannelLimited(
+        channel: ByteReadChannel,
+        output: OutputStream,
+        maxBytes: Long,
+        deadlineMs: Long,
+        description: String,
+    ): Long {
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        val startNanos = System.nanoTime()
+        while (true) {
+            val count = channel.readAvailable(buffer)
+            if (count < 0) break
+            if (count == 0) continue
+            total += count
+            check(total <= maxBytes) { "$description exceeds $maxBytes bytes" }
+            output.write(buffer, 0, count)
+            check((System.nanoTime() - startNanos) / 1_000_000 <= deadlineMs) {
+                "$description timed out after ${deadlineMs}ms"
+            }
+        }
+        output.flush()
+        return total
+    }
+
+    /**
+     * Installs [replacement] as [target] together with its [metadata] as one
+     * pair. The previous `.so` is kept as backup until the metadata rename
+     * has also succeeded; any failure restores the previous `.so` (the old
+     * metadata was never touched) or removes the new one when there was no
+     * previous install, so name/commit/capabilities can never describe a
+     * different binary than the one on disk. Caller must hold [stateLock].
+     */
+    private fun installPair(
+        target: File,
+        replacement: File,
+        metadata: File,
+        pendingMetadata: File,
+    ) {
         val backup = File(target.parentFile, "${target.name}.previous")
-        backup.delete()
+        if (backup.exists()) {
+            check(backup.delete()) { "Unable to clear stale kernel backup" }
+        }
         val hadPrevious = target.exists()
         if (hadPrevious) check(target.renameTo(backup)) { "Unable to back up active kernel" }
+        var newInstalled = false
         try {
             check(replacement.renameTo(target)) { "Unable to install downloaded kernel" }
+            newInstalled = true
             target.setReadable(true, true)
             target.setWritable(false, false) // Android 16及以上拒绝可写的.so文件
-            backup.delete()
+            check(pendingMetadata.renameTo(metadata)) { "Unable to install kernel metadata" }
         } catch (error: Throwable) {
-            if (hadPrevious) backup.renameTo(target)
+            if (newInstalled && !target.delete()) {
+                Timber.tag("KernelManager").e("Failed to remove half-installed kernel %s", target)
+            }
+            if (hadPrevious && !backup.renameTo(target)) {
+                Timber.tag("KernelManager").e(
+                    error,
+                    "Failed to restore previous kernel from %s",
+                    backup,
+                )
+            }
             throw error
+        }
+        if (hadPrevious && !backup.delete()) {
+            Timber.tag("KernelManager").w("Failed to delete stale kernel backup %s", backup)
         }
     }
 
@@ -386,7 +596,19 @@ object KernelManager {
         check(index.abi == currentAbi()) { "Kernel index ABI ${index.abi} does not match device ${currentAbi()}" }
         check(index.kernels.isNotEmpty()) { "Kernel index contains no kernels" }
         check(index.kernels.any { it.id == index.defaultKernel }) { "Invalid default kernel" }
-        index.kernels.forEach(::validateKernel)
+        index.kernels.forEach { kernel ->
+            validateKernel(kernel)
+            // A single entry must not smuggle in a different architecture or
+            // shell-ABI than the index declares (validateKernel already pins
+            // abi to this process; shellAbi has no in-repo definition of its
+            // value space, so consistency with the index is what is checked).
+            check(kernel.abi == index.abi) {
+                "Kernel ${kernel.id} ABI ${kernel.abi} does not match index ABI ${index.abi}"
+            }
+            check(kernel.shellAbi == index.shellAbi) {
+                "Kernel ${kernel.id} shell ABI ${kernel.shellAbi} does not match index shell ABI ${index.shellAbi}"
+            }
+        }
     }
 
     private fun validateCustomIndex(index: Index) {
@@ -404,6 +626,9 @@ object KernelManager {
 
     private fun validateKernel(kernel: Kernel) {
         check(isKernelId(kernel.id)) { "Invalid kernel channel" }
+        check(kernel.abi == currentAbi()) {
+            "Kernel ${kernel.id} ABI ${kernel.abi} does not match device ${currentAbi()}"
+        }
         // 接受“kernel-{id}.so.xz”（默认ABI）和“kernel-{id}-{abi}.so.xz”（其他ABI）两种格式。
         check(
             kernel.asset == "kernel-${kernel.id}.so.xz" ||
@@ -448,7 +673,13 @@ object KernelManager {
     private fun writeInstalledKernel(context: Context, metadata: InstalledKernel) {
         val target = metadataFile(context, metadata.id)
         val pending = writeInstalledKernelPending(context, metadata)
-        check(pending.renameTo(target)) { "Unable to install kernel metadata" }
+        try {
+            synchronized(stateLock) {
+                check(pending.renameTo(target)) { "Unable to install kernel metadata" }
+            }
+        } finally {
+            pending.delete()
+        }
     }
 
     private fun writeInstalledKernelPending(context: Context, kernel: Kernel): File =
@@ -465,12 +696,22 @@ object KernelManager {
 
     private fun writeInstalledKernelPending(context: Context, metadata: InstalledKernel): File {
         val target = metadataFile(context, metadata.id)
-        val pending = File(target.parentFile, "${target.name}.pending")
-        pending.writeText(json.encodeToString(metadata))
+        val pending = File(target.parentFile, "${target.name}.pending-${System.nanoTime()}")
+        try {
+            pending.writeText(json.encodeToString(metadata))
+        } catch (error: Throwable) {
+            pending.delete()
+            throw error
+        }
         return pending
     }
 
     private fun libraryDirectory(context: Context): File = context.filesDir.resolve("lib")
+
+    private fun sha256(text: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     private fun sha256(file: File): String =
         MessageDigest.getInstance("SHA-256").let { digest ->

@@ -38,23 +38,40 @@ object TrafficPushHub {
     private val _trafficTotal = MutableStateFlow(0L)
     val trafficTotal: StateFlow<Traffic> = _trafficTotal.asStateFlow()
 
+    /** Serialises update/reset so a pair + timestamp is never torn or
+     *  half-reset by a concurrent writer. (Readers of the two separate flows
+     *  can still observe now/total from adjacent updates; that is inherent to
+     *  the two-flow API.) */
+    private val lock = Any()
+
     @Volatile
     var lastUpdateTimestampMs: Long = 0L
         private set
 
     fun update(trafficNowPacked: Long, trafficTotalPacked: Long) {
-        _trafficNow.value = trafficNowPacked
-        _trafficTotal.value = trafficTotalPacked
-        lastUpdateTimestampMs = SystemClock.elapsedRealtime()
+        synchronized(lock) {
+            _trafficTotal.value = trafficTotalPacked
+            _trafficNow.value = trafficNowPacked
+            lastUpdateTimestampMs = SystemClock.elapsedRealtime()
+        }
     }
 
-    /** 在 [thresholdMs] 内是否收到过推送事件。 */
-    fun isActive(thresholdMs: Long): Boolean =
-        SystemClock.elapsedRealtime() - lastUpdateTimestampMs < thresholdMs
+    /** 在 [thresholdMs] 内是否收到过推送事件。Never updated (or after
+     *  [reset]) is always inactive, including shortly after boot when
+     *  elapsedRealtime is still below the threshold. */
+    fun isActive(thresholdMs: Long): Boolean {
+        if (thresholdMs <= 0L) return false
+        val last = lastUpdateTimestampMs
+        if (last <= 0L) return false
+        val elapsed = SystemClock.elapsedRealtime() - last
+        return elapsed in 0 until thresholdMs
+    }
 
     fun reset() {
-        _trafficNow.value = 0L
-        _trafficTotal.value = 0L
-        lastUpdateTimestampMs = 0L
+        synchronized(lock) {
+            _trafficNow.value = 0L
+            _trafficTotal.value = 0L
+            lastUpdateTimestampMs = 0L
+        }
     }
 }

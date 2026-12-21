@@ -23,3 +23,16 @@
     boolean complete(java.lang.Object);
     boolean completeExceptionally(java.lang.Throwable);
 }
+
+# 功能包桥契约（DreamBox packs）：包内 plugins.dex 按全类名引用宿主接口，
+# R8 改名或裁剪都会让所有功能包在运行时链接失败。此前只存在于
+# app/proguard/proguard-rules.keep，core 被其它应用复用时契约类会被改名，
+# 故随 core 的 consumer rules 一并发布（C-30）。
+-keep class com.suanran.dreambox.core.pack.** { *; }
+-keep class com.suanran.dreambox.presentation.pack.** { *; }
+
+# 桥签名里出现的类型也要 keep：-keep class 只保住类自身的名字与成员，
+# 签名引用的类型仍会被 R8 改名/repackage（功能包按原名实现的
+# init(Context, Function3) 与宿主接口对不上 → AbstractMethodError）。
+-keep class kotlin.jvm.functions.** { *; }
+-keep class kotlin.Unit { *; }

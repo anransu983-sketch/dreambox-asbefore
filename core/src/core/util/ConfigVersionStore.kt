@@ -2,6 +2,8 @@ package com.suanran.dreambox.core.util
 
 import android.content.Context
 import java.io.File
+import java.io.FileOutputStream
+import timber.log.Timber
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -42,38 +44,90 @@ object ConfigVersionStore {
             if (!source.isFile) return null
             val bytes = source.readBytes()
             if (bytes.isEmpty()) return null
+            // TB-D4：索引损坏时拒绝快照/裁剪。旧实现 readIndex 损坏返空，
+            // 随后 kept 只剩新版，目录里旧快照被删光。
+            val existing =
+                when (val result = readIndexResult(filesDir, uuid)) {
+                    is IndexResult.Ok -> result.versions
+                    IndexResult.Missing -> emptyList()
+                    is IndexResult.Corrupt -> {
+                        Timber.e(result.error, "ConfigVersionStore: index corrupt, snapshot refused")
+                        return null
+                    }
+                }
             val dir = profileDir(filesDir, uuid).apply { mkdirs() }
+            migrateLegacySnapshots(dir)
             val ts = System.currentTimeMillis()
-            val snap = File(dir, "$ts.yaml")
-            snap.writeBytes(bytes)
+            // TB-C3：新快照加密落盘（KeyStore AES/GCM），不再明文复制节点凭据。
+            val snap = File(dir, "$ts.yaml.enc")
+            writeAtomically(snap, KeyVaultStore.encryptBytes(bytes).toByteArray(Charsets.UTF_8))
             val version = Version(
                 timestampMillis = ts,
                 profileName = profileName,
                 sizeBytes = bytes.size.toLong(),
                 sha8 = sha256Hex(bytes).take(8),
             )
-            val versions = (readIndex(filesDir, uuid) + version)
+            val versions = (existing + version)
                 .sortedByDescending { it.timestampMillis }
                 .take(MAX_VERSIONS_PER_PROFILE)
-            // 删掉被裁掉的旧快照文件。
-            val kept = versions.map { it.timestampMillis }.toSet()
-            dir.listFiles()?.forEach { f ->
-                val nameTs = f.nameWithoutExtension.toLongOrNull()
-                if (f.name.endsWith(".yaml") && nameTs != null && nameTs !in kept) f.delete()
+            try {
+                writeIndex(filesDir, uuid, versions)
+            } catch (error: Exception) {
+                snap.delete()
+                throw error
             }
-            writeIndex(filesDir, uuid, versions)
+            // 只删旧索引里被裁掉的快照，绝不按目录扫描删未知文件。
+            val kept = versions.map { it.timestampMillis }.toSet()
+            existing.forEach { old ->
+                if (old.timestampMillis !in kept) deleteSnapshotFiles(dir, old.timestampMillis)
+            }
             version
         }.getOrNull()
     }
 
     fun list(filesDir: File, uuid: String): List<Version> =
-        readIndex(filesDir, uuid).sortedByDescending { it.timestampMillis }
+        when (val result = readIndexResult(filesDir, uuid)) {
+            is IndexResult.Ok -> result.versions.sortedByDescending { it.timestampMillis }
+            else -> emptyList()
+        }
 
-    fun readContent(filesDir: File, uuid: String, timestampMillis: Long): String? {
-        return runCatching {
-            val f = File(profileDir(filesDir, uuid), "$timestampMillis.yaml")
-            if (f.isFile) f.readText() else null
-        }.getOrNull()
+    /** TB-D4：索引是否存在但已损坏（原文件已备份）。true 时空列表不可信。 */
+    fun hasCorruptIndex(filesDir: File, uuid: String): Boolean =
+        readIndexResult(filesDir, uuid) is IndexResult.Corrupt
+
+    fun readContent(filesDir: File, uuid: String, timestampMillis: Long): String? =
+        readSnapshotBytes(filesDir, uuid, timestampMillis)?.let { String(it, Charsets.UTF_8) }
+
+    /** 读快照字节：优先加密版，兼容存量明文 .yaml（下次 snapshot 时迁移加密）。 */
+    private fun readSnapshotBytes(filesDir: File, uuid: String, timestampMillis: Long): ByteArray? {
+        val dir = profileDir(filesDir, uuid)
+        val enc = File(dir, "$timestampMillis.yaml.enc")
+        if (enc.isFile) {
+            return runCatching { KeyVaultStore.decryptBytes(enc.readText().trim()) }.getOrNull()
+        }
+        val plain = File(dir, "$timestampMillis.yaml")
+        return if (plain.isFile) runCatching { plain.readBytes() }.getOrNull() else null
+    }
+
+    private fun deleteSnapshotFiles(dir: File, timestampMillis: Long) {
+        File(dir, "$timestampMillis.yaml.enc").delete()
+        File(dir, "$timestampMillis.yaml").delete()
+    }
+
+    /** TB-C3 存量迁移：明文快照逐个加密后删明文；单个失败保留原文件不丢数据。 */
+    private fun migrateLegacySnapshots(dir: File) {
+        dir.listFiles()?.forEach { f ->
+            if (!f.name.endsWith(".yaml")) return@forEach
+            val enc = File(dir, f.name + ".enc")
+            if (enc.isFile) {
+                f.delete()
+                return@forEach
+            }
+            runCatching {
+                writeAtomically(enc, KeyVaultStore.encryptBytes(f.readBytes()).toByteArray(Charsets.UTF_8))
+                f.delete()
+            }.onFailure { Timber.w(it, "ConfigVersionStore: legacy snapshot migration failed") }
+        }
     }
 
     fun currentContent(filesDir: File, uuid: String): String? {
@@ -83,55 +137,110 @@ object ConfigVersionStore {
         }.getOrNull()
     }
 
-    /** 回滚：快照写回 config.yaml。成功返回 true；调用方随后请求代理重载。 */
+    /**
+     * 回滚：快照写回 config.yaml。TB-D3：先验索引条目/大小/SHA/YAML 合法性，
+     * 回滚前给当前配置留一版快照，目标原子写（tmp+fsync+rename）。
+     * 任一校验失败返回 false 且不动当前配置。
+     */
     fun rollback(filesDir: File, uuid: String, timestampMillis: Long): Boolean {
         return runCatching {
-            val snap = File(profileDir(filesDir, uuid), "$timestampMillis.yaml")
-            if (!snap.isFile) return false
+            val entry =
+                when (val result = readIndexResult(filesDir, uuid)) {
+                    is IndexResult.Ok ->
+                        result.versions.firstOrNull { it.timestampMillis == timestampMillis }
+                            ?: return false
+                    else -> return false
+                }
+            val bytes = readSnapshotBytes(filesDir, uuid, timestampMillis) ?: return false
+            if (bytes.isEmpty() || bytes.size.toLong() != entry.sizeBytes) return false
+            if (entry.sha8.isNotEmpty() && sha256Hex(bytes).take(8) != entry.sha8) return false
+            val text = String(bytes, Charsets.UTF_8)
+            YamlCodec.validate(text)
+            if (YamlCodec.loadMap(text).isEmpty()) return false
             val target = File(filesDir, "imported/$uuid/config.yaml")
+            if (target.isFile && target.length() > 0) {
+                // 留当前版退路；留版失败则拒绝回滚，避免无退路覆盖。
+                snapshot(filesDir, uuid, entry.profileName) ?: return false
+            }
             target.parentFile?.mkdirs()
-            target.writeBytes(snap.readBytes())
+            writeAtomically(target, bytes)
             true
         }.getOrDefault(false)
     }
 
-    private fun readIndex(filesDir: File, uuid: String): List<Version> {
-        return runCatching {
-            val f = indexFile(filesDir, uuid)
-            if (!f.isFile) return emptyList()
-            val arr = JSONArray(f.readText())
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val j = arr.getJSONObject(i)
-                    add(
-                        Version(
-                            timestampMillis = j.optLong("ts", 0L),
-                            profileName = j.optString("name", ""),
-                            sizeBytes = j.optLong("size", 0L),
-                            sha8 = j.optString("sha8", ""),
-                        ),
-                    )
-                }
-            }
-        }.getOrDefault(emptyList())
+    /** TB-D4 三态索引读取：损坏备份原文件并与真空区分，调用方据此拒绝删除/写入。 */
+    private sealed interface IndexResult {
+        data object Missing : IndexResult
+        data class Ok(val versions: List<Version>) : IndexResult
+        data class Corrupt(val error: Throwable) : IndexResult
     }
 
-    private fun writeIndex(filesDir: File, uuid: String, versions: List<Version>) {
+    private fun readIndexResult(filesDir: File, uuid: String): IndexResult {
+        val f = indexFile(filesDir, uuid)
+        if (!f.isFile) return IndexResult.Missing
+        return runCatching {
+            val arr = JSONArray(f.readText())
+            IndexResult.Ok(
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val j = arr.getJSONObject(i)
+                        add(
+                            Version(
+                                timestampMillis = j.optLong("ts", 0L),
+                                profileName = j.optString("name", ""),
+                                sizeBytes = j.optLong("size", 0L),
+                                sha8 = j.optString("sha8", ""),
+                            ),
+                        )
+                    }
+                },
+            )
+        }.getOrElse { error ->
+            Timber.e(error, "ConfigVersionStore: versions.json corrupt, backed up")
+            backupCorruptIndex(f)
+            IndexResult.Corrupt(error)
+        }
+    }
+
+    private fun backupCorruptIndex(index: File) {
         runCatching {
-            val f = indexFile(filesDir, uuid)
-            f.parentFile?.mkdirs()
-            val arr = JSONArray()
-            versions.forEach { v ->
-                arr.put(
-                    JSONObject().apply {
-                        put("ts", v.timestampMillis)
-                        put("name", v.profileName)
-                        put("size", v.sizeBytes)
-                        put("sha8", v.sha8)
-                    },
-                )
+            val bytes = index.readBytes()
+            val backup = File(index.parentFile, "versions.json.corrupt-${sha256Hex(bytes).take(8)}.bak")
+            if (!backup.isFile) backup.writeBytes(bytes)
+        }.onFailure { Timber.e(it, "ConfigVersionStore: corrupt index backup failed") }
+    }
+
+    /** 索引原子写，失败抛错（snapshot 据此回滚新快照文件）。 */
+    private fun writeIndex(filesDir: File, uuid: String, versions: List<Version>) {
+        val f = indexFile(filesDir, uuid)
+        f.parentFile?.mkdirs()
+        val arr = JSONArray()
+        versions.forEach { v ->
+            arr.put(
+                JSONObject().apply {
+                    put("ts", v.timestampMillis)
+                    put("name", v.profileName)
+                    put("size", v.sizeBytes)
+                    put("sha8", v.sha8)
+                },
+            )
+        }
+        writeAtomically(f, arr.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun writeAtomically(target: File, bytes: ByteArray) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(bytes)
+                out.fd.sync()
             }
-            f.writeText(arr.toString())
+            if (!tmp.renameTo(target)) {
+                throw java.io.IOException("ConfigVersionStore: rename ${target.name} failed")
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
         }
     }
 
@@ -152,7 +261,7 @@ object ConfigVersionStore {
         val n = oldLines.size
         val m = newLines.size
         //  capped LCS：配置通常几百行，直接建表；超大时退化为“全删全增”。
-        if (n * m > 4_000_000) {
+        if (n.toLong() * m.toLong() > 4_000_000L) { // TB-D5：Int 乘法溢出
             return (oldLines.map { DiffLine('-', it) } + newLines.map { DiffLine('+', it) }).take(maxLines)
         }
         val dp = Array(n + 1) { IntArray(m + 1) }

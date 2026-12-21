@@ -25,6 +25,7 @@ import com.suanran.dreambox.core.contract.NetworkSettingsControllerContract
 import com.suanran.dreambox.core.contract.Preference
 import com.suanran.dreambox.core.model.tunnel.RunMode
 import com.suanran.dreambox.data.store.NetworkSettingsStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +33,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import timber.log.Timber
 
 class NetworkSettingsController(
     private val store: NetworkSettingsStore,
@@ -40,7 +44,11 @@ class NetworkSettingsController(
     private val commandExecutor: NetworkSettingsCommandExecutor,
 ) : NetworkSettingsControllerContract, java.io.Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // C-18: synchronized job swap + serialized, generation-checked restarts.
+    private val jobLock = Any()
+    private val restartMutex = Mutex()
     private var restartJob: Job? = null
+    private var generation = 0L
     override fun close() { scope.cancel() }
 
     override fun setRunMode(mode: RunMode) {
@@ -62,11 +70,26 @@ class NetworkSettingsController(
     }
 
     private fun scheduleRestart() {
-        restartJob?.cancel()
-        restartJob = scope.launch {
-            delay(RESTART_DEBOUNCE_DELAY_MS)
-            if (!isRunning()) return@launch
-            commandExecutor.restartConfiguredService()
+        synchronized(jobLock) {
+            val myGeneration = ++generation
+            restartJob?.cancel()
+            restartJob = scope.launch {
+                delay(RESTART_DEBOUNCE_DELAY_MS)
+                if (!isRunning()) return@launch
+                restartMutex.withLock {
+                    if (synchronized(jobLock) { generation } != myGeneration) return@withLock
+                    try {
+                        commandExecutor.restartConfiguredService()
+                            .onFailure { error ->
+                                Timber.e(error, "NetworkSettingsController: restart failed; settings saved but not applied")
+                            }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Timber.e(error, "NetworkSettingsController: restart failed; settings saved but not applied")
+                    }
+                }
+            }
         }
     }
 

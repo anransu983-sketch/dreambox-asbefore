@@ -22,12 +22,21 @@
 package com.suanran.dreambox.data.store
 
 import com.suanran.dreambox.core.contract.Preference
+import com.suanran.dreambox.core.util.KeyVaultStore
 import com.suanran.dreambox.core.util.enumByNameOrNull
 import com.tencent.mmkv.MMKV
+import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import timber.log.Timber
 import kotlin.properties.ReadOnlyProperty
 import kotlin.reflect.KProperty
 
@@ -139,10 +148,11 @@ import kotlin.reflect.KProperty
  * - JSON serialization has overhead but acceptable for small lists
  *
  * ## Cross-Process Behavior
- * `MULTI_PROCESS_MODE` keeps storage access compatible across processes, but existing
- * [Preference.state] instances do not automatically receive remote-process updates. Call
- * [Preference.refresh] / [Preference.invalidate] when you need to pull the latest persisted value
- * into the local flow cache.
+ * `MULTI_PROCESS_MODE` keeps storage access compatible across processes. MMKV has no change
+ * listener, so [Preference.state] re-reads the persisted value whenever `state.value` is accessed
+ * and polls while it is being collected; [Preference.refresh] forces an immediate re-read.
+ * Storage keys default to the property name for compatibility with existing installs; pass an
+ * explicit `key` to new delegates so future property renames do not orphan stored values.
  *
  * The storage mode ensures safe access when:
  * - Main app UI reads/writes preferences
@@ -256,96 +266,219 @@ abstract class MMKVPreference(
             setter = { key, value -> mmkv.encode(key, json.encode(value)) },
         )
 
-    protected fun boolFlow(default: Boolean = false) =
+    protected fun boolFlow(default: Boolean = false, key: String? = null) =
         MMKVFlowProperty(
             default = default,
-            getter = { key, def -> mmkv.decodeBool(key, def) },
-            setter = { key, value -> mmkv.encode(key, value) },
+            getter = { k, def -> mmkv.decodeBool(k, def) },
+            setter = { k, value -> mmkv.encode(k, value) },
+            explicitKey = key,
+            ownerMmkv = mmkv,
         )
 
-    protected fun strFlow(default: String = "") =
+    protected fun strFlow(default: String = "", key: String? = null) =
         MMKVFlowProperty(
             default = default,
-            getter = { key, def -> mmkv.decodeString(key) ?: def },
-            setter = { key, value -> mmkv.encode(key, value) },
+            getter = { k, def -> mmkv.decodeString(k) ?: def },
+            setter = { k, value -> mmkv.encode(k, value) },
+            explicitKey = key,
+            ownerMmkv = mmkv,
         )
 
-    protected fun intFlow(default: Int = 0) =
+    /**
+     * C-03: string preference encrypted at rest with the AndroidKeyStore AES-GCM key behind
+     * [KeyVaultStore]. Stored as `enc:v1:<base64>` under the same key as before, so existing
+     * plaintext values are read transparently and migrated to ciphertext on first read.
+     * If encryption is unavailable the value is kept (plaintext fallback, logged without the
+     * value) rather than lost, and migration is retried on the next read. If decryption fails
+     * (key lost) the default is returned and the ciphertext is left untouched.
+     */
+    protected fun encryptedStrFlow(default: String = "", key: String? = null) =
         MMKVFlowProperty(
             default = default,
-            getter = { key, def -> mmkv.decodeInt(key, def) },
-            setter = { key, value -> mmkv.encode(key, value) },
+            getter = { k, def -> readSecret(k) ?: def },
+            setter = { k, value -> writeSecret(k, value) },
+            explicitKey = key,
+            ownerMmkv = mmkv,
         )
 
-    protected fun longFlow(default: Long = 0L) =
+    /** C-03: [jsonListFlow] variant whose whole JSON payload is encrypted at rest. */
+    protected fun <T> encryptedJsonListFlow(
+        default: List<T> = emptyList(),
+        decode: Json.(String) -> List<T>,
+        encode: Json.(List<T>) -> String,
+        key: String? = null,
+    ) =
         MMKVFlowProperty(
             default = default,
-            getter = { key, def -> mmkv.decodeLong(key, def) },
-            setter = { key, value -> mmkv.encode(key, value) },
-        )
-
-    protected fun floatFlow(default: Float = 0f) =
-        MMKVFlowProperty(
-            default = default,
-            getter = { key, def -> mmkv.decodeFloat(key, def) },
-            setter = { key, value -> mmkv.encode(key, value) },
-        )
-
-    protected fun doubleFlow(default: Double = 0.0) =
-        MMKVFlowProperty(
-            default = default,
-            getter = { key, def -> mmkv.decodeDouble(key, def) },
-            setter = { key, value -> mmkv.encode(key, value) },
-        )
-
-    protected inline fun <reified T : Enum<T>> enumFlow(default: T) =
-        MMKVFlowProperty(
-            default = default,
-            getter = { key, def -> enumByNameOrNull<T>(mmkv.decodeString(key)) ?: def },
-            setter = { key, value -> mmkv.encode(key, value.name) },
-        )
-
-    protected fun stringSetFlow(default: Set<String> = emptySet()) =
-        MMKVFlowProperty(
-            default = default,
-            getter = { key, def -> mmkv.decodeStringSet(key) ?: def },
-            setter = { key, value -> mmkv.encode(key, value) },
+            getter = { k, def ->
+                runCatching { readSecret(k)?.takeIf { it.isNotEmpty() }?.let { json.decode(it) } ?: def }
+                    .getOrDefault(def)
+            },
+            setter = { k, value -> writeSecret(k, json.encode(value)) },
             skipEqualityCheck = true,
+            explicitKey = key,
+            ownerMmkv = mmkv,
         )
 
-    protected fun stringListFlow(default: List<String> = emptyList()) =
+    private fun readSecret(key: String): String? {
+        val raw = mmkv.decodeString(key) ?: return null
+        if (raw.isEmpty()) return ""
+        if (raw.startsWith(SECRET_PREFIX)) {
+            val plain = KeyVaultStore.decrypt(raw.removePrefix(SECRET_PREFIX))
+            if (plain == null) {
+                Timber.w("MMKVPreference: cannot decrypt secret for key=%s; keeping ciphertext", key)
+            }
+            return plain
+        }
+        // Legacy plaintext: migrate in place; on any failure keep and return the plaintext.
+        runCatching { mmkv.encode(key, SECRET_PREFIX + KeyVaultStore.encrypt(raw)) }
+            .onFailure { Timber.w(it, "MMKVPreference: secret migration deferred for key=%s", key) }
+        return raw
+    }
+
+    private fun writeSecret(key: String, plain: String): Boolean {
+        if (plain.isEmpty()) return mmkv.encode(key, "")
+        val encoded =
+            runCatching { SECRET_PREFIX + KeyVaultStore.encrypt(plain) }
+                .getOrElse { error ->
+                    Timber.w(error, "MMKVPreference: encryption unavailable for key=%s; storing plaintext fallback", key)
+                    plain
+                }
+        return mmkv.encode(key, encoded)
+    }
+
+    /**
+     * C-21: boolean that reads as false once its last `set(true)` is older than [ttlMs].
+     * For session/attachment flags that must not survive process death as a stale `true`;
+     * callers that stay attached re-assert `set(true)` periodically (watchdog) to refresh it.
+     * Legacy plain-boolean values have no timestamp and are treated as already expired.
+     */
+    protected fun expiringBoolFlow(ttlMs: Long, key: String? = null) =
+        MMKVFlowProperty(
+            default = false,
+            getter = { k, _ ->
+                val raw = mmkv.decodeString(k)
+                val assertedAt = raw?.substringAfter('@', "")?.toLongOrNull()
+                raw != null && raw.startsWith("true@") && assertedAt != null &&
+                    kotlin.math.abs(System.currentTimeMillis() - assertedAt) <= ttlMs
+            },
+            setter = { k, value ->
+                mmkv.encode(k, if (value) "true@${System.currentTimeMillis()}" else "false@0")
+            },
+            skipEqualityCheck = true,
+            explicitKey = key,
+            ownerMmkv = mmkv,
+        )
+
+    /** Escape hatch for preferences backed by a custom encoding of a single MMKV key. */
+    protected fun <T> customFlow(
+        default: T,
+        getter: (key: String, default: T) -> T,
+        setter: (key: String, value: T) -> Boolean,
+        key: String? = null,
+    ) =
+        MMKVFlowProperty(
+            default = default,
+            getter = getter,
+            setter = setter,
+            skipEqualityCheck = true,
+            explicitKey = key,
+            ownerMmkv = mmkv,
+        )
+
+    protected fun intFlow(default: Int = 0, key: String? = null) =
+        MMKVFlowProperty(
+            default = default,
+            getter = { k, def -> mmkv.decodeInt(k, def) },
+            setter = { k, value -> mmkv.encode(k, value) },
+            explicitKey = key,
+            ownerMmkv = mmkv,
+        )
+
+    protected fun longFlow(default: Long = 0L, key: String? = null) =
+        MMKVFlowProperty(
+            default = default,
+            getter = { k, def -> mmkv.decodeLong(k, def) },
+            setter = { k, value -> mmkv.encode(k, value) },
+            explicitKey = key,
+            ownerMmkv = mmkv,
+        )
+
+    protected fun floatFlow(default: Float = 0f, key: String? = null) =
+        MMKVFlowProperty(
+            default = default,
+            getter = { k, def -> mmkv.decodeFloat(k, def) },
+            setter = { k, value -> mmkv.encode(k, value) },
+            explicitKey = key,
+            ownerMmkv = mmkv,
+        )
+
+    protected fun doubleFlow(default: Double = 0.0, key: String? = null) =
+        MMKVFlowProperty(
+            default = default,
+            getter = { k, def -> mmkv.decodeDouble(k, def) },
+            setter = { k, value -> mmkv.encode(k, value) },
+            explicitKey = key,
+            ownerMmkv = mmkv,
+        )
+
+    protected inline fun <reified T : Enum<T>> enumFlow(default: T, key: String? = null) =
+        MMKVFlowProperty(
+            default = default,
+            getter = { k, def -> enumByNameOrNull<T>(mmkv.decodeString(k)) ?: def },
+            setter = { k, value -> mmkv.encode(k, value.name) },
+            explicitKey = key,
+            ownerMmkv = mmkv,
+        )
+
+    protected fun stringSetFlow(default: Set<String> = emptySet(), key: String? = null) =
+        MMKVFlowProperty(
+            default = default,
+            getter = { k, def -> mmkv.decodeStringSet(k) ?: def },
+            setter = { k, value -> mmkv.encode(k, value) },
+            skipEqualityCheck = true,
+            explicitKey = key,
+            ownerMmkv = mmkv,
+        )
+
+    protected fun stringListFlow(default: List<String> = emptyList(), key: String? = null) =
         jsonListFlow(
             default = default,
             decode = { str -> decodeFromString<List<String>>(str) },
             encode = { value -> encodeToString(value) },
+            key = key,
         )
 
-    protected fun intListFlow(default: List<Int> = emptyList()) =
+    protected fun intListFlow(default: List<Int> = emptyList(), key: String? = null) =
         jsonListFlow(
             default = default,
             decode = { str -> decodeFromString<List<Int>>(str) },
             encode = { value -> encodeToString(value) },
+            key = key,
         )
 
     protected fun <T> jsonListFlow(
         default: List<T> = emptyList(),
         decode: Json.(String) -> List<T>,
         encode: Json.(List<T>) -> String,
+        key: String? = null,
     ) =
         MMKVFlowProperty(
             default = default,
-            getter = { key, def ->
-                runCatching { mmkv.decodeString(key)?.let { json.decode(it) } ?: def }
+            getter = { k, def ->
+                runCatching { mmkv.decodeString(k)?.let { json.decode(it) } ?: def }
                     .getOrDefault(def)
             },
-            setter = { key, value -> mmkv.encode(key, json.encode(value)) },
+            setter = { k, value -> mmkv.encode(k, json.encode(value)) },
             skipEqualityCheck = true,
+            explicitKey = key,
+            ownerMmkv = mmkv,
         )
 
     protected class MMKVProperty<T>(
         private val default: T,
         private val getter: (key: String, default: T) -> T,
-        private val setter: (key: String, value: T) -> Unit,
+        private val setter: (key: String, value: T) -> Boolean,
         private val skipEqualityCheck: Boolean = false,
     ) : ReadOnlyProperty<Any?, T> {
         override fun getValue(thisRef: Any?, property: KProperty<*>): T =
@@ -353,42 +486,133 @@ abstract class MMKVPreference(
 
         operator fun setValue(thisRef: Any?, property: KProperty<*>, value: T) {
             if (!skipEqualityCheck && value == getter(property.name, default)) return
-            setter(property.name, value)
+            if (!setter(property.name, value)) {
+                Timber.w("MMKVPreference: encode failed for key=%s", property.name)
+            }
         }
     }
 
     protected class MMKVFlowProperty<T>(
         private val default: T,
         private val getter: (key: String, default: T) -> T,
-        private val setter: (key: String, value: T) -> Unit,
+        private val setter: (key: String, value: T) -> Boolean,
         private val skipEqualityCheck: Boolean = false,
+        private val explicitKey: String? = null,
+        private val ownerMmkv: MMKV? = null,
     ) : ReadOnlyProperty<Any?, Preference<T>> {
+        @Volatile
         private var cached: Preference<T>? = null
+        private val lock = Any()
 
-        override fun getValue(thisRef: Any?, property: KProperty<*>): Preference<T> =
-            cached
-                ?: run {
-                    val key = property.name
-                    val initialValue = getter(key, default)
-                    val flow = MutableStateFlow(initialValue)
-                    Preference(
-                            state = flow.asStateFlow(),
-                            update = { value ->
-                                if (skipEqualityCheck || value != getter(key, default)) {
-                                    setter(key, value)
-                                }
-                                flow.value = value
-                            },
-                            get = { getter(key, default) },
-                            refreshState = {
-                                val latest = getter(key, default)
-                                if (skipEqualityCheck || latest != flow.value) {
-                                    flow.value = latest
-                                }
-                            },
-                        )
-                        .also { cached = it }
+        override fun getValue(thisRef: Any?, property: KProperty<*>): Preference<T> {
+            cached?.let { return it }
+            return synchronized(lock) {
+                cached?.let { return@synchronized it }
+                val key = explicitKey ?: property.name
+                val flow = MutableStateFlow(getter(key, default))
+                val refreshState: () -> Unit = {
+                    synchronized(lock) {
+                        val latest = getter(key, default)
+                        if (skipEqualityCheck || latest != flow.value) {
+                            flow.value = latest
+                        }
+                    }
                 }
+                Preference(
+                        state = RefreshingStateFlow(flow, refreshState),
+                        update = { value ->
+                            // Serialized read-compare-write so concurrent in-process writers
+                            // cannot interleave; a failed encode must not publish a value
+                            // that was never persisted (C-12).
+                            synchronized(lock) {
+                                val current = getter(key, default)
+                                if (skipEqualityCheck || value != current) {
+                                    if (setter(key, value)) {
+                                        flow.value = value
+                                    } else {
+                                        Timber.w(
+                                            "MMKVPreference: encode failed for key=%s; keeping persisted value",
+                                            key,
+                                        )
+                                        flow.value = current
+                                    }
+                                } else {
+                                    flow.value = value
+                                }
+                            }
+                        },
+                        get = { getter(key, default) },
+                        refreshState = refreshState,
+                    )
+                    .also { created ->
+                        cached = created
+                        ownerMmkv?.let { MMKVPreferenceRegistry.register(it, created) }
+                    }
+            }
+        }
+    }
+
+    private companion object {
+        const val SECRET_PREFIX = "enc:v1:"
+    }
+}
+
+/**
+ * C-12: MMKV offers no cross-process change callback, so this StateFlow re-reads the persisted
+ * value on `value` access and polls at a low rate only while collected. That keeps UI state
+ * converging with writes made by the service process without a permanent background thread.
+ */
+private class RefreshingStateFlow<T>(
+    private val inner: MutableStateFlow<T>,
+    private val refresh: () -> Unit,
+) : StateFlow<T> {
+    override val value: T
+        get() {
+            runCatching { refresh() }
+            return inner.value
+        }
+
+    override val replayCache: List<T>
+        get() = listOf(value)
+
+    override suspend fun collect(collector: FlowCollector<T>): Nothing =
+        coroutineScope {
+            launch {
+                while (isActive) {
+                    delay(REFRESH_INTERVAL_MS)
+                    runCatching { refresh() }
+                }
+            }
+            inner.collect(collector)
+        }
+
+    private companion object {
+        const val REFRESH_INTERVAL_MS = 1_500L
+    }
+}
+
+/**
+ * C-26: registry of live [Preference]s per MMKV instance so bulk clears can refresh their
+ * StateFlow caches instead of leaving stale values on screen. Weak references only; entries
+ * die with their owning store.
+ */
+internal object MMKVPreferenceRegistry {
+    private val byStore =
+        Collections.synchronizedMap(WeakHashMap<MMKV, MutableSet<WeakReference<Preference<*>>>>())
+
+    fun register(mmkv: MMKV, preference: Preference<*>) {
+        synchronized(byStore) {
+            byStore.getOrPut(mmkv) { mutableSetOf() }.add(WeakReference(preference))
+        }
+    }
+
+    fun refreshStore(mmkv: MMKV) {
+        val refs = synchronized(byStore) {
+            val set = byStore[mmkv] ?: return
+            set.removeAll { it.get() == null }
+            set.toList()
+        }
+        refs.forEach { it.get()?.refresh() }
     }
 }
 

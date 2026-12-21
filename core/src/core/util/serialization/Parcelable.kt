@@ -24,6 +24,7 @@ package com.suanran.dreambox.core.util.serialization
 import android.os.Binder
 import android.os.Parcel
 import android.os.Parcelable
+import timber.log.Timber
 
 private class SliceParcelableListBpBinder(
     val items: List<Parcelable>,
@@ -41,12 +42,14 @@ private class SliceParcelableListBpBinder(
 
                 val offset = request.readInt()
                 val chunk = request.readInt()
+                if (offset < 0 || chunk <= 0) return false
 
-                val end = (offset + chunk).coerceAtMost(items.size)
+                val start = offset.coerceAtMost(items.size)
+                val end = (start + chunk.coerceAtMost(MAX_CHUNK)).coerceAtMost(items.size)
 
-                reply.writeInt(end - offset)
+                reply.writeInt(end - start)
 
-                for (i in offset until end) {
+                for (i in start until end) {
                     items[i].writeToParcel(reply, flags)
                 }
 
@@ -59,6 +62,7 @@ private class SliceParcelableListBpBinder(
 
     companion object {
         const val TRANSACTION_GET_ITEMS = 10
+        const val MAX_CHUNK = 1000
     }
 }
 
@@ -69,24 +73,46 @@ fun <T : Parcelable> List<T>.writeToParcelSlice(parcel: Parcel, flags: Int) {
     parcel.writeStrongBinder(bp)
 }
 
-fun <T : Parcelable> Parcelable.Creator<T>.createListFromParcelSlice(
+/**
+ * Result of a sliced list transfer. [isTruncated] is true when the peer died,
+ * refused a transaction, or sent an inconsistent slice before all
+ * [expectedCount] items arrived; [items] then holds only the prefix received.
+ * Truncation is also logged — it must never pass silently as a complete list.
+ */
+class SliceListResult<T>(
+    val items: List<T>,
+    val expectedCount: Int,
+    val isTruncated: Boolean,
+)
+
+private const val MAX_SLICE_ITEMS = 100_000
+
+fun <T : Parcelable> Parcelable.Creator<T>.createListFromParcelSliceWithStatus(
     parcel: Parcel,
     flags: Int,
     chunk: Int,
-): List<T> {
+): SliceListResult<T> {
     val total = parcel.readInt()
     val remote = parcel.readStrongBinder()
+    if (total < 0 || total > MAX_SLICE_ITEMS) {
+        Timber.tag("ParcelSlice").w("Invalid sliced list size %d, dropping list", total)
+        return SliceListResult(emptyList(), total.coerceAtLeast(0), isTruncated = true)
+    }
+    if (total == 0) return SliceListResult(emptyList(), 0, isTruncated = false)
+    if (remote == null) {
+        Timber.tag("ParcelSlice").w("Sliced list binder missing, 0/%d items received", total)
+        return SliceListResult(emptyList(), total, isTruncated = true)
+    }
+    val safeChunk = chunk.coerceIn(1, SliceParcelableListBpBinder.MAX_CHUNK)
     val result = ArrayList<T>(total)
+    var truncated = false
 
-    var offset = 0
-
-    while (offset < total) {
+    while (result.size < total) {
         val request = Parcel.obtain()
         val reply = Parcel.obtain()
-
         try {
-            request.writeInt(offset)
-            request.writeInt(chunk)
+            request.writeInt(result.size)
+            request.writeInt(safeChunk)
 
             if (
                 !remote.transact(
@@ -96,21 +122,46 @@ fun <T : Parcelable> Parcelable.Creator<T>.createListFromParcelSlice(
                     flags,
                 )
             ) {
+                truncated = true
                 break
             }
 
             val size = reply.readInt()
-
+            if (size <= 0 || size > safeChunk || result.size + size > total) {
+                truncated = true
+                break
+            }
             repeat(size) { result.add(createFromParcel(reply)) }
-
-            offset += size
-
-            if (size == 0) break
+        } catch (error: Exception) {
+            // DeadObjectException / RemoteException when the peer process dies
+            // mid-transfer, or a corrupt slice: keep the prefix, but say so.
+            Timber.tag("ParcelSlice").w(
+                error,
+                "Sliced list transfer failed at %d/%d items",
+                result.size,
+                total,
+            )
+            truncated = true
+            break
         } finally {
             request.recycle()
             reply.recycle()
         }
     }
 
-    return result
+    if (truncated || result.size < total) {
+        Timber.tag("ParcelSlice").w(
+            "Sliced list truncated: %d/%d items received",
+            result.size,
+            total,
+        )
+        return SliceListResult(result, total, isTruncated = true)
+    }
+    return SliceListResult(result, total, isTruncated = false)
 }
+
+fun <T : Parcelable> Parcelable.Creator<T>.createListFromParcelSlice(
+    parcel: Parcel,
+    flags: Int,
+    chunk: Int,
+): List<T> = createListFromParcelSliceWithStatus(parcel, flags, chunk).items

@@ -41,8 +41,16 @@ data class OverrideConfig(
     val createdAt: Long,
     val updatedAt: Long,
 ) {
+    /**
+     * On-disk file name for this override. Throws for ids that are not safe
+     * file-name components (e.g. an imported `../…` id) instead of producing
+     * a path-traversing name; see [OverrideMetadata.isSafeId].
+     */
     val fileName: String
-        get() = "$id.${contentType.extension}"
+        get() {
+            require(OverrideMetadata.isSafeId(id)) { "Invalid override id" }
+            return "$id.${contentType.extension}"
+        }
 }
 
 // ── OverrideContentType ─────────────────────────────────────────────────

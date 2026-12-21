@@ -344,7 +344,10 @@ class App : Application() {
      *
      *  涵盖范围：
      *  - 配置文件更新：imported/{uuid}.bak→imported/{uuid}
-     *  - 备份还原：imported.bak, overrides.bak, substore-data.bak
+     *  - 备份还原：imported.bak, overrides.bak, substore-data.bak,
+     *    packs.bak, sshtty-data.bak, webdav-data.bak（C-20：与
+     *    BackupRepository.replaceBackupDirectory 的六个交换目录对齐，
+     *    后三者此前无启动恢复，孤儿 .bak 还会被下次恢复删掉）
      */
     private fun recoverIncompleteOperations() {
         // Recover per-profile directories (from ProfileProcessor.update)
@@ -369,6 +372,9 @@ class App : Application() {
             filesDir.resolve("imported") to filesDir.resolve("imported.bak"),
             filesDir.resolve("overrides") to filesDir.resolve("overrides.bak"),
             subStoreDataDir to File(subStoreDataDir.parentFile, subStoreDataDir.name + ".bak"),
+            filesDir.resolve("packs") to filesDir.resolve("packs.bak"),
+            filesDir.resolve("sshtty-data") to filesDir.resolve("sshtty-data.bak"),
+            filesDir.resolve("webdav-data") to filesDir.resolve("webdav-data.bak"),
         )
         for ((target, bak) in recoverableDirs) {
             if (bak.isDirectory && !target.exists()) {

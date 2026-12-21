@@ -11,7 +11,7 @@ import java.util.concurrent.LinkedBlockingQueue
 /**
  * 持久化应用日志：把 AppLogBuffer 的应用侧日志（不含 mihomo 实时流）异步落盘到
  * filesDir/logs/app-diagnostic.log，App 重启/被杀后不丢，可在「日志」页直接打开/导出。
- * 单文件滚动：启动时若超过上限，旧文件改名为 app-diagnostic.old.log（保留一份）。
+ * 单文件滚动：启动时及运行期写入超过上限时，旧文件改名为 app-diagnostic.old.log（保留一份，C-13）。
  * 写入走单线程队列批量刷盘，调用方永不阻塞、永不抛异常。
  */
 object AppPersistentLog {
@@ -49,18 +49,35 @@ object AppPersistentLog {
         val writer = Thread({
             var buffered: BufferedWriter? = null
             try {
+                var bytesWritten = if (file.isFile) file.length() else 0L
                 buffered = BufferedWriter(FileWriter(file, true))
                 while (true) {
-                    val first = queue.take()
-                    buffered.write(first)
-                    buffered.newLine()
+                    val batch = mutableListOf(queue.take())
                     var next = queue.poll()
                     while (next != null) {
-                        buffered.write(next)
-                        buffered.newLine()
+                        batch.add(next)
                         next = queue.poll()
                     }
-                    buffered.flush()
+                    for (line in batch) {
+                        // C-13: rotate during long runs too, not only at init, so the
+                        // diagnostic log cannot grow without bound.
+                        if (bytesWritten > MAX_FILE_BYTES) {
+                            runCatching {
+                                buffered?.flush()
+                                buffered?.close()
+                                val old = File(dir, OLD_FILE_NAME)
+                                if (old.exists()) old.delete()
+                                file.renameTo(old)
+                            }
+                            buffered = BufferedWriter(FileWriter(file, true))
+                            bytesWritten = if (file.isFile) file.length() else 0L
+                        }
+                        val out = buffered ?: break
+                        out.write(line)
+                        out.newLine()
+                        bytesWritten += line.toByteArray(Charsets.UTF_8).size + 1
+                    }
+                    buffered?.flush()
                 }
             } catch (_: Throwable) {
                 // 日志线程静默失败，绝不影响 App 本体。
@@ -72,9 +89,9 @@ object AppPersistentLog {
         writer.start()
     }
 
-    /** 入队一条已格式化日志行；未初始化或队列满时静默丢弃。 */
+    /** 入队一条已格式化日志行；未初始化或队列满时静默丢弃。C-13: 入队前脱敏（幂等）。 */
     fun append(line: String) {
         if (!started) return
-        runCatching { queue.offer(line) }
+        runCatching { queue.offer(LogRedactor.redact(line)) }
     }
 }

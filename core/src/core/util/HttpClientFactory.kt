@@ -34,9 +34,16 @@ import kotlinx.serialization.json.Json
 enum class HttpClientProfile {
     /** Short requests, 5 s all timeouts (IP lookup, etc.). */
     FAST,
-    /** REST API, connect 5 s / socket 10 s (mihomo control plane). */
+    /**
+     * REST API, connect 5 s / socket 10 s (mihomo control plane).
+     * No default request timeout: this profile also carries the long-lived
+     * streaming endpoints (`/logs`, `/traffic`), which a finite whole-request
+     * timeout would kill mid-stream. Callers doing plain request/response
+     * work should pass [createHttpClient]'s `requestTimeoutMillis` (or set a
+     * per-request timeout) so a slow-drip server cannot hang them forever.
+     */
     API,
-    /** Large file download, connect 15 s / socket 60 s. */
+    /** Large file download, connect 15 s / socket 60 s / request 60 min. */
     DOWNLOAD,
 }
 
@@ -47,8 +54,14 @@ enum class HttpClientProfile {
  * @param profile timeout preset
  * @param json JSON instance for ContentNegotiation (ignored when [installContentNegotiation] is false)
  * @param installContentNegotiation whether to install the Ktor ContentNegotiation plugin
- * @param userAgent optional User-Agent header applied to every request
+ * @param userAgent optional User-Agent header applied to requests that do not
+ *   already carry one
  * @param followRedirects whether to follow HTTP redirects (default true)
+ * @param requestTimeoutMillis whole-request timeout override; `null` keeps the
+ *   profile default. Pass [HttpTimeout.INFINITE_TIMEOUT_MS] to disable.
+ *
+ * The caller owns the returned client and must [HttpClient.close] it when done;
+ * leaked clients keep OkHttp dispatcher/connection-pool threads alive.
  */
 fun createHttpClient(
     profile: HttpClientProfile,
@@ -61,11 +74,12 @@ fun createHttpClient(
     installContentNegotiation: Boolean = true,
     userAgent: String? = null,
     followRedirects: Boolean = true,
+    requestTimeoutMillis: Long? = null,
 ): HttpClient = HttpClient(OkHttp) {
     install(HttpTimeout) {
         when (profile) {
             HttpClientProfile.FAST -> {
-                requestTimeoutMillis = 5_000
+                this.requestTimeoutMillis = 5_000
                 connectTimeoutMillis = 5_000
                 socketTimeoutMillis = 5_000
             }
@@ -74,9 +88,16 @@ fun createHttpClient(
                 socketTimeoutMillis = 10_000
             }
             HttpClientProfile.DOWNLOAD -> {
+                // Generous whole-request bound: large APKs on slow links must
+                // not be killed, but a server dripping one byte per socket
+                // window must not hang the download forever either.
+                this.requestTimeoutMillis = 60 * 60 * 1_000L
                 connectTimeoutMillis = 15_000
                 socketTimeoutMillis = 60_000
             }
+        }
+        if (requestTimeoutMillis != null) {
+            this.requestTimeoutMillis = requestTimeoutMillis
         }
     }
     if (installContentNegotiation) {
@@ -84,6 +105,12 @@ fun createHttpClient(
     }
     this@HttpClient.followRedirects = followRedirects
     if (userAgent != null) {
-        defaultRequest { headers.append(HttpHeaders.UserAgent, userAgent) }
+        defaultRequest {
+            // Only fill in when the request itself did not set a User-Agent,
+            // otherwise the wire request carries two UA headers.
+            if (!headers.contains(HttpHeaders.UserAgent)) {
+                headers.append(HttpHeaders.UserAgent, userAgent)
+            }
+        }
     }
 }

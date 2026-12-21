@@ -23,11 +23,15 @@ package com.suanran.dreambox.data.controller
 
 import com.suanran.dreambox.core.util.PollingTimerSpecs
 import com.suanran.dreambox.core.util.PollingTimers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import timber.log.Timber
 
 /**
  * Shared debounce engine for the settings controllers that restart the proxy after a change:
@@ -40,20 +44,37 @@ class DebouncedProxyRestarter(
     private val isRunning: () -> Boolean,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
 ) {
+    // C-18: job swap is synchronized, executions are serialized, and a generation counter
+    // drops runs superseded while an earlier (non-cancellable) restart was still executing.
+    private val jobLock = Any()
+    private val executionMutex = Mutex()
     private var job: Job? = null
+    private var generation = 0L
 
     fun schedule(action: suspend () -> Unit) {
-        job?.cancel()
-        job = scope.launch {
-            PollingTimers.awaitTick(
-                PollingTimerSpecs.dynamic(
-                    name = timerName,
-                    intervalMillis = debounceMillis,
-                    initialDelayMillis = debounceMillis,
+        synchronized(jobLock) {
+            val myGeneration = ++generation
+            job?.cancel()
+            job = scope.launch {
+                PollingTimers.awaitTick(
+                    PollingTimerSpecs.dynamic(
+                        name = timerName,
+                        intervalMillis = debounceMillis,
+                        initialDelayMillis = debounceMillis,
+                    )
                 )
-            )
-            if (!isRunning()) return@launch
-            action()
+                if (!isRunning()) return@launch
+                executionMutex.withLock {
+                    if (synchronized(jobLock) { generation } != myGeneration) return@withLock
+                    try {
+                        action()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Timber.e(error, "DebouncedProxyRestarter(%s): restart failed", timerName)
+                    }
+                }
+            }
         }
     }
 }

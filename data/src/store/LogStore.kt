@@ -30,6 +30,7 @@ import com.suanran.dreambox.core.model.LogFileInfo
 import com.suanran.dreambox.core.model.LogMessage
 import com.suanran.dreambox.data.logging.AppLogBridge
 import com.suanran.dreambox.data.logging.AppLogBuffer
+import com.suanran.dreambox.data.logging.LogRedactor
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -141,9 +142,9 @@ class LogStore(
                 // No new data
                 emptyList<LogEntry>() to sinceByteOffset
             } else {
-                // Read only the appended portion
-                val newEntries = readLogEntriesFromOffset(file, sinceByteOffset, maxEntries)
-                newEntries to currentLength
+                // C-22: return the offset actually consumed, not EOF, so entries beyond
+                // maxEntries are delivered on the next incremental read instead of skipped.
+                readLogEntriesFromOffset(file, sinceByteOffset, maxEntries)
             }
         } catch (_: IOException) { emptyList<LogEntry>() to sinceByteOffset } catch (_: SecurityException) { emptyList<LogEntry>() to sinceByteOffset }
     }
@@ -153,8 +154,14 @@ class LogStore(
     private suspend fun exportLogFileUri(fileName: String, targetUri: Uri): Boolean = withContext(Dispatchers.IO) {
             val source = resolveLogFile(fileName) ?: return@withContext false
             try {
+                // C-13: exports are redacted line by line (runtime/mihomo file logs do not
+                // pass through AppLogBuffer's ingestion redaction).
                 application.contentResolver.openOutputStream(targetUri)?.use { output ->
-                    source.inputStream().use { input -> input.copyTo(output) }
+                    output.bufferedWriter().use { writer ->
+                        source.bufferedReader().useLines { lines ->
+                            lines.forEach { writer.appendLine(LogRedactor.redact(it)) }
+                        }
+                    }
                 } ?: return@withContext false
                 true
             } catch (_: IOException) {
@@ -171,10 +178,15 @@ class LogStore(
             val base = source.name.removeSuffix(logRecordGateway.logSuffix)
             val targetName = "merged_${base}_$timestamp${logRecordGateway.logSuffix}"
             val target = File(logDir, targetName)
-            source.inputStream().use { input ->
-                target.outputStream().use { output ->
-                    input.copyTo(output)
+            try {
+                target.bufferedWriter().use { writer ->
+                    source.bufferedReader().useLines { lines ->
+                        lines.forEach { writer.appendLine(LogRedactor.redact(it)) }
+                    }
                 }
+            } catch (error: IOException) {
+                target.delete()
+                throw error
             }
             targetName
         } catch (_: IOException) { null } catch (_: SecurityException) { null }
@@ -191,7 +203,7 @@ class LogStore(
                     if (appLogs.isEmpty()) {
                         writer.appendLine("(empty)")
                     } else {
-                        appLogs.forEach { writer.appendLine(it) }
+                        appLogs.forEach { writer.appendLine(LogRedactor.redact(it)) }
                     }
                     writer.appendLine()
                     writer.appendLine("=== Crash Logs ===")
@@ -201,7 +213,7 @@ class LogStore(
                     } else {
                         crashFiles.forEach { file ->
                             writer.appendLine("--- ${file.name} ---")
-                            file.forEachLine { writer.appendLine(it) }
+                            file.forEachLine { writer.appendLine(LogRedactor.redact(it)) }
                             writer.appendLine("--- end ${file.name} ---")
                             writer.appendLine()
                         }
@@ -211,7 +223,7 @@ class LogStore(
                     if (mihomoLogs.isEmpty()) {
                         writer.appendLine("(empty)")
                     } else {
-                        mihomoLogs.forEach { writer.appendLine(it) }
+                        mihomoLogs.forEach { writer.appendLine(LogRedactor.redact(it)) }
                     }
                 }
             } ?: return@withContext false
@@ -245,12 +257,15 @@ class LogStore(
     private suspend fun writeLogEntriesInternal(targetUri: Uri, entries: List<LogEntry>): Boolean =
         withContext(Dispatchers.IO) {
             try {
-                application.contentResolver.openOutputStream(targetUri)?.use { output ->
+                // C-22: a null output stream is a failure, not a successful export.
+                val output = application.contentResolver.openOutputStream(targetUri)
+                    ?: return@withContext false
+                output.use { stream ->
                     val sb = StringBuilder()
                     entries.forEach { entry ->
-                        sb.append("[${entry.time}] [${entry.level.name}] ${entry.message}\n")
+                        sb.append("[${entry.time}] [${entry.level.name}] ${LogRedactor.redact(entry.message)}\n")
                     }
-                    output.write(sb.toString().toByteArray())
+                    stream.write(sb.toString().toByteArray())
                 }
                 true
             } catch (_: IOException) {
@@ -305,25 +320,51 @@ class LogStore(
     }
 
     /**
-     * Reads log entries starting from [startOffset] using [FileChannel] to seek,
-     * then [BufferedReader] with UTF-8 to correctly decode multi-byte characters.
-     * At most [maxEntries] entries are returned.
+     * C-22: reads at most [maxEntries] entries starting at [startOffset] and returns them
+     * with the byte offset actually consumed. The first line is only skipped when
+     * [startOffset] falls mid-line (previous byte is not a newline); a trailing partial
+     * line without a newline is left unconsumed for the next read.
      */
-    private fun readLogEntriesFromOffset(file: File, startOffset: Long, maxEntries: Int): List<LogEntry> {
+    private fun readLogEntriesFromOffset(
+        file: File,
+        startOffset: Long,
+        maxEntries: Int,
+    ): Pair<List<LogEntry>, Long> {
         val entries = ArrayList<LogEntry>(maxEntries)
+        var consumed = startOffset
         RandomAccessFile(file, "r").use { raf ->
-            val channel = raf.channel
-            channel.position(startOffset)
-            // Use Channels.newInputStream + UTF-8 Reader — RandomAccessFile.readLine()
-            // uses ISO-8859-1 which corrupts multi-byte chars (e.g. Chinese).
-            java.io.InputStreamReader(java.nio.channels.Channels.newInputStream(channel), Charsets.UTF_8).buffered().use { reader ->
-                // Skip to the next complete line boundary (the previous read may have ended mid-line)
-                if (startOffset > 0L) { reader.readLine() }
-                var line: String?
-                while (reader.readLine().also { line = it } != null) { val entry = parseLogLine(line!!) ?: continue; if (entries.size >= maxEntries) break; entries.add(entry) }
+            var skipPartialFirstLine = false
+            if (startOffset > 0L) {
+                raf.seek(startOffset - 1)
+                skipPartialFirstLine = raf.read() != '\n'.code
             }
+            raf.seek(startOffset)
+            val input = java.io.BufferedInputStream(
+                java.nio.channels.Channels.newInputStream(raf.channel),
+            )
+            val lineBytes = java.io.ByteArrayOutputStream()
+            var position = startOffset
+            while (entries.size < maxEntries) {
+                val byte = input.read()
+                if (byte < 0) break // EOF; any partial line stays unconsumed
+                position++
+                if (byte == '\n'.code) {
+                    val line = lineBytes.toString(Charsets.UTF_8.name()).trimEnd('\r')
+                    lineBytes.reset()
+                    consumed = position
+                    if (skipPartialFirstLine) {
+                        skipPartialFirstLine = false
+                    } else {
+                        parseLogLine(line)?.let { entries.add(it) }
+                    }
+                } else {
+                    lineBytes.write(byte)
+                }
+            }
+            // consumed sits just past the last fully-read line; a trailing partial line
+            // (lineBytes non-empty at EOF) is deliberately left for the next read.
         }
-        return entries
+        return entries to consumed
     }
 
     private fun parseLogLine(line: String): LogEntry? {

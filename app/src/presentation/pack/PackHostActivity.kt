@@ -3,6 +3,9 @@ package com.suanran.dreambox.presentation.pack
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -15,20 +18,35 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.text.InputType
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import android.util.Log
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import com.suanran.dreambox.data.logging.AppLogBuffer
+import com.suanran.dreambox.core.contract.BackupPasswordException
+import com.suanran.dreambox.core.contract.BackupPasswordRequiredException
+import com.suanran.dreambox.core.contract.BackupRestoreConfirmationRequiredException
+import com.suanran.dreambox.core.contract.BackupRestoreInspection
 import com.suanran.dreambox.core.pack.PackBridgeDispatcher
 import com.suanran.dreambox.core.pack.PackCallback
+import com.suanran.dreambox.core.pack.PackTrust
+import com.suanran.dreambox.core.pack.PackTrustEntry
+import com.suanran.dreambox.locale.FlyTxt
 import dalvik.system.DexClassLoader
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.security.MessageDigest
+import java.text.DateFormat
+import java.util.Date
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 通用功能包宿主：本体里唯一的包容器，不含任何具体包的逻辑。
@@ -44,18 +62,37 @@ class PackHostActivity : Activity() {
 
     private lateinit var webView: WebView
     private var dispatcher: PackBridgeDispatcher? = null
-    private val io = Executors.newCachedThreadPool()
+    // C-24：桥分发线程池有界，页面脚本刷调用不能无限开线程。
+    private val io = Executors.newFixedThreadPool(4)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /** addListener 注册表：pluginId|eventName -> callbackId 集合。 */
     private val listeners = mutableMapOf<String, MutableSet<String>>()
 
     private lateinit var packDir: File
+    private lateinit var trust: PackTrustEntry
     private var pluginHeadersJson: String = "[]"
     private var hostBackupAllowed: Boolean = false
+
+    /** HostBackup 一次只跑一个：包内 JS 连点/刷调用不能叠弹口令框或并发读写 host-backup.zip。 */
+    private val hostBackupBusy = AtomicBoolean(false)
+
+    /** 当前宿主备份弹窗（仅主线程读写），onDestroy 时关掉，避免窗口泄漏。 */
+    private var hostBackupDialog: AlertDialog? = null
     private var hostKernelAllowed: Boolean = false
     private var hostSectAllowed: Boolean = false
     private var hostRebirthAllowed: Boolean = false
+
+    /**
+     * C-01：桥只对当前主框架页面为本包 origin 时开放。外部页被导航拦截
+     * 挡在 WebView 之外（改走系统浏览器），此标志是第二道闸：任何时刻
+     * 主框架不在 https://<packId>.pack.local/ 上，postMessage 一律丢弃。
+     */
+    @Volatile
+    private var bridgePageTrusted: Boolean = false
+
+    /** 每包独立 origin，localStorage/IndexedDB 不跨包共享（C-09）。 */
+    private val packOriginHost: String get() = "${trust.id}.pack.local"
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -75,25 +112,46 @@ class PackHostActivity : Activity() {
         packDir = File(dirPath)
         title = packName
 
-        pluginHeadersJson = readPackPluginHeaders()
-        hostBackupAllowed = runCatching {
-            val marker = File(packDir, "pack.json")
-            marker.isFile && JSONObject(marker.readText()).optBoolean("hostBackup", false)
-        }.getOrDefault(false)
-        hostKernelAllowed = runCatching {
-            val marker = File(packDir, "pack.json")
-            marker.isFile && JSONObject(marker.readText()).optBoolean("hostKernel", false)
-        }.getOrDefault(false)
-        hostSectAllowed = runCatching {
-            val marker = File(packDir, "pack.json")
-            marker.isFile && JSONObject(marker.readText()).optBoolean("hostSect", false)
-        }.getOrDefault(false)
-        hostRebirthAllowed = runCatching {
-            val marker = File(packDir, "pack.json")
-            marker.isFile && JSONObject(marker.readText()).optBoolean("hostRebirth", false)
-        }.getOrDefault(false)
+        // C-02/C-03：宿主白名单为准。未登记的包拒绝打开；包目录内
+        // pack.json 的 id/version/entry 必须与白名单一致，pack.json
+        // 自声明的 host* 特权一律不作为授权依据。
+        val trustEntry = PackTrust.entryOf(packId)
+        if (trustEntry == null) {
+            AppLogBuffer.forceAdd(Log.ERROR, "Pack", "未登记功能包拒绝打开 id=$packId")
+            Toast.makeText(this, "未知功能包，已拒绝打开", Toast.LENGTH_LONG).show()
+            finish(); return
+        }
+        trust = trustEntry
+        val markerJson = runCatching {
+            JSONObject(File(packDir, "pack.json").readText())
+        }.getOrNull()
+        if (markerJson == null ||
+            markerJson.optString("id") != trust.id ||
+            markerJson.optString("version") != trust.version ||
+            entryClass != trust.entryClass
+        ) {
+            AppLogBuffer.forceAdd(
+                Log.ERROR, "Pack",
+                "功能包与宿主白名单不符，拒绝打开 id=$packId " +
+                    "markerId=${markerJson?.optString("id")} markerVer=${markerJson?.optString("version")} entry=$entryClass",
+            )
+            Toast.makeText(this, "功能包校验失败，已拒绝打开", Toast.LENGTH_LONG).show()
+            finish(); return
+        }
+
+        pluginHeadersJson = buildPluginHeaders()
+        hostBackupAllowed = trust.allowsHostPlugin("HostBackup")
+        hostKernelAllowed = trust.allowsHostPlugin("HostKernel")
+        hostSectAllowed = trust.allowsHostPlugin("HostSect")
+        hostRebirthAllowed = trust.allowsHostPlugin("HostRebirth")
         requestPackPermissions()
         dispatcher = loadDispatcher(entryClass)
+        // 有原生入口的包 dex 校验/加载失败即整包拒绝，不留一个只有
+        // 网页+宿主桥的半成品容器（iptest 等无桥包 pluginMethods 为空，
+        // 但仍有入口类，同样要求 dex 通过校验）。
+        if (dispatcher == null) {
+            finish(); return
+        }
 
         webView = WebView(this)
         setContentView(webView)
@@ -104,6 +162,15 @@ class PackHostActivity : Activity() {
             allowFileAccess = false
             allowContentAccess = false
             builtInZoomControls = false
+            // C-01：不开多窗口，window.open 不得在本 WebView 内顶层导航到
+            // 外部站（桥对象跨导航不摘除）；外部链接由导航拦截改走系统浏览器。
+            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = false
+            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
         }
         webView.addJavascriptInterface(AndroidBridge(), "androidBridge")
         webView.webViewClient = PackWebViewClient()
@@ -128,8 +195,16 @@ class PackHostActivity : Activity() {
                     .show()
                 return true
             }
+
+            // C-01：拒绝新建窗口；外部报告链接由 shouldOverrideUrlLoading
+            // 拦截后交系统浏览器打开，不在本容器内加载。
+            override fun onCreateWindow(
+                view: WebView?, isDialog: Boolean, isUserGesture: Boolean,
+                resultMsg: android.os.Message?,
+            ): Boolean = false
         }
-        webView.loadUrl("https://pack.local/index.html")
+        bridgePageTrusted = true
+        webView.loadUrl("https://$packOriginHost/index.html")
         // 全面屏手势返回（预测性返回）走 OnBackInvoked 体系、不会调用旧 onBackPressed 覆写，
         // 必须显式注册回调走同一套逻辑，否则手势一划就直接退出功能包（真机实测）。
         if (Build.VERSION.SDK_INT >= 33) {
@@ -173,6 +248,9 @@ class PackHostActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // 关宿主备份弹窗会走其取消路径：清零口令、删待恢复文件、回 JS 取消。
+        runCatching { hostBackupDialog?.dismiss() }
+        hostBackupDialog = null
         if (Build.VERSION.SDK_INT >= 33) {
             backInvokedCallback?.let { runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) } }
             backInvokedCallback = null
@@ -193,28 +271,31 @@ class PackHostActivity : Activity() {
 
     // ── 包元数据 ──────────────────────────────────────────────
 
-    /** pack.json 里的 pluginHeaders 原样给网页；缺省给芷湘包的已知插件面。 */
-    private fun readPackPluginHeaders(): String {
-        val marker = File(packDir, "pack.json")
-        if (marker.isFile) {
-            runCatching {
-                val json = JSONObject(marker.readText())
-                val headers = json.optJSONArray("pluginHeaders")
-                if (headers != null) return headers.toString()
+    /**
+     * PluginHeaders 只按宿主白名单生成（C-01/C-03）：pack.json 自声明的
+     * pluginHeaders 不再原样下发，包多声明的方法 JS 侧连代理都生成不了，
+     * native 侧分发还会再按白名单拒一次。
+     */
+    private fun buildPluginHeaders(): String {
+        val headers = JSONArray()
+        for ((pluginId, methods) in trust.pluginMethods) {
+            val methodArr = JSONArray()
+            for (m in methods.sorted()) {
+                methodArr.put(JSONObject().put("name", m).put("rtype", "promise"))
             }
+            methodArr.put(JSONObject().put("name", "addListener").put("rtype", "callback"))
+            methodArr.put(JSONObject().put("name", "removeListener").put("rtype", "callback"))
+            headers.put(JSONObject().put("name", pluginId).put("methods", methodArr))
         }
-        return DEFAULT_PLUGIN_HEADERS
+        return headers.toString()
     }
 
-    /** 包在 pack.json 的 permissions 里声明需要的运行时权限，宿主在打开时统一申请。 */
+    /**
+     * C-15：只申请宿主白名单内的权限；pack.json 多声明的敏感权限
+     * （相机/定位/全文件等）直接忽略，不弹系统授权框。
+     */
     private fun requestPackPermissions() {
-        val marker = File(packDir, "pack.json")
-        if (!marker.isFile) return
-        val wanted = runCatching {
-            val arr = JSONObject(marker.readText()).optJSONArray("permissions") ?: return
-            (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
-        }.getOrDefault(emptyList())
-        val missing = wanted.filter {
+        val missing = trust.permissions.filter {
             checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
         }
         if (missing.isNotEmpty()) {
@@ -226,18 +307,29 @@ class PackHostActivity : Activity() {
         if (entryClass.isBlank()) return null
         val dex = File(packDir, "plugins.dex")
         if (!dex.isFile) return null
-        // 审计 1.201：pack.json 声明 dexSha256 时先验 dex 哈希，不符拒绝加载。
-        // 未声明时保持原行为（现有 5 个包暂无该字段，不因此断供）。
-        val expectedDexSha = runCatching {
+        // C-02 fail-closed：dexSha256 由 build-pack.sh 对实算 dex 生成
+        // 并写入组装后的 pack.json（禁手填）。缺失/格式不对/与实算不符
+        // 一律拒绝加载；宿主白名单钉死哈希（CI 回填）存在时还必须与之
+        // 一致，整包替换（连 pack.json 一起换）也过不了。
+        // 注意：旧版已装包没有 dexSha256，升级后会被拒绝，需在插件页
+        // 重新下载新流水线打出的包——这是预期行为，不做 fail-open 兼容。
+        val declaredDexSha = runCatching {
             JSONObject(File(packDir, "pack.json").readText()).optString("dexSha256")
-        }.getOrDefault("")
-        if (expectedDexSha.isNotBlank()) {
-            val actualDexSha = runCatching { sha256Hex(dex) }.getOrNull()
-            if (actualDexSha == null || !actualDexSha.equals(expectedDexSha.trim(), ignoreCase = true)) {
-                AppLogBuffer.forceAdd(Log.ERROR, "Pack", "原生代码 SHA-256 不符，拒绝加载 dir=${packDir.name}")
-                Toast.makeText(this, "插件原生代码校验失败，已拒绝加载", Toast.LENGTH_LONG).show()
-                return null
-            }
+        }.getOrDefault("").trim().lowercase()
+        val actualDexSha = runCatching { sha256Hex(dex) }.getOrNull()
+        val shaOk = actualDexSha != null &&
+            declaredDexSha.matches(Regex("[0-9a-f]{64}")) &&
+            actualDexSha.equals(declaredDexSha, ignoreCase = true) &&
+            (trust.dexSha256.isBlank() ||
+                actualDexSha.equals(trust.dexSha256.trim(), ignoreCase = true))
+        if (!shaOk) {
+            AppLogBuffer.forceAdd(
+                Log.ERROR, "Pack",
+                "原生代码 SHA-256 校验失败，拒绝加载 id=${trust.id} " +
+                    "declared=${declaredDexSha.take(12)} pinned=${trust.dexSha256.take(12)} actual=${actualDexSha?.take(12)}",
+            )
+            Toast.makeText(this, "插件原生代码校验失败，已拒绝加载，请重新下载该插件", Toast.LENGTH_LONG).show()
+            return null
         }
         return runCatching {
             // Android 14+：动态加载的 dex 必须只读。
@@ -277,61 +369,120 @@ class PackHostActivity : Activity() {
     inner class AndroidBridge {
         @JavascriptInterface
         fun postMessage(message: String) {
+            // C-01：主框架不在本包 origin 时桥整体关闭（外部页即使
+            // somehow 加载进来也调不到原生）。
+            if (!bridgePageTrusted) return
+            if (message.length > MAX_BRIDGE_MESSAGE_BYTES) return
             val data = runCatching { JSONObject(message) }.getOrNull() ?: return
             val callbackId = data.optString("callbackId")
             val pluginId = data.optString("pluginId")
             val method = data.optString("methodName")
             val options = data.optJSONObject("options") ?: JSONObject()
-            if (method == "addListener") {
-                val eventName = options.optString("eventName")
-                if (eventName.isNotBlank()) {
-                    val key = "$pluginId|$eventName"
-                    synchronized(listeners) { listeners.getOrPut(key) { mutableSetOf() }.add(callbackId) }
+            if (method == "addListener" || method == "removeListener") {
+                // 监听只许挂在白名单插件上；注册表有上限（C-24）。
+                if (!trust.pluginMethods.containsKey(pluginId)) {
+                    sendResult(callbackId, success = false, dataJson = null, error = "插件未授权 $pluginId")
+                    return
                 }
-                sendResult(callbackId, success = true, dataJson = "{}", save = true)
-                return
-            }
-            if (method == "removeListener") {
-                val target = options.optString("callbackId")
-                synchronized(listeners) { listeners.values.forEach { it.remove(target) } }
-                sendResult(callbackId, success = true, dataJson = "{}", save = false)
-                return
-            }
-            if (pluginId == "HostBackup") {
-                handleHostBackup(callbackId, method, options)
-                return
-            }
-            if (pluginId == "HostKernel") {
-                handleHostKernel(callbackId, method, options)
-                return
-            }
-            if (pluginId == "HostSect") {
-                handleHostSect(callbackId, method, options)
-                return
-            }
-            if (pluginId == "HostRebirth") {
-                handleHostRebirth(callbackId, method, options)
-                return
-            }
-            val current = dispatcher
-            if (current == null) {
-                sendResult(callbackId, success = false, dataJson = null, error = "插件原生代码不可用（$pluginId 未实现）")
-                return
-            }
-            io.execute {
-                val handled = runCatching {
-                    current.dispatch(pluginId, method, options.toString(), PackCallback { success, dataJson, error ->
-                        sendResult(callbackId, success, dataJson, error)
-                    })
-                }.onFailure {
-                    AppLogBuffer.forceAdd(
-                        Log.ERROR, "Pack",
-                        "dispatch 异常 $pluginId.$method dir=${packDir.name}\n" + Log.getStackTraceString(it),
-                    )
-                }.getOrDefault(false)
-                if (!handled) {
-                    sendResult(callbackId, success = false, dataJson = null, error = "插件未实现 $pluginId.$method")
+                if (method == "addListener") {
+                    val eventName = options.optString("eventName")
+                    if (eventName.isNotBlank() && callbackId.isNotBlank()) {
+                        val key = "$pluginId|$eventName"
+                        synchronized(listeners) {
+                            val total = listeners.values.sumOf { it.size }
+                            if (total < MAX_LISTENERS) {
+                                listeners.getOrPut(key) { mutableSetOf() }.add(callbackId)
+                            }
+                        }
+                    }
+                    sendResult(callbackId, success = true, dataJson = "{}", save = true)
+                } else {
+                    val target = options.optString("callbackId")
+                    synchronized(listeners) { listeners.values.forEach { it.remove(target) } }
+                    sendResult(callbackId, success = true, dataJson = "{}", save = false)
                 }
+                return
+            }
+            // C-01/C-03：native 侧方法白名单，pluginHeaders 之外的方法
+            // （含自声明的 Host* 宿主桥）一律拒绝，不进 dispatcher。
+            if (!trust.allows(pluginId, method)) {
+                AppLogBuffer.forceAdd(Log.WARN, "Pack", "桥方法未授权已拒绝 ${trust.id} $pluginId.$method")
+                sendResult(callbackId, success = false, dataJson = null, error = "该插件未授权调用 $pluginId.$method")
+                return
+            }
+            // C-16：敏感方法宿主原生确认，确认不只靠页面 JS；
+            // connect 接受新 hostkey 指纹时同样确认，指纹决定不由 JS 单独做主。
+            // HostBackup 例外：它有更强的自有宿主流程（导出双口令框、导入
+            // inspect 后敏感清单确认），不再叠一层通用确认框。
+            val needsConfirm = (pluginId != "HostBackup" &&
+                "$pluginId.$method" in PackTrust.sensitiveMethods) ||
+                (pluginId == "SshTerm" && method == "connect" && options.optBoolean("acceptNewHostKey", false))
+            if (needsConfirm) {
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) {
+                        sendResult(callbackId, success = false, dataJson = null, error = "已取消")
+                        return@post
+                    }
+                    AlertDialog.Builder(this@PackHostActivity)
+                        .setTitle("确认操作")
+                        .setMessage(sensitiveConfirmText(pluginId, method))
+                        .setPositiveButton("确定") { _, _ -> dispatchBridge(callbackId, pluginId, method, options) }
+                        .setNegativeButton("取消") { _, _ ->
+                            sendResult(callbackId, success = false, dataJson = null, error = "已取消")
+                        }
+                        .setOnCancelListener {
+                            sendResult(callbackId, success = false, dataJson = null, error = "已取消")
+                        }
+                        .show()
+                }
+                return
+            }
+            dispatchBridge(callbackId, pluginId, method, options)
+        }
+    }
+
+    private fun sensitiveConfirmText(pluginId: String, method: String): String = when ("$pluginId.$method") {
+        "HostBackup.export" -> "将导出包含全部配置与凭据的全量备份，继续？"
+        "HostBackup.import" -> "将用备份覆盖当前全部数据，继续？"
+        "SshTerm.exportBackup" -> "将导出全部服务器凭据的加密迁移包，继续？"
+        "SshTerm.importBackup" -> "将导入迁移包并可能覆盖现有服务器记录，继续？"
+        "SshTerm.deleteServer" -> "将删除该服务器记录，继续？"
+        "SshTerm.connect" -> "服务器指纹是首次出现或已变化，确认信任并继续连接？"
+        "NodeForge.deleteDeployKey" -> "将删除部署钥匙，继续？"
+        "NodeForge.importDeployKey", "NodeForge.genDeployKey" -> "将生成/导入部署钥匙，继续？"
+        "NodeForge.importSubscription", "SshTerm.importSubscription" -> "将把节点订阅导入梦盒配置，继续？"
+        "NodeForge.importLocalConfig" -> "将把本地配置导入梦盒，继续？"
+        "NodeForge.saveTextFile" -> "将把文本文件写入公共下载目录，继续？"
+        "WebDav.restorePrepare" -> "将从 WebDAV 下载备份准备恢复，继续？"
+        "WebDav.saveConfig" -> "将保存 WebDAV 服务器与账号配置，继续？"
+        else -> "确认执行 $pluginId.$method？"
+    }
+
+    private fun dispatchBridge(callbackId: String, pluginId: String, method: String, options: JSONObject) {
+        when (pluginId) {
+            "HostBackup" -> { handleHostBackup(callbackId, method, options); return }
+            "HostKernel" -> { handleHostKernel(callbackId, method, options); return }
+            "HostSect" -> { handleHostSect(callbackId, method, options); return }
+            "HostRebirth" -> { handleHostRebirth(callbackId, method, options); return }
+        }
+        val current = dispatcher
+        if (current == null) {
+            sendResult(callbackId, success = false, dataJson = null, error = "插件原生代码不可用（$pluginId 未实现）")
+            return
+        }
+        io.execute {
+            val handled = runCatching {
+                current.dispatch(pluginId, method, options.toString(), PackCallback { success, dataJson, error ->
+                    sendResult(callbackId, success, dataJson, error)
+                })
+            }.onFailure {
+                AppLogBuffer.forceAdd(
+                    Log.ERROR, "Pack",
+                    "dispatch 异常 $pluginId.$method dir=${packDir.name}\n" + Log.getStackTraceString(it),
+                )
+            }.getOrDefault(false)
+            if (!handled) {
+                sendResult(callbackId, success = false, dataJson = null, error = "插件未实现 $pluginId.$method")
             }
         }
     }
@@ -1016,43 +1167,405 @@ class PackHostActivity : Activity() {
     }
 
     /**
-     * 宿主备份桥（插件化 WebDAV 等包用）：只有 pack.json 声明 "hostBackup": true 的包能调。
-     * export 把全量备份 zip 写进包目录；import 从包目录读 zip 执行恢复（恢复会停核心重应用，
-     * 与本体「恢复数据」同一条路）。文件名只取 basename，防路径穿越。
+     * 宿主备份桥（插件化 WebDAV 等包用）：只有宿主白名单允许 HostBackup 的包能调。
+     *
+     * 协议与旧包兼容：方法名仍是 export/import，文件仍是包目录固定名
+     * host-backup.zip，成功结果仍含 file（export 另含 size），包侧无需改。
+     * 变化只在宿主侧流程，口令永远不经包内 JS：
+     * - export：宿主原生口令框（双输入、至少 8 位）→ exportEncryptedBackup
+     *   加密写包目录。不再明文导出，也不接受 JS 在 options 里传口令。
+     * - import：先 inspectBackup → 宿主原生敏感清单/明文警告确认 → 带
+     *   confirmSensitiveItems/acknowledgePlaintextBackup 标志恢复。加密包先弹
+     *   宿主口令框，错口令留在流程内报错可重试；旧明文包走清单确认后恢复。
+     * - 取消/失败/成功都清零口令；import 的 host-backup.zip 终局即删
+     *   （错口令重试期间保留），export 取消/失败删残留与半成品。
+     * 口令不进日志、不回传 JS（结果与错误文案都不含口令）。
      */
     private fun handleHostBackup(callbackId: String, method: String, options: JSONObject) {
+        // options 不读：文件名固定，口令只许宿主框输入，JS 传什么都不采信。
         if (!hostBackupAllowed) {
             sendResult(callbackId, success = false, dataJson = null, error = "该插件未声明 hostBackup 权限")
             return
         }
-        io.execute {
+        if (method != "export" && method != "import") {
+            sendResult(callbackId, success = false, dataJson = null, error = "未知方法 $method")
+            return
+        }
+        if (!hostBackupBusy.compareAndSet(false, true)) {
+            sendResult(
+                callbackId, success = false, dataJson = null,
+                error = FlyTxt.MetaFeature.Backup.PackBackupBusy,
+            )
+            return
+        }
+        if (method == "export") {
+            mainHandler.post { showHostBackupExportDialog(callbackId) }
+        } else {
+            inspectHostBackup(callbackId, password = null)
+        }
+    }
+
+    private fun hostBackupFile(): File = File(packDir, "host-backup.zip")
+
+    private fun hostBackupRepo() =
+        org.koin.core.context.GlobalContext.get()
+            .get<com.suanran.dreambox.core.contract.BackupDataSource>()
+
+    /** 终局：释放 busy 并回 JS。调用前须已清零口令、处理好文件。 */
+    private fun finishHostBackup(callbackId: String, success: Boolean, dataJson: String?, error: String?) {
+        hostBackupBusy.set(false)
+        sendResult(callbackId, success, dataJson, error)
+    }
+
+    private fun cancelHostBackup(callbackId: String, deleteFile: Boolean) {
+        if (deleteFile) runCatching { hostBackupFile().delete() }
+        finishHostBackup(
+            callbackId, success = false, dataJson = null,
+            error = FlyTxt.MetaFeature.Backup.PackBackupCancelled,
+        )
+    }
+
+    private fun failHostBackup(callbackId: String, method: String, e: Throwable, deleteFile: Boolean) {
+        // 只记方法与堆栈，绝不记 options/口令；错误回 JS 的文案同样不含口令。
+        AppLogBuffer.forceAdd(Log.ERROR, "Pack", "HostBackup.$method 失败\n" + Log.getStackTraceString(e))
+        if (deleteFile) runCatching { hostBackupFile().delete() }
+        finishHostBackup(callbackId, success = false, dataJson = null, error = e.message ?: "备份桥失败")
+    }
+
+    /** io 池已关停（Activity 销毁竞态）时走取消终局，不让 busy/口令悬空。 */
+    private fun executeHostBackupIo(onRejected: () -> Unit, block: () -> Unit) {
+        try {
+            io.execute(block)
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            onRejected()
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun hostBackupPasswordField(hint: String): EditText = EditText(this).apply {
+        this.hint = hint
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        isSingleLine = true
+        // 口令框不参与自动填充/学习，避免口令被输入法或填充服务留存。
+        if (Build.VERSION.SDK_INT >= 26) {
+            importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+    }
+
+    /** 取出口令并立即清空输入框；不经 String 中转。 */
+    private fun takePassword(field: EditText): CharArray {
+        val chars = CharArray(field.length())
+        if (chars.isNotEmpty()) field.text.getChars(0, chars.size, chars, 0)
+        field.text.clear()
+        return chars
+    }
+
+    /**
+     * 宿主备份弹窗骨架（主线程调用）：确定按钮校验不过不关框（[onPositive]
+     * 返回 false）；取消/返回键/点外/onDestroy 关闭统一走 [onCancel] 一次。
+     */
+    private fun showHostBackupDialog(
+        title: String,
+        confirmText: String,
+        content: android.view.View,
+        onPositive: () -> Boolean,
+        onCancel: () -> Unit,
+    ) {
+        if (isFinishing || isDestroyed) {
+            onCancel()
+            return
+        }
+        val settled = AtomicBoolean(false)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(content)
+            .setPositiveButton(confirmText, null)
+            .setNegativeButton(FlyTxt.Component.Button.Cancel, null)
+            .setOnDismissListener {
+                if (hostBackupDialog === it) hostBackupDialog = null
+                if (!settled.get()) onCancel()
+            }
+            .create()
+        hostBackupDialog = dialog
+        runCatching { dialog.show() }.onFailure {
+            hostBackupDialog = null
+            if (settled.compareAndSet(false, true)) onCancel()
+            return
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            if (onPositive()) {
+                settled.set(true)
+                dialog.dismiss()
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener { dialog.dismiss() }
+    }
+
+    private fun hostBackupDialogColumn(vararg views: android.view.View): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            views.forEach { addView(it) }
+        }
+
+    // ── export：宿主口令框 → 加密导出 ──────────────────────────
+
+    private fun showHostBackupExportDialog(callbackId: String) {
+        val summary = TextView(this).apply {
+            text = FlyTxt.MetaFeature.Backup.ExportPasswordSummary + "\n" +
+                FlyTxt.MetaFeature.Backup.PackBackupPasswordHostOnly
+        }
+        val passwordField = hostBackupPasswordField(FlyTxt.MetaFeature.Backup.PasswordLabel)
+        val confirmField = hostBackupPasswordField(FlyTxt.MetaFeature.Backup.PasswordConfirmLabel)
+        val errorView = TextView(this).apply { visibility = android.view.View.GONE }
+        showHostBackupDialog(
+            title = FlyTxt.MetaFeature.Backup.ExportPasswordTitle,
+            confirmText = FlyTxt.MetaFeature.Backup.BackupTitle,
+            content = hostBackupDialogColumn(summary, passwordField, confirmField, errorView),
+            onPositive = {
+                val password = takePassword(passwordField)
+                val confirm = takePassword(confirmField)
+                val error = when {
+                    password.size < 8 -> FlyTxt.MetaFeature.Backup.PasswordTooShort
+                    !password.contentEquals(confirm) -> FlyTxt.MetaFeature.Backup.PasswordMismatch
+                    else -> null
+                }
+                confirm.fill('\u0000')
+                if (error != null) {
+                    password.fill('\u0000')
+                    errorView.text = error
+                    errorView.visibility = android.view.View.VISIBLE
+                    false
+                } else {
+                    // 口令所有权转交导出任务，用后清零。
+                    runHostBackupExport(callbackId, password)
+                    true
+                }
+            },
+            onCancel = {
+                passwordField.text.clear()
+                confirmField.text.clear()
+                // 取消也清掉可能残留的旧备份文件，不留明文在包目录。
+                cancelHostBackup(callbackId, deleteFile = true)
+            },
+        )
+    }
+
+    private fun runHostBackupExport(callbackId: String, password: CharArray) {
+        executeHostBackupIo(onRejected = {
+            password.fill('\u0000')
+            cancelHostBackup(callbackId, deleteFile = true)
+        }) {
+            val out = hostBackupFile()
             val result = runCatching {
-                val repo = org.koin.core.context.GlobalContext.get().get<com.suanran.dreambox.core.contract.BackupDataSource>()
-                when (method) {
-                    "export" -> {
-                        val out = File(packDir, "host-backup.zip")
-                        kotlinx.coroutines.runBlocking {
-                            java.io.FileOutputStream(out).use { repo.exportBackup(it) }
-                        }
-                        JSONObject().put("file", out.name).put("size", out.length()).toString()
-                    }
-                    "import" -> {
-                        val name = File(options.optString("file", "host-backup.zip")).name
-                        val input = File(packDir, name)
-                        require(input.isFile) { "包目录里没有 $name" }
-                        kotlinx.coroutines.runBlocking {
-                            java.io.FileInputStream(input).use { repo.restoreBackup(it) }
-                        }
-                        JSONObject().put("file", name).toString()
-                    }
-                    else -> throw IllegalArgumentException("未知方法 $method")
+                // 覆盖前先清掉可能残留的旧明文全量备份（C-28）。
+                runCatching { out.delete() }
+                kotlinx.coroutines.runBlocking {
+                    java.io.FileOutputStream(out).use { hostBackupRepo().exportEncryptedBackup(it, password) }
+                }
+                JSONObject().put("file", out.name).put("size", out.length())
+                    .put("encrypted", true).toString()
+            }
+            password.fill('\u0000')
+            result.onSuccess { data -> finishHostBackup(callbackId, success = true, dataJson = data, error = null) }
+                .onFailure { e -> failHostBackup(callbackId, "export", e, deleteFile = true) }
+        }
+    }
+
+    // ── import：inspect →（口令）→ 清单确认 → 带标志恢复 ────────
+
+    /**
+     * 检查待恢复包。[password] 所有权转入本函数：错口令/失败清零；
+     * 检查通过则留给清单确认后的恢复，恢复/取消时清零。
+     */
+    private fun inspectHostBackup(callbackId: String, password: CharArray?) {
+        executeHostBackupIo(onRejected = {
+            password?.fill('\u0000')
+            cancelHostBackup(callbackId, deleteFile = true)
+        }) {
+            val input = hostBackupFile()
+            if (!input.isFile) {
+                password?.fill('\u0000')
+                finishHostBackup(
+                    callbackId, success = false, dataJson = null,
+                    error = FlyTxt.MetaFeature.Backup.PackBackupMissingFile,
+                )
+                return@executeHostBackupIo
+            }
+            val result = runCatching {
+                kotlinx.coroutines.runBlocking {
+                    java.io.FileInputStream(input).use { hostBackupRepo().inspectBackup(it, password) }
                 }
             }
-            result.onSuccess { data ->
-                sendResult(callbackId, success = true, dataJson = data, error = null)
+            result.onSuccess { inspection ->
+                mainHandler.post { showHostBackupInspectionDialog(callbackId, inspection, password) }
             }.onFailure { e ->
-                AppLogBuffer.forceAdd(Log.ERROR, "Pack", "HostBackup.$method 失败\n" + Log.getStackTraceString(e))
-                sendResult(callbackId, success = false, dataJson = null, error = e.message ?: "备份桥失败")
+                when (e) {
+                    is BackupPasswordRequiredException -> {
+                        password?.fill('\u0000')
+                        mainHandler.post { showHostBackupPasswordDialog(callbackId, error = null) }
+                    }
+                    is BackupPasswordException -> {
+                        // 错口令可重试：文件保留，口令清零，框内报错。
+                        password?.fill('\u0000')
+                        mainHandler.post {
+                            showHostBackupPasswordDialog(
+                                callbackId,
+                                error = FlyTxt.MetaFeature.Backup.RestorePasswordWrong,
+                            )
+                        }
+                    }
+                    else -> {
+                        password?.fill('\u0000')
+                        failHostBackup(callbackId, "import", e, deleteFile = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showHostBackupPasswordDialog(callbackId: String, error: String?) {
+        val summary = TextView(this).apply {
+            text = FlyTxt.MetaFeature.Backup.RestorePasswordSummary + "\n" +
+                FlyTxt.MetaFeature.Backup.PackBackupPasswordHostOnly
+        }
+        val passwordField = hostBackupPasswordField(FlyTxt.MetaFeature.Backup.PasswordLabel)
+        val errorView = TextView(this).apply {
+            text = error.orEmpty()
+            visibility = if (error == null) android.view.View.GONE else android.view.View.VISIBLE
+        }
+        showHostBackupDialog(
+            title = FlyTxt.MetaFeature.Backup.RestorePasswordTitle,
+            confirmText = FlyTxt.Component.Button.Confirm,
+            content = hostBackupDialogColumn(summary, passwordField, errorView),
+            onPositive = {
+                val password = takePassword(passwordField)
+                if (password.isEmpty()) {
+                    errorView.text = FlyTxt.MetaFeature.Backup.RestorePasswordWrong
+                    errorView.visibility = android.view.View.VISIBLE
+                    false
+                } else {
+                    inspectHostBackup(callbackId, password)
+                    true
+                }
+            },
+            onCancel = {
+                passwordField.text.clear()
+                cancelHostBackup(callbackId, deleteFile = true)
+            },
+        )
+    }
+
+    private fun showHostBackupInspectionDialog(
+        callbackId: String,
+        inspection: BackupRestoreInspection,
+        password: CharArray?,
+    ) {
+        val createdAtText = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+            .format(Date(inspection.createdAt))
+        val message = buildString {
+            append(FlyTxt.MetaFeature.Backup.RestoreConfirmMessage)
+            append("\n\n")
+            append(
+                if (inspection.encrypted) {
+                    FlyTxt.MetaFeature.Backup.RestoreInspectionEncrypted
+                        .format(inspection.appVersion, createdAtText)
+                } else {
+                    FlyTxt.MetaFeature.Backup.RestoreInspectionPlaintext
+                        .format(inspection.appVersion, createdAtText)
+                }
+            )
+            append("\n\n")
+            append(FlyTxt.MetaFeature.Backup.RestoreSensitiveItemsTitle)
+            if (inspection.sensitiveItems.isEmpty()) {
+                append("\n").append(FlyTxt.MetaFeature.Backup.RestoreNoSensitiveItems)
+            } else {
+                // 清单文案由数据层生成（不含密钥原文），原样逐项展示。
+                inspection.sensitiveItems.forEach { append("\n• ").append(it) }
+            }
+            if (inspection.warnings.isNotEmpty()) {
+                append("\n\n").append(FlyTxt.MetaFeature.Backup.RestoreWarningsTitle)
+                inspection.warnings.forEach { append("\n• ").append(it) }
+            }
+        }
+        val textView = TextView(this).apply { text = message }
+        val scroll = ScrollView(this).apply {
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            addView(textView)
+        }
+        showHostBackupDialog(
+            title = FlyTxt.MetaFeature.Backup.RestoreConfirmTitle,
+            confirmText = FlyTxt.MetaFeature.Backup.RestoreTitle,
+            content = scroll,
+            onPositive = {
+                runHostBackupImport(callbackId, inspection, password)
+                true
+            },
+            onCancel = {
+                password?.fill('\u0000')
+                cancelHostBackup(callbackId, deleteFile = true)
+            },
+        )
+    }
+
+    /** 清单确认后真正恢复；[password] 所有权转入，用后清零（重试路径除外，见下）。 */
+    private fun runHostBackupImport(
+        callbackId: String,
+        inspection: BackupRestoreInspection,
+        password: CharArray?,
+    ) {
+        executeHostBackupIo(onRejected = {
+            password?.fill('\u0000')
+            cancelHostBackup(callbackId, deleteFile = true)
+        }) {
+            val input = hostBackupFile()
+            val result = runCatching {
+                kotlinx.coroutines.runBlocking {
+                    java.io.FileInputStream(input).use {
+                        hostBackupRepo().restoreBackup(
+                            input = it,
+                            password = password,
+                            confirmSensitiveItems = true,
+                            acknowledgePlaintextBackup = !inspection.encrypted,
+                        )
+                    }
+                }
+                JSONObject().put("file", input.name)
+                    .put("encrypted", inspection.encrypted).toString()
+            }
+            result.onSuccess { data ->
+                password?.fill('\u0000')
+                // 恢复后立即删除包目录里的全量备份，成败都删（C-28）。
+                runCatching { input.delete() }
+                finishHostBackup(callbackId, success = true, dataJson = data, error = null)
+            }.onFailure { e ->
+                when (e) {
+                    // inspect 与 restore 之间文件被换成加密包/口令不对：回口令框重试，文件保留。
+                    is BackupPasswordRequiredException, is BackupPasswordException -> {
+                        password?.fill('\u0000')
+                        mainHandler.post {
+                            showHostBackupPasswordDialog(
+                                callbackId,
+                                error = if (e is BackupPasswordException) {
+                                    FlyTxt.MetaFeature.Backup.RestorePasswordWrong
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                    }
+                    // 文件被换导致清单变化：展示新清单重新确认，口令保留待恢复。
+                    is BackupRestoreConfirmationRequiredException -> {
+                        mainHandler.post {
+                            showHostBackupInspectionDialog(callbackId, e.inspection, password)
+                        }
+                    }
+                    else -> {
+                        password?.fill('\u0000')
+                        failHostBackup(callbackId, "import", e, deleteFile = true)
+                    }
+                }
             }
         }
     }
@@ -1163,12 +1676,18 @@ class PackHostActivity : Activity() {
             put("callbackId", callbackId)
             put("success", success)
             put("save", save)
-            if (dataJson != null) runCatching { put("data", JSONObject(dataJson)) }
-                .onFailure { runCatching { put("data", JSONArray(dataJson)) } }
+            if (dataJson != null) {
+                // C-24：标量结果（数字/布尔/字符串）不再静默丢弃。
+                val parsed = runCatching { JSONObject(dataJson) }.getOrNull()
+                    ?: runCatching { JSONArray(dataJson) }.getOrNull()
+                    ?: dataJson.toLongOrNull() ?: dataJson.toDoubleOrNull()
+                    ?: dataJson.toBooleanStrictOrNull() ?: dataJson
+                put("data", parsed)
+            }
             if (error != null) put("error", JSONObject().put("message", error))
         }
         mainHandler.post {
-            if (::webView.isInitialized) {
+            if (::webView.isInitialized && !isDestroyed) {
                 webView.evaluateJavascript("window.Capacitor && window.Capacitor.fromNative($payload)", null)
             }
         }
@@ -1186,6 +1705,7 @@ class PackHostActivity : Activity() {
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
             // 渲染进程被系统回收后旧 WebView 不能再用；重建宿主页面，避免停在白屏。
             if (view == webView) {
+                bridgePageTrusted = false
                 runCatching {
                     webView.removeJavascriptInterface("androidBridge")
                     webView.destroy()
@@ -1195,14 +1715,65 @@ class PackHostActivity : Activity() {
             return true
         }
 
+        private fun isPackUrl(url: String?): Boolean {
+            val uri = url?.let { Uri.parse(it) } ?: return false
+            return uri.scheme == "https" && uri.host == packOriginHost
+        }
+
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            // C-01 第二道闸：主框架离开本包 origin 即关桥。
+            bridgePageTrusted = isPackUrl(url)
+            super.onPageStarted(view, url, favicon)
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            bridgePageTrusted = isPackUrl(url)
+            super.onPageFinished(view, url)
+        }
+
+        /**
+         * C-01 导航拦截：WebView 内只许本包 origin。外部 http/https
+         * （iptest 检测站、sshtty 报告链接）改交系统浏览器打开，桥对象
+         * 永不暴露给外部页；其它 scheme（intent/file/javascript 等）直接吞掉。
+         * 子框架同样不许加载外部内容。
+         */
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+            val uri = request?.url ?: return true
+            if (uri.scheme == "https" && uri.host == packOriginHost) return false
+            if ((uri.scheme == "https" || uri.scheme == "http") && request.isForMainFrame) {
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                }.onFailure {
+                    Toast.makeText(this@PackHostActivity, "无法打开外部链接", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return true
+        }
+
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val uri = request.url
-            if (uri.host != "pack.local") return null
+            if (uri.scheme != "https" || uri.host != packOriginHost) {
+                // 非本包 origin 的子资源一律空响应，不让包页把请求打到
+                // 外部站再把结果喂回桥（外部打开走系统浏览器）。
+                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+            }
             val path = uri.path ?: "/"
             val rel = if (path == "/" || path == "/index.html") "index.html" else path.trimStart('/')
+            // C-09：只供 web 资产白名单扩展名。pack.json、plugins.dex、
+            // *-state.json、host-backup.zip 等包目录内文件永不经
+            // pack.local 供出，页面 JS/XSS 也 fetch 不到明文凭据与备份。
+            val ext = rel.substringAfterLast('.', "").lowercase()
+            if (ext !in WEB_ASSET_EXTENSIONS) {
+                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+            }
             val file = File(packDir, rel)
             val rootCanonical = packDir.canonicalPath
-            if (!file.canonicalPath.startsWith(rootCanonical) || !file.isFile) {
+            val fileCanonical = file.canonicalPath
+            if ((fileCanonical != rootCanonical &&
+                    !fileCanonical.startsWith(rootCanonical + File.separator)) || !file.isFile
+            ) {
                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
             }
             if (rel == "index.html") {
@@ -1218,7 +1789,9 @@ class PackHostActivity : Activity() {
         val bridgeFile = File(packDir, "native-bridge.js")
         val bridgeJs = if (bridgeFile.isFile) bridgeFile.readText() else ""
         val inject = StringBuilder()
-            .append("<script>window.WEBVIEW_SERVER_URL='https://pack.local';window.Capacitor={PluginHeaders:")
+            .append("<script>window.WEBVIEW_SERVER_URL='https://")
+            .append(packOriginHost)
+            .append("';window.Capacitor={PluginHeaders:")
             .append(pluginHeadersJson)
             .append("};</script>")
             .append("<script>")
@@ -1253,27 +1826,14 @@ class PackHostActivity : Activity() {
     }
 
     companion object {
-        /** 芷湘包 v1 的插件面（与芷湘 Java 插件的 @PluginMethod 一一对应）。 */
-        const val DEFAULT_PLUGIN_HEADERS: String = """[
-          {"name":"HttpBridge","methods":[{"name":"request","rtype":"promise"}]},
-          {"name":"Playback","methods":[
-            {"name":"addListener","rtype":"callback"},{"name":"removeListener","rtype":"callback"},
-            {"name":"start","rtype":"promise"},{"name":"stop","rtype":"promise"},
-            {"name":"ensureProxy","rtype":"promise"},{"name":"stopProxy","rtype":"promise"},
-            {"name":"setMedia","rtype":"promise"},{"name":"setPlaying","rtype":"promise"},
-            {"name":"clearMedia","rtype":"promise"}]},
-          {"name":"LocalMusic","methods":[
-            {"name":"scan","rtype":"promise"},{"name":"coverArt","rtype":"promise"},
-            {"name":"coverFile","rtype":"promise"},{"name":"checkAllFilesAccess","rtype":"promise"},
-            {"name":"requestAllFilesAccess","rtype":"promise"},{"name":"writeSidecar","rtype":"promise"},
-            {"name":"downloadCover","rtype":"promise"},{"name":"embeddedLyrics","rtype":"promise"},
-            {"name":"saveToDownloads","rtype":"promise"}]},
-          {"name":"YtmSignIn","methods":[
-            {"name":"signIn","rtype":"promise"},{"name":"probeWatchPage","rtype":"promise"},
-            {"name":"extractViaPage","rtype":"promise"}]},
-          {"name":"Wallpaper","methods":[
-            {"name":"setWallpaperState","rtype":"promise"},{"name":"openLiveWallpaperPicker","rtype":"promise"}]},
-          {"name":"ExternalOpen","methods":[{"name":"openUrl","rtype":"promise"}]}
-        ]"""
+        /** C-24：桥消息大小上限，超限丢弃。 */
+        private const val MAX_BRIDGE_MESSAGE_BYTES = 2 * 1024 * 1024
+        /** C-24：addListener 注册表上限。 */
+        private const val MAX_LISTENERS = 64
+        /** C-09：pack.local 只供这些 web 资产扩展名。 */
+        private val WEB_ASSET_EXTENSIONS = setOf(
+            "html", "js", "mjs", "css", "png", "jpg", "jpeg", "webp", "svg",
+            "woff", "woff2", "ttf", "mp3", "flac", "m4a", "yaml", "yml", "txt",
+        )
     }
 }

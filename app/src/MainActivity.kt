@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +61,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.arkivanov.decompose.retainedComponent
@@ -221,9 +225,40 @@ class MainActivity : FragmentActivity() {
             // 门派主题实时订阅：选道/叛门后主界面立刻换装，不用重启
             val sectId by appSettingsStore.sectPathId.state.collectAsStateWithLifecycle()
             val sectSpec = sectThemeSpecs[sectId]
-            // 工具箱指纹锁：开启后每次进 App 都要先过生物识别才显示主界面。
-            val fingerprintLockOn = remember { ToolboxPrefs.isFingerprintLockEnabled(this@MainActivity) }
-            var fingerprintUnlocked by remember { mutableStateOf(!fingerprintLockOn) }
+            // 工具箱指纹锁：开启后每次进 App（包括切后台再回来）都要先过生物识别才显示主界面。
+            val fingerprintLockOnState =
+                remember { mutableStateOf(ToolboxPrefs.isFingerprintLockEnabled(this@MainActivity)) }
+            val fingerprintUnlockedState =
+                remember { mutableStateOf(!fingerprintLockOnState.value) }
+            var fingerprintUnlocked by fingerprintUnlockedState
+            val lifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(lifecycleOwner) {
+                var wasStopped = false
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        // 切到后台即重新上锁（生物识别弹窗/权限弹窗只 pause 不 stop，不误锁）。
+                        Lifecycle.Event.ON_STOP -> {
+                            wasStopped = true
+                            if (fingerprintLockOnState.value) {
+                                fingerprintUnlockedState.value = false
+                            }
+                        }
+                        // 从后台回来时刷新开关状态并据此上锁/放行：
+                        // 在设置里刚开启的锁这次回来就生效，刚关闭的则直接放行。
+                        Lifecycle.Event.ON_START -> {
+                            if (wasStopped) {
+                                wasStopped = false
+                                fingerprintLockOnState.value =
+                                    ToolboxPrefs.isFingerprintLockEnabled(this@MainActivity)
+                                fingerprintUnlockedState.value = !fingerprintLockOnState.value
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
             LaunchedEffect(activitySettings.excludeFromRecents) {
                 this@MainActivity.applyExcludeFromRecents(activitySettings.excludeFromRecents)
             }
@@ -274,7 +309,11 @@ class MainActivity : FragmentActivity() {
                                         }
                                     SectAuraOverlay(aura.first, aura.second, auraDark)
                                 }
-                                ToastDialogHost()
+                                // 锁定期间不组合 Toast 宿主：WindowDialog 是独立窗口，
+                                // 否则提示弹窗会盖在锁屏之上可看可复制；队列保留，解锁后照常显示。
+                                if (fingerprintUnlocked) {
+                                    ToastDialogHost()
+                                }
                                 if (!fingerprintUnlocked) {
                                     FingerprintLockGate(onUnlocked = { fingerprintUnlocked = true })
                                 }

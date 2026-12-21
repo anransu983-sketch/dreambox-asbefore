@@ -44,11 +44,16 @@ class AppIdentityResolver(context: Context) : AppIdentityReader {
     private val uidCache = ConcurrentHashMap<Int, String>()
 
     @Volatile private var installedAppsCache: List<InstalledAppIdentity>? = null
+    private val installedAppsLock = Any()
 
     private val packageChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            // C-19: clear every cache — a package install/remove/replace can change the
+            // package, label and uid mappings, not just the installed-apps list.
             installedAppsCache = null
             uidCache.clear()
+            packageCache.clear()
+            labelCache.clear()
         }
     }
 
@@ -122,7 +127,13 @@ class AppIdentityResolver(context: Context) : AppIdentityReader {
                     )
             }
 
-        packageCache[cacheKey] = identity
+        // C-19: only cache package-resolved identities. uid/process/unknown fallbacks are
+        // recomputed so an app installed later (or a recycled uid) is picked up immediately
+        // even if the package-change broadcast was missed.
+        if (packageName != null) {
+            if (packageCache.size >= MAX_CACHE_ENTRIES) packageCache.clear()
+            packageCache[cacheKey] = identity
+        }
         return identity
     }
 
@@ -133,6 +144,7 @@ class AppIdentityResolver(context: Context) : AppIdentityReader {
 
         val packageName =
             packageManager.getPackagesForUid(uid)?.firstNotNullOfOrNull(::findInstalledPackage)
+        if (uidCache.size >= MAX_CACHE_ENTRIES) uidCache.clear()
         uidCache[uid] = packageName ?: ""
         return packageName
     }
@@ -170,6 +182,13 @@ class AppIdentityResolver(context: Context) : AppIdentityReader {
         installedAppsCache?.let {
             return it
         }
+        return synchronized(installedAppsLock) {
+            installedAppsCache?.let { return@synchronized it }
+            loadInstalledApps().also { installedAppsCache = it }
+        }
+    }
+
+    private fun loadInstalledApps(): List<InstalledAppIdentity> {
         val apps =
             runCatching { packageManager.getInstalledApplications(PackageManager.GET_META_DATA) }
                 .getOrDefault(emptyList<ApplicationInfo>())
@@ -182,7 +201,6 @@ class AppIdentityResolver(context: Context) : AppIdentityReader {
                                 .getOrDefault(""),
                     )
                 }
-        installedAppsCache = apps
         return apps
     }
 
@@ -195,14 +213,22 @@ class AppIdentityResolver(context: Context) : AppIdentityReader {
             .getOrNull()
     }
 
-    private fun resolveLabel(packageName: String): String =
-        labelCache.getOrPut(packageName) {
+    private fun resolveLabel(packageName: String): String {
+        labelCache[packageName]?.let { return it }
+        // C-19: do not cache the failure fallback, or a renamed/newly installed app keeps
+        // showing its package name as the label until process restart.
+        val label =
             runCatching {
                     val info = packageManager.getApplicationInfo(packageName, 0)
                     packageManager.getApplicationLabel(info).toString().trim()
                 }
-                .getOrDefault(packageName)
-        }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?: return packageName
+        if (labelCache.size >= MAX_CACHE_ENTRIES) labelCache.clear()
+        labelCache[packageName] = label
+        return label
+    }
 
     private data class InstalledAppIdentity(
         val packageName: String,
@@ -211,6 +237,7 @@ class AppIdentityResolver(context: Context) : AppIdentityReader {
     )
 
     companion object {
+        private const val MAX_CACHE_ENTRIES = 512
         const val UNKNOWN_APP_KEY = TrafficStatisticsBuckets.UNKNOWN_APP_KEY
         val UNKNOWN_APP_NAME get() = TrafficStatisticsBuckets.UNKNOWN_APP_NAME
     }

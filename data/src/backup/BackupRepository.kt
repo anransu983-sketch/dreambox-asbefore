@@ -25,6 +25,8 @@ import android.app.Application
 import com.suanran.dreambox.core.BuildConfigHolder.versionName
 import com.suanran.dreambox.core.contract.AppSettingsReader
 import com.suanran.dreambox.core.contract.BackupDataSource
+import com.suanran.dreambox.core.contract.BackupRestoreConfirmationRequiredException
+import com.suanran.dreambox.core.contract.BackupRestoreInspection
 import com.suanran.dreambox.core.contract.BroadcastNotifier
 import com.suanran.dreambox.core.contract.BulkStoreReset
 import com.suanran.dreambox.core.contract.FeatureStoreReader
@@ -53,6 +55,7 @@ import com.suanran.dreambox.core.model.backup.WebDavBackup
 import com.suanran.dreambox.core.model.profile.LinkOpenMode
 import com.suanran.dreambox.core.util.backup.BackupArchiveManager
 import com.suanran.dreambox.core.util.path.moeWallpaperFile
+import com.suanran.dreambox.data.repository.OverrideBindingRepository
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -60,6 +63,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class BackupRepository(
@@ -76,50 +81,130 @@ class BackupRepository(
     private val serviceState: ServiceStateReader,
     private val profileStore: ProfileStoreReader,
     private val subStoreBackupSupport: SubStoreBackupSupport,
+    private val overrideBindingRepository: OverrideBindingRepository,
     private val archiveManager: BackupArchiveManager = BackupArchiveManager(),
 ) : BackupDataSource {
+    // B-08：导出/恢复/检查互斥，避免备份与恢复并发互相踩 staging 与目录。
+    // 与订阅更新的 runtime processLock 不在同一把锁（runtime 不在本组可改区），
+    // 快照一致性靠 writeCurrentBackup 的签名重试收窄窗口，见该函数注释。
+    private val backupMutex = Mutex()
+
+    /**
+     * 旧明文导出（兼容现有 UI/WebDAV 入口）。含全部密钥，manifest.plaintext=true。
+     * 新入口应改用 [exportEncryptedBackup] 并提示用户妥善保管口令（丢失不可恢复）。
+     */
     override suspend fun exportBackup(output: OutputStream) =
         withContext(Dispatchers.IO) {
-            writeCurrentBackup(output)
+            backupMutex.withLock { writeCurrentBackup(output, plaintext = true) }
         }
 
-    override suspend fun restoreBackup(input: InputStream) =
+    /** B-03：口令加密导出（PBKDF2-HMAC-SHA256 + AES-256-GCM，格式见 BackupSecurity.kt）。 */
+    override suspend fun exportEncryptedBackup(output: OutputStream, password: CharArray) =
         withContext(Dispatchers.IO) {
+            BackupArchiveSecurity.requireStrongEnoughPassword(password)
+            backupMutex.withLock {
+                val tempZip = application.cacheDir.resolve("backup-export-plain.zip")
+                try {
+                    tempZip.outputStream().use { writeCurrentBackup(it, plaintext = false) }
+                    BackupArchiveSecurity.encryptArchive(tempZip, output, password)
+                } finally {
+                    tempZip.delete()
+                }
+            }
+        }
+
+    /**
+     * B-04：只检查不恢复。消费 [input]；UI 展示清单后需重新打开输入流调用恢复重载。
+     * 加密包需传 [password]，否则抛 [BackupPasswordRequiredException]。
+     */
+    override suspend fun inspectBackup(
+        input: InputStream,
+        password: CharArray?,
+    ): BackupRestoreInspection = withContext(Dispatchers.IO) {
+        backupMutex.withLock {
+            val extractDir = freshCacheDir("backup-inspect")
+            val tempZip = application.cacheDir.resolve("backup-inspect.zip")
+            try {
+                val encrypted = BackupArchiveSecurity.preparePlainZip(input, password, tempZip)
+                val extracted = BackupArchiveSecurity.extractLimited(tempZip, extractDir)
+                BackupArchiveSecurity.inspect(extracted, encrypted, application.packageName)
+            } finally {
+                tempZip.delete()
+                extractDir.deleteRecursively()
+            }
+        }
+    }
+
+    /**
+     * 旧签名恢复：不带口令、不带确认。加密包抛 [BackupPasswordRequiredException]；
+     * 含敏感项或为旧明文包时抛 [BackupRestoreConfirmationRequiredException]（内含清单），
+     * UI 确认后改走下方重载。无敏感项的加密包可直接恢复。
+     */
+    override suspend fun restoreBackup(input: InputStream) =
+        restoreBackup(input, password = null, confirmSensitiveItems = false, acknowledgePlaintextBackup = false)
+
+    override suspend fun restoreBackup(
+        input: InputStream,
+        password: CharArray?,
+        confirmSensitiveItems: Boolean,
+        acknowledgePlaintextBackup: Boolean,
+    ) = withContext(Dispatchers.IO) {
+        backupMutex.withLock {
             val extractDir = freshCacheDir("backup-restore")
+            val tempZip = application.cacheDir.resolve("backup-restore.zip")
             val rollbackFile = application.cacheDir.resolve("backup-restore-rollback.zip")
             var rollbackDir: File? = null
-
             try {
-                val extracted = archiveManager.readArchive(input, extractDir)
-                require(
-                    extracted.manifest.appId.isBlank() ||
-                        extracted.manifest.appId == application.packageName
-                ) {
-                    "Backup belongs to ${extracted.manifest.appId}"
+                // 解密（含 GCM 校验）→ 限额解压 → 校验/敏感清单，全部在停运行时之前完成。
+                val encrypted = BackupArchiveSecurity.preparePlainZip(input, password, tempZip)
+                val extracted = BackupArchiveSecurity.extractLimited(tempZip, extractDir)
+                val inspection =
+                    BackupArchiveSecurity.inspect(extracted, encrypted, application.packageName)
+                val confirmed = confirmSensitiveItems &&
+                    (encrypted || acknowledgePlaintextBackup)
+                if (inspection.requiresConfirmation && !confirmed) {
+                    throw BackupRestoreConfirmationRequiredException(inspection)
                 }
 
-                rollbackFile.outputStream().use(::writeCurrentBackup)
+                rollbackFile.outputStream().use { writeCurrentBackup(it, plaintext = true) }
                 try {
                     stopRuntimeBeforeRestore()
                     applyBackup(extracted)
+                    // C-05：overrides/ 已被恢复内容替换，失效 metadata/绑定/configsFlow
+                    // 缓存并从磁盘重载，否则恢复前缓存会在下一次改动时写回覆盖恢复结果。
+                    // 放在 notifyRestored 之前，使运行时 reconcile 读到恢复后的绑定。
+                    overrideBindingRepository.reloadFromDiskAfterExternalChange()
                     notifyRestored()
                 } catch (error: Exception) {
+                    var rollbackError: Exception? = null
                     try {
                         val stagingDir = freshCacheDir("backup-rollback")
                         rollbackDir = stagingDir
-                        val rollbackExtracted = rollbackFile.inputStream().use { stream ->
-                            archiveManager.readArchive(stream, stagingDir)
-                        }
+                        val rollbackExtracted =
+                            BackupArchiveSecurity.extractLimited(rollbackFile, stagingDir)
                         applyBackup(rollbackExtracted)
-                    } catch (_: Exception) { /* best-effort rollback */ }
+                    } catch (failure: Exception) {
+                        rollbackError = failure
+                    } finally {
+                        // C-05：回滚同样替换了 overrides/，缓存须与回滚后磁盘一致。
+                        runCatching {
+                            overrideBindingRepository.reloadFromDiskAfterExternalChange()
+                        }
+                        // B-06：无论恢复成功、回滚成功还是回滚也失败，都要把运行时
+                        // 状态 reconcile 回来，不能让代理被停掉后无人拉起。
+                        runCatching { notifyRestored() }
+                    }
+                    if (rollbackError != null) error.addSuppressed(rollbackError)
                     throw error
                 }
             } finally {
                 rollbackFile.delete()
+                tempZip.delete()
                 extractDir.deleteRecursively()
                 rollbackDir?.deleteRecursively()
             }
         }
+    }
 
     override fun defaultBackupFileName(now: Long): String {
         val timestamp = java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault())
@@ -127,35 +212,91 @@ class BackupRepository(
         return "FlyCat-backup-$timestamp.zip"
     }
 
-    private fun writeCurrentBackup(output: OutputStream) {
-        archiveManager.writeArchive(
-            output = output,
-            manifest =
-                BackupManifest(
-                    appId = application.packageName,
-                    appVersion = com.suanran.dreambox.core.BuildConfigHolder.versionName,
-                    createdAt = System.currentTimeMillis(),
-                    plaintext = true,
-                    includes =
-                        listOf(
-                            "settings",
-                            "network_settings",
-                            "feature_settings",
-                            "proxy_display",
-                            "remote_controller",
-                            "profiles",
-                            "active_profile",
-                            "overrides",
-                            "substore_data",
-                            "moe_wallpaper",
-                            "packs",
-                            "sshtty_data",
-                            "webdav_data",
-                            "sect_state",
-                        ),
-                ),
-            payload = collectPayload(),
-            files = currentFiles(),
+    /**
+     * B-08：先把文件目录复制到 staging 快照、再 collectPayload，并以配置元数据
+     * 签名（uuid/updatedAt/流量/到期）前后对比检测快照期间的订阅更新，
+     * 变了就重拍（最多 3 次）。彻底消除竞态需与 runtime ProfileProcessor 共用
+     * 一把锁（runtime 不在本组可改区，报告已注明）；此处把撕裂窗口收窄到
+     * “签名未变的复制”且 payload 与文件同属一次快照尝试。
+     */
+    private fun writeCurrentBackup(output: OutputStream, plaintext: Boolean) {
+        val stagingRoot = freshCacheDir("backup-export-staging")
+        try {
+            var payload: BackupPayload? = null
+            var stagedFiles: BackupArchiveManager.BackupFiles? = null
+            for (attempt in 0 until 3) {
+                val signatureBefore = profileSignature()
+                val files = stageCurrentFiles(stagingRoot)
+                val collected = collectPayload()
+                val signatureAfter = profileSignature()
+                payload = collected
+                stagedFiles = files
+                if (signatureBefore == signatureAfter || attempt == 2) break
+                stagingRoot.deleteRecursively()
+                stagingRoot.mkdirs()
+            }
+            archiveManager.writeArchive(
+                output = output,
+                manifest =
+                    BackupManifest(
+                        appId = application.packageName,
+                        appVersion = com.suanran.dreambox.core.BuildConfigHolder.versionName,
+                        createdAt = System.currentTimeMillis(),
+                        plaintext = plaintext,
+                        includes =
+                            listOf(
+                                "settings",
+                                "network_settings",
+                                "feature_settings",
+                                "proxy_display",
+                                "remote_controller",
+                                "profiles",
+                                "active_profile",
+                                "overrides",
+                                "substore_data",
+                                "moe_wallpaper",
+                                "packs",
+                                "sshtty_data",
+                                "webdav_data",
+                                "sect_state",
+                            ),
+                    ),
+                payload = payload ?: collectPayload(),
+                files = stagedFiles ?: currentFiles(),
+            )
+        } finally {
+            stagingRoot.deleteRecursively()
+        }
+    }
+
+    private fun profileSignature(): String =
+        profileStore.loadImported().joinToString("|") {
+            "${it.uuid}:${it.updatedAt}:${it.upload}:${it.download}:${it.expire}"
+        } + "#" + (serviceState.activeProfile?.toString() ?: "")
+
+    private fun stageCurrentFiles(stagingRoot: File): BackupArchiveManager.BackupFiles {
+        val source = currentFiles()
+        fun stageDir(from: File, name: String): File {
+            val target = stagingRoot.resolve(name)
+            if (from.isDirectory) {
+                from.copyRecursively(target, overwrite = true)
+            } else {
+                target.mkdirs()
+            }
+            return target
+        }
+        val wallpaper = stagingRoot.resolve("wallpaper.dat")
+        if (source.moeWallpaperFile.isFile) {
+            source.moeWallpaperFile.copyTo(wallpaper, overwrite = true)
+        }
+        return BackupArchiveManager.BackupFiles(
+            importedDir = stageDir(source.importedDir, "imported"),
+            overridesDir = stageDir(source.overridesDir, "overrides"),
+            subStoreDataDir = stageDir(source.subStoreDataDir, "substore-data"),
+            moeWallpaperFile = wallpaper,
+            packsDir = stageDir(source.packsDir, "packs"),
+            sshttyDataDir = stageDir(source.sshttyDataDir, "sshtty-data"),
+            webdavDataDir = stageDir(source.webdavDataDir, "webdav-data"),
         )
     }
 
@@ -297,19 +438,39 @@ class BackupRepository(
 
         // Step 1: Replace filesystem directories FIRST.
         // If the process dies mid-operation, MMKV still has valid old data as fallback.
-        replaceBackupDirectory(extracted.importedDir, application.importedDir)
-        replaceBackupDirectory(extracted.overridesDir, application.filesDir.resolve("overrides"))
-        replaceBackupDirectory(extracted.subStoreDataDir, subStoreBackupSupport.dataDir)
-        replaceBackupDirectory(extracted.packsDir, application.filesDir.resolve("packs"))
-        replaceBackupDirectory(extracted.sshttyDataDir, application.filesDir.resolve("sshtty-data"))
-        replaceBackupDirectory(extracted.webdavDataDir, application.filesDir.resolve("webdav-data"))
-        if (wallpaperFile != null) {
-            application.moeWallpaperFile().also { target ->
-                target.parentFile?.mkdirs()
-                wallpaperFile.copyTo(target, overwrite = true)
+        // B-07：manifest.includes 是权威清单——列入的目录以备份快照为准
+        // （备份中缺失/为空即清空现目录，不与旧数据混杂）；未列入的目录
+        // （旧版备份没有该组成部分）保持现数据不动，壁纸同理不再无条件删除。
+        // includes 为空的极旧备份按“包内实际存在的目录”判定。
+        val includes = extracted.manifest.includes
+        fun included(name: String, dir: File): Boolean =
+            if (includes.isEmpty()) dir.exists() else name in includes
+        fun applyDir(name: String, source: File, target: File) {
+            if (!included(name, source)) return
+            if (source.exists()) {
+                replaceBackupDirectory(source, target)
+            } else {
+                target.deleteRecursively()
+                target.mkdirs()
             }
-        } else {
-            application.moeWallpaperFile().delete()
+        }
+        applyDir("profiles", extracted.importedDir, application.importedDir)
+        applyDir("overrides", extracted.overridesDir, application.filesDir.resolve("overrides"))
+        applyDir("substore_data", extracted.subStoreDataDir, subStoreBackupSupport.dataDir)
+        applyDir("packs", extracted.packsDir, application.filesDir.resolve("packs"))
+        applyDir("sshtty_data", extracted.sshttyDataDir, application.filesDir.resolve("sshtty-data"))
+        applyDir("webdav_data", extracted.webdavDataDir, application.filesDir.resolve("webdav-data"))
+        val wallpaperIncluded =
+            if (includes.isEmpty()) wallpaperFile != null else "moe_wallpaper" in includes
+        if (wallpaperIncluded) {
+            if (wallpaperFile != null) {
+                application.moeWallpaperFile().also { target ->
+                    target.parentFile?.mkdirs()
+                    wallpaperFile.copyTo(target, overwrite = true)
+                }
+            } else {
+                application.moeWallpaperFile().delete()
+            }
         }
 
         // Step 2: Update MMKV stores AFTER files are safely in place.

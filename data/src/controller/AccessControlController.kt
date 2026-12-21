@@ -36,7 +36,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import timber.log.Timber
 
 class AccessControlController(
     private val store: NetworkSettingsStore,
@@ -45,7 +48,11 @@ class AccessControlController(
     private val commandExecutor: AccessControlCommandExecutor,
 ) : AccessControlControllerContract, java.io.Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // C-18: synchronized job swap + serialized, generation-checked restarts.
+    private val jobLock = Any()
+    private val restartMutex = Mutex()
     private var applyJob: Job? = null
+    private var generation = 0L
     override fun close() { scope.cancel() }
 
     override fun setAccessControlMode(mode: AccessControlMode) {
@@ -62,24 +69,32 @@ class AccessControlController(
 
     @Suppress("TooGenericExceptionCaught")
     private fun scheduleApply() {
-        applyJob?.cancel()
-        applyJob = scope.launch {
-            PollingTimers.awaitTick(
-                PollingTimerSpecs.dynamic(
-                    name = "access_control_apply_packages",
-                    intervalMillis = 350L,
-                    initialDelayMillis = 350L,
+        synchronized(jobLock) {
+            val myGeneration = ++generation
+            applyJob?.cancel()
+            applyJob = scope.launch {
+                PollingTimers.awaitTick(
+                    PollingTimerSpecs.dynamic(
+                        name = "access_control_apply_packages",
+                        intervalMillis = 350L,
+                        initialDelayMillis = 350L,
+                    )
                 )
-            )
 
-            if (!isRunning()) return@launch
-            val activeMode = resolveActiveMode()
-            val targetMode = activeMode ?: store.runMode.value
-
-            try {
-                commandExecutor.restartProxy(targetMode)
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
+                if (!isRunning()) return@launch
+                restartMutex.withLock {
+                    // A newer change arrived while a previous restart was running; it has
+                    // its own scheduled run, so this stale one must not restart again.
+                    if (synchronized(jobLock) { generation } != myGeneration) return@withLock
+                    val activeMode = resolveActiveMode()
+                    val targetMode = activeMode ?: store.runMode.value
+                    try {
+                        commandExecutor.restartProxy(targetMode)
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        Timber.e(error, "AccessControlController: restart failed; settings saved but not applied")
+                    }
+                }
             }
         }
     }

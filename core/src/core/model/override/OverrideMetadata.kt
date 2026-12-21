@@ -21,6 +21,7 @@
 
 package com.suanran.dreambox.core.model.override
 
+import java.util.UUID
 import kotlinx.serialization.Serializable
 import com.suanran.dreambox.core.model.profile.ProfileBinding
 import com.suanran.dreambox.locale.FlyTxt
@@ -39,8 +40,24 @@ data class OverrideMetadata(
         const val ID_PREFIX = "cfg-"
         const val LEGACY_SYSTEM_PREFIX = "preset-"
 
-        fun generateId(): String =
-            "$ID_PREFIX${System.currentTimeMillis()}-${(1000..9999).random()}"
+        /**
+         * Random UUID id: millisecond + 4-digit suffix collided under batch
+         * create/duplicate and silently overwrote the existing override.
+         */
+        fun generateId(): String = "$ID_PREFIX${UUID.randomUUID()}"
+
+        private val SAFE_ID = Regex("[A-Za-z0-9_][A-Za-z0-9._-]*")
+
+        /**
+         * True when [id] is safe to embed in a file name (`"$id.yaml"`).
+         * Covers every id the app itself mints (`cfg-…`, `builtin-…`,
+         * `preset-…`, `__custom_routing__`, `__runtime__-…`). Imported ids
+         * containing path separators, `..`, blanks or other characters are
+         * rejected here; callers resolving files from an id must check this
+         * first instead of concatenating the raw id into a path.
+         */
+        fun isSafeId(id: String): Boolean =
+            id.length in 1..128 && SAFE_ID.matches(id) && ".." !in id && !id.endsWith('.')
 
         fun create(
             name: String,
@@ -91,10 +108,13 @@ data class MetadataIndex(
     val configs: Map<String, OverrideMetadata> = emptyMap(),
     val profileChains: Map<String, ProfileBinding> = emptyMap(),
 ) {
-    fun getById(id: String): OverrideMetadata? = configs[id]
+    fun getById(id: String): OverrideMetadata? =
+        configs[id]?.let { if (it.id == id) it else it.copy(id = id) }
 
-    fun upsert(metadata: OverrideMetadata): MetadataIndex =
-        copy(configs = configs + (metadata.id to metadata))
+    fun upsert(metadata: OverrideMetadata): MetadataIndex {
+        require(OverrideMetadata.isSafeId(metadata.id)) { "Invalid override id" }
+        return copy(configs = configs + (metadata.id to metadata))
+    }
 
     fun remove(id: String): MetadataIndex = copy(configs = configs - id)
 
@@ -120,26 +140,38 @@ data class MetadataIndex(
                 .thenBy(OverrideMetadata::createdAt)
         )
 
-    fun nextUserSortOrder(): Long =
-        sortedUserMetadata().maxOfOrNull(OverrideMetadata::sortOrder)?.plus(1L) ?: 1L
+    fun nextUserSortOrder(): Long {
+        val max = configs.values.maxOfOrNull(OverrideMetadata::sortOrder) ?: return 1L
+        // Saturate instead of overflowing to a negative order; the next
+        // normalizeUserSortOrders() renumbers everything back to 1..n.
+        if (max == Long.MAX_VALUE) return Long.MAX_VALUE
+        return (max + 1L).coerceAtLeast(1L)
+    }
 
     fun normalizeUserSortOrders(): MetadataIndex {
-        val updatedConfigs = configs.toMutableMap()
-        var hasChanges = false
-
-        sortedUserMetadata().forEachIndexed { index, metadata ->
-            val normalizedOrder = index.toLong() + 1L
-            if (metadata.sortOrder != normalizedOrder) {
-                updatedConfigs[metadata.id] = metadata.copy(sortOrder = normalizedOrder)
-                hasChanges = true
+        // Rebuild keyed by the existing map keys: writing back under
+        // metadata.id duplicated an entry whenever key and id disagreed
+        // (imported/corrupt index). The key is what profile bindings and
+        // getById reference, so the stored id is aligned to it. Entries are
+        // never dropped here, even with legacy/unsafe ids — rejecting those
+        // is the file-resolution layer's job, not the loader's.
+        val sortedEntries = configs.entries.sortedWith(
+            compareBy<Map.Entry<String, OverrideMetadata>> {
+                if (it.value.sortOrder > 0L) 0 else 1
             }
+                .thenBy { if (it.value.sortOrder > 0L) it.value.sortOrder else Long.MAX_VALUE }
+                .thenByDescending { it.value.updatedAt }
+                .thenBy { it.value.createdAt }
+        )
+        var hasChanges = false
+        val updatedConfigs = LinkedHashMap<String, OverrideMetadata>(configs.size)
+        sortedEntries.forEachIndexed { index, (key, metadata) ->
+            val normalizedOrder = index.toLong() + 1L
+            val normalized = metadata.copy(id = key, sortOrder = normalizedOrder)
+            if (normalized != metadata) hasChanges = true
+            updatedConfigs[key] = normalized
         }
-
-        return if (hasChanges) {
-            copy(configs = updatedConfigs)
-        } else {
-            this
-        }
+        return if (hasChanges) copy(configs = updatedConfigs) else this
     }
 
     fun getProfileChain(profileId: String): ProfileBinding? = profileChains[profileId]

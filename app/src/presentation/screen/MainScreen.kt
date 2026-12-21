@@ -54,7 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -116,7 +116,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 fun MainScreen(
     navigator: Navigator,
     initialPage: Int = 0,
-    pendingDetailRoute: Route? = null,
+    pendingDetailRoutes: List<Route> = emptyList(),
     onConsumePendingDetailRoute: () -> Unit = {},
 ) {
     val initialMainPage = initialPage.coerceIn(0, 3)
@@ -188,14 +188,28 @@ fun MainScreen(
     val handlePageChange: (Int) -> Unit = remember(mainPagerState) { { targetPage -> mainPagerState.animateToPage(targetPage) } }
     val usesSplitShell = windowLayoutMode.usesSplitShell
     val detailNavigator = remember { Navigator(listOf(Route.About)) }
-    val detailBackStack = detailNavigator.backStack
 
-    // 横竖屏切换时消费从根 navigator 迁移过来的二级路由
-    LaunchedEffect(pendingDetailRoute) {
-        if (pendingDetailRoute != null && usesSplitShell) {
-            detailNavigator.replaceAll(listOf(pendingDetailRoute))
+    // 横竖屏切换时消费从根 navigator 迁移过来的二级路由（整栈）
+    LaunchedEffect(pendingDetailRoutes, usesSplitShell) {
+        if (pendingDetailRoutes.isNotEmpty() && usesSplitShell) {
+            detailNavigator.replaceAll(pendingDetailRoutes)
             onConsumePendingDetailRoute()
         }
+    }
+
+    // 双栏转回单栏：把详情栈整栈迁回根 navigator，不让正在看的二级页凭空消失；
+    // 迁完把详情栈重置为占位页，避免下次进双栏复活旧页。
+    var wasSplitShell by remember { mutableStateOf(usesSplitShell) }
+    LaunchedEffect(usesSplitShell) {
+        if (wasSplitShell && !usesSplitShell) {
+            val detailRoutes =
+                detailNavigator.backStack.filterIsInstance<Route>().filter { it !is Route.About }
+            detailRoutes.forEach { navigator.push(it) }
+            if (detailRoutes.isNotEmpty()) {
+                detailNavigator.replaceAll(listOf(Route.About))
+            }
+        }
+        wasSplitShell = usesSplitShell
     }
 
     val pendingDeepLink by MainActivity.pendingDeepLink.collectAsStateWithLifecycle()
@@ -235,6 +249,8 @@ fun MainScreen(
     // 仅在从其他标签页切换到代理标签页时重置右栏，避免在代理 tab 内导航到 Providers 时被意外清栈。
     var lastSettledPage by remember { mutableIntStateOf(initialMainPage) }
     LaunchedEffect(settledMainPage) {
+        // 切页后底栏回到可见，不沿用上一页滚动藏起的状态。
+        bottomBarScrollBehavior.showBottomBar(force = true)
         val enteringProxyFromOtherTab = settledMainPage == 1 && lastSettledPage != 1
         lastSettledPage = settledMainPage
         if (enteringProxyFromOtherTab) {
@@ -261,7 +277,15 @@ fun MainScreen(
             val bottomBarReservedHeight by
                 animateDpAsState(
                     targetValue =
-                        if (bottomBarVisible && reserveBottomBar) visibleBottomBarReservedHeight else UiDp.dp0,
+                        if (
+                            bottomBarVisible &&
+                                reserveBottomBar &&
+                                bottomBarScrollBehavior.isBottomBarVisible
+                        ) {
+                            visibleBottomBarReservedHeight
+                        } else {
+                            UiDp.dp0
+                        },
                     animationSpec = tween(durationMillis = AnimationSpecs.DURATION_SLOW, easing = AnimationSpecs.StandardEasing),
                     label = "main_bottom_bar_reserved_height",
                 )
@@ -358,6 +382,7 @@ fun MainScreen(
                                 .consumeWindowInsets(WindowInsets.systemBars)
                                 .consumeWindowInsets(WindowInsets.displayCutout)
                         ) {
+                            CompositionLocalProvider(LocalBottomBarScrollBehavior provides null) {
                             SecondaryDetailHost(
                                 navigator = detailNavigator,
                                 placeholderContent = if (settledMainPage == 1) {
@@ -374,6 +399,7 @@ fun MainScreen(
                                     null
                                 },
                             )
+                            }
                         }
                     }
                 },

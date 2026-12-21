@@ -26,7 +26,9 @@ const val PROXY_SHEET_HEIGHT_FRACTION_MAX = 0.8f
 const val PROXY_SHEET_HEIGHT_FRACTION_DEFAULT = 0.55f
 
 fun normalizeProxySheetHeightFraction(value: Float): Float =
-    value.coerceIn(PROXY_SHEET_HEIGHT_FRACTION_MIN, PROXY_SHEET_HEIGHT_FRACTION_MAX)
+    // coerceIn propagates NaN, which would poison layout math downstream.
+    if (value.isNaN()) PROXY_SHEET_HEIGHT_FRACTION_DEFAULT
+    else value.coerceIn(PROXY_SHEET_HEIGHT_FRACTION_MIN, PROXY_SHEET_HEIGHT_FRACTION_MAX)
 
 enum class ProxyDisplayMode {
     SINGLE_DETAILED,

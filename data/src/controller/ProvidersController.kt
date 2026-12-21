@@ -74,15 +74,44 @@ class ProvidersController(
                     context.contentResolver.openInputStream(uri)
                         ?: return@withContext Result.failure(IllegalStateException(FlyTxt.Providers.Message.CannotReadFile.format(uri)))
 
-                inputStream.use { input ->
-                    val size = input.available().toLong()
-                    if (size > maxBytes) {
+                // C-14: count bytes while streaming (available() is only an estimate and
+                // often 0 for content streams) and write to a temp file in the same
+                // directory, renaming over the target only once the copy fully succeeded,
+                // so a failed/interrupted upload never truncates the existing provider file.
+                val limit = if (maxBytes > 0) maxBytes else MAX_UPLOAD_SIZE_BYTES
+                val tempFile = File(
+                    targetFile.parentFile,
+                    ".${targetFile.name}.upload-${System.nanoTime()}.tmp",
+                )
+                try {
+                    inputStream.use { input ->
+                        java.io.FileOutputStream(tempFile).use { output ->
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            var total = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                if (total > limit) {
+                                    return@withContext Result.failure(
+                                        IllegalStateException(
+                                            FlyTxt.Providers.Message.FileExceedsLimit
+                                                .format(limit / (1024 * 1024)),
+                                        ),
+                                    )
+                                }
+                                output.write(buffer, 0, read)
+                            }
+                            output.fd.sync()
+                        }
+                    }
+                    if (!tempFile.renameTo(targetFile)) {
                         return@withContext Result.failure(
-                            IllegalStateException(FlyTxt.Providers.Message.FileExceedsLimit.format(maxBytes / (1024 * 1024)))
+                            IllegalStateException("Failed to replace provider file: ${targetFile.name}"),
                         )
                     }
-
-                    targetFile.outputStream().use { output -> input.copyTo(output) }
+                } finally {
+                    if (tempFile.exists()) tempFile.delete()
                 }
 
                 Result.success(Unit)

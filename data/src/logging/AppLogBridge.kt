@@ -120,7 +120,9 @@ object AppLogBuffer : AppLogSettings {
             Log.ASSERT -> "ASSERT"
             else -> "UNKNOWN"
         }
-        val logLine = "[$time] [$level] ${tag?.let { "$it: " } ?: ""}$message"
+        // C-13: redact once at ingestion so buffer, persistent log, runtime writer and
+        // crash snapshots all carry the sanitized line.
+        val logLine = "[$time] [$level] ${tag?.let { "$it: " } ?: ""}${LogRedactor.redact(message)}"
         rwLock.writeLock().lock()
         try {
             if (combinedBuffer.size >= MAX_SIZE) { combinedBuffer.removeFirst() }
@@ -185,7 +187,27 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
     fun init(context: Context) {
         this.context = context.applicationContext
         Thread.setDefaultUncaughtExceptionHandler(this)
+        runCatching { pruneOldCrashLogs() }.onFailure { Timber.w(it, "Failed to prune old crash logs") }
         runCatching { saveRecentExitInfoToFile() }.onFailure { Timber.w(it, "Failed to collect process exit info") }
+    }
+
+    /**
+     * C-13: crash/native-exit files previously only accumulated. Keep the newest
+     * [MAX_CRASH_FILES] and drop anything older than [CRASH_RETENTION_MS].
+     */
+    private fun pruneOldCrashLogs() {
+        val ctx = context ?: return
+        val logDir = File(ctx.filesDir, "logs")
+        val files = logDir.listFiles { file ->
+            file.isFile && (file.name.startsWith("crash_") || file.name.startsWith("native_exit_")) &&
+                file.name.endsWith(".log")
+        }?.sortedByDescending { it.lastModified() } ?: return
+        val cutoff = System.currentTimeMillis() - CRASH_RETENTION_MS
+        files.forEachIndexed { index, file ->
+            if (index >= MAX_CRASH_FILES || file.lastModified() < cutoff) {
+                runCatching { file.delete() }
+            }
+        }
     }
     override fun uncaughtException(thread: Thread, ex: Throwable) {
         handleException(ex)
@@ -212,7 +234,9 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
                 collectDeviceInfo(ctx).forEach { (k, v) ->
                     writer.println("$k=$v")
                 }
-                ex.printStackTrace(writer)
+                // Exception messages can embed URLs/credentials; redact before persisting.
+                val stackTrace = java.io.StringWriter().also { ex.printStackTrace(java.io.PrintWriter(it)) }.toString()
+                stackTrace.lineSequence().forEach { writer.println(LogRedactor.redact(it)) }
                 try {
                     val recentLogs = AppLogBuffer.getSnapshot()
                     if (recentLogs.isNotEmpty()) {
@@ -224,6 +248,7 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
                     Timber.e(error, "Error appending recent logs")
                 }
             }
+            runCatching { pruneOldCrashLogs() }
             Timber.i("Crash log saved to ${file.absolutePath}")
         } catch (error: Exception) { Timber.e(error, "Error saving crash log") }
     }
@@ -256,12 +281,14 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
                 writer.println("pid=${info.pid}")
                 writer.println("processName=${info.processName}")
                 writer.println("timestamp=${info.timestamp}")
-                writer.println("description=${info.description}")
+                writer.println("description=${LogRedactor.redact(info.description ?: "")}")
                 // Append native/Java trace when available (API 31+)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     try {
                         info.traceInputStream?.use { input ->
-                            val bytes = input.readBytes()
+                            // C-13: cap the trace read; tombstones can be megabytes and were
+                            // previously read whole into memory and Base64-inflated on disk.
+                            val bytes = readCapped(input, MAX_TRACE_BYTES)
                             if (bytes.isNotEmpty()) {
                                 writer.println("trace=")
                                 if (isLikelyProtobuf(bytes)) {
@@ -274,7 +301,7 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
                                         .replace("\u0000", "")
                                         .filter { it.code >= 0x20 || it in "\n\r\t" }
                                     writer.println("encoding=utf8")
-                                    writer.println(trace)
+                                    trace.lineSequence().forEach { writer.println(LogRedactor.redact(it)) }
                                 }
                             }
                         }
@@ -286,6 +313,10 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
         prefs.edit().putLong("last_exit_info_ts", newestTimestamp).apply()
         Timber.w("Native/ANR exit info saved to ${file.absolutePath}")
     }
+    private const val MAX_CRASH_FILES = 10
+    private const val CRASH_RETENTION_MS = 30L * 24 * 60 * 60 * 1_000
+    private const val MAX_TRACE_BYTES = 256 * 1024
+
     // Exit reason codes matching android.app.ApplicationExitReason (API 30+)
     private object ExitReasonCode {
         const val CRASH = 4
@@ -308,6 +339,17 @@ object CrashHandler : Thread.UncaughtExceptionHandler {
         val nullCount = head.count { it == 0.toByte() }
         val nonAscii = head.count { it.toInt() and 0x80 != 0 }
         return nullCount > 4 || nonAscii > 8
+    }
+
+    private fun readCapped(input: java.io.InputStream, maxBytes: Int): ByteArray {
+        val buffer = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(8192)
+        while (buffer.size() < maxBytes) {
+            val read = input.read(chunk, 0, minOf(chunk.size, maxBytes - buffer.size()))
+            if (read < 0) break
+            buffer.write(chunk, 0, read)
+        }
+        return buffer.toByteArray()
     }
 
     private fun collectDeviceInfo(context: Context): Map<String, String> {

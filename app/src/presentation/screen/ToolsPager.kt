@@ -22,6 +22,7 @@
 package com.suanran.dreambox.presentation.screen
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -44,10 +45,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -110,52 +116,53 @@ fun ToolsPager(mainInnerPadding: PaddingValues) {
     }
 
     var searchQuery by remember { mutableStateOf("") }
-    val isDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
-    val cardBg = if (isDark) MiuixTheme.colorScheme.surface else Color.White
-    val cardBorder = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFEAEAEF)
-    val dividerColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFECECF1)
-    val searchBg = if (isDark) Color.White.copy(alpha = 0.07f) else Color(0xFFEEEEF3)
+    // PM-18 同款：颜色全走 colorScheme 角色，不按 background 亮度判深浅+浅色硬编码。
+    val cardBg = MiuixTheme.colorScheme.surface
+    val cardBorder = MiuixTheme.colorScheme.outline.copy(alpha = 0.35f)
+    val dividerColor = MiuixTheme.colorScheme.outline.copy(alpha = 0.35f)
+    val searchBg = MiuixTheme.colorScheme.surfaceContainer
 
-    val allSections = remember {
+    // 文案全部走 FlyTxt 且不 remember 缓存：切语言时重组即刷新，搜索也按当前语言匹配。
+    val txt = FlyTxt.Settings.ToolsPage
+    val allSections =
         listOf(
             ToolSection(
-                title = "出站与规则",
+                title = txt.SectionOutbound,
                 entries = listOf(
-                    ToolEntry("覆写", "对配置里的规则、代理组、DNS 等做二次编辑", Route.Override, FlyCat.GitMerge, Color(0xFF5E5CE6)),
-                    ToolEntry("Providers", "规则集 / 节点 Provider 的来源与更新状态", Route.Providers, FlyCat.Folders, Color(0xFF0A84FF)),
-                    ToolEntry("临时规则", "域名/IP/应用临时直连、代理或拒绝，过期自动失效，重启清掉", Route.ToolboxTempRules, FlyCat.clock, Color(0xFFFF9F0A)),
+                    ToolEntry(txt.Override, txt.OverrideSummary, Route.Override, FlyCat.GitMerge, Color(0xFF5E5CE6)),
+                    ToolEntry(txt.Providers, txt.ProvidersSummary, Route.Providers, FlyCat.Folders, Color(0xFF0A84FF)),
+                    ToolEntry(txt.TempRules, txt.TempRulesSummary, Route.ToolboxTempRules, FlyCat.clock, Color(0xFFFF9F0A)),
                 ),
             ),
             ToolSection(
-                title = "模块",
+                title = txt.SectionModules,
                 entries = listOf(
-                    ToolEntry("模块", "覆写模块的启停与顺序", Route.Modules, FlyCat.LayoutPanelLeft, Color(0xFFBF5AF2)),
-                    ToolEntry("Meta 功能", "mihomo 内核的实验性/扩展特性开关", Route.MetaFeature, FlyCat.Meta, Color(0xFF64D2FF)),
-                    ToolEntry("功能包", "一键节点等打包功能的管理入口", Route.FeaturePacks, FlyCat.PackageCheck, Color(0xFF30D158)),
-                    ToolEntry("实验室", "插件 · 模块 · 密钥", Route.Lab, FlyCat.FlaskConical, Color(0xFFFF375F)),
-                    ToolEntry("动态资源管理", "规则集、GeoIP/GeoSite、模块的更新时间、大小、手动刷新与回滚", Route.ToolboxDynamicResources, FlyCat.Repeat, Color(0xFF66D4CF)),
+                    ToolEntry(txt.Modules, txt.ModulesSummary, Route.Modules, FlyCat.LayoutPanelLeft, Color(0xFFBF5AF2)),
+                    ToolEntry(txt.MetaFeatures, txt.MetaFeaturesSummary, Route.MetaFeature, FlyCat.Meta, Color(0xFF64D2FF)),
+                    ToolEntry(txt.FeaturePacks, txt.FeaturePacksSummary, Route.FeaturePacks, FlyCat.PackageCheck, Color(0xFF30D158)),
+                    ToolEntry(txt.Lab, txt.LabSummary, Route.Lab, FlyCat.FlaskConical, Color(0xFFFF375F)),
+                    ToolEntry(txt.DynamicResources, txt.DynamicResourcesSummary, Route.ToolboxDynamicResources, FlyCat.Repeat, Color(0xFF66D4CF)),
                 ),
             ),
             ToolSection(
-                title = "诊断",
+                title = txt.SectionDiagnostics,
                 entries = listOf(
-                    ToolEntry("网络诊断包", "一键跑 DNS、TCP、TLS、首字节、出口 IP 与 ASN、IPv6、STUN 与 NAT 类型、规则命中", Route.ToolboxNetDiagnostics, FlyCat.Activity, Color(0xFFFF453A)),
-                    ToolEntry("DNS 工具", "查域名实际解析、上游与 Fake-IP 映射，一键清 DNS/Fake-IP 缓存", Route.ToolboxDnsTools, FlyCat.Search, Color(0xFF0A84FF)),
-                    ToolEntry("路由表查看", "看 TUN 实际下发的 IPv4/IPv6 路由与 DNS 劫持状态，验漏不漏", Route.ToolboxRouteTable, FlyCat.List, Color(0xFF5E5CE6)),
-                    ToolEntry("吞吐量测速", "选当前出口/DIRECT/指定节点多并发测速，逐秒出速度，10 秒与数据量双封顶", Route.ToolboxIperf, FlyCat.CircleGauge, Color(0xFFFF9F0A)),
-                    ToolEntry("流量排行", "今日按出口与按域名各取前 10 名，紧凑版排行", Route.ToolboxTrafficRanking, FlyCat.ChartColumn, Color(0xFF30D158)),
-                    ToolEntry("事件时间线", "启停、切节点、切配置、隔离熔断、网络切换按时间记成线", Route.ToolboxEventTimeline, FlyCat.ListCollapse, Color(0xFFBF5AF2)),
-                    ToolEntry("密钥库 + 指纹锁", "订阅令牌、SSH 密钥、节点凭据集中保管，进梦盒先验指纹", Route.ToolboxKeyVault, FlyCat.UserKey, Color(0xFFFFD60A)),
-                    ToolEntry("云通知", "节点挂了、隔离熔断、订阅到期推到 TG 机器人或 Webhook", Route.ToolboxCloudNotify, FlyCat.Cloud, Color(0xFF64D2FF)),
-                    ToolEntry("配置版本记录", "每次保存配置自动留一版，能看 diff、能回滚", Route.ToolboxConfigVersions, FlyCat.Diff, Color(0xFFFF6482)),
-                    ToolEntry("实时浮窗", "下行 / 上行 / 请求数悬在所有应用上面，每秒刷新，可拖动、长按收起", Route.ToolboxFloatWindow, FlyCat.Eye, Color(0xFF66D4CF)),
+                    ToolEntry(txt.NetDiagnostics, txt.NetDiagnosticsSummary, Route.ToolboxNetDiagnostics, FlyCat.Activity, Color(0xFFFF453A)),
+                    ToolEntry(txt.DnsTools, txt.DnsToolsSummary, Route.ToolboxDnsTools, FlyCat.Search, Color(0xFF0A84FF)),
+                    ToolEntry(txt.RouteTable, txt.RouteTableSummary, Route.ToolboxRouteTable, FlyCat.List, Color(0xFF5E5CE6)),
+                    ToolEntry(txt.Iperf, txt.IperfSummary, Route.ToolboxIperf, FlyCat.CircleGauge, Color(0xFFFF9F0A)),
+                    ToolEntry(txt.TrafficRanking, txt.TrafficRankingSummary, Route.ToolboxTrafficRanking, FlyCat.ChartColumn, Color(0xFF30D158)),
+                    ToolEntry(txt.EventTimeline, txt.EventTimelineSummary, Route.ToolboxEventTimeline, FlyCat.ListCollapse, Color(0xFFBF5AF2)),
+                    ToolEntry(txt.KeyVault, txt.KeyVaultSummary, Route.ToolboxKeyVault, FlyCat.UserKey, Color(0xFFFFD60A)),
+                    ToolEntry(txt.CloudNotify, txt.CloudNotifySummary, Route.ToolboxCloudNotify, FlyCat.Cloud, Color(0xFF64D2FF)),
+                    ToolEntry(txt.ConfigVersions, txt.ConfigVersionsSummary, Route.ToolboxConfigVersions, FlyCat.Diff, Color(0xFFFF6482)),
+                    ToolEntry(txt.FloatWindow, txt.FloatWindowSummary, Route.ToolboxFloatWindow, FlyCat.Eye, Color(0xFF66D4CF)),
                 ),
             ),
         )
-    }
 
     val trimmedQuery = searchQuery.trim()
-    val filteredSections = remember(trimmedQuery) {
+    val filteredSections = remember(trimmedQuery, allSections) {
         if (trimmedQuery.isEmpty()) {
             allSections
         } else {
@@ -178,13 +185,20 @@ fun ToolsPager(mainInnerPadding: PaddingValues) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item(key = "tools_search") {
+                val searchFocusRequester = remember { FocusRequester() }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(searchBg)
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                        // 整行可点聚焦，不只输入框本体
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { searchFocusRequester.requestFocus() }
+                        .height(52.dp)
+                        .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
@@ -197,10 +211,11 @@ fun ToolsPager(mainInnerPadding: PaddingValues) {
                     Box(modifier = Modifier.weight(1f)) {
                         if (searchQuery.isEmpty()) {
                             Text(
-                                text = "搜索工具或诊断功能",
+                                text = txt.SearchHint,
                                 fontSize = 13.sp,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.72f),
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         BasicTextField(
@@ -212,18 +227,28 @@ fun ToolsPager(mainInnerPadding: PaddingValues) {
                                 fontSize = 13.sp,
                             ),
                             cursorBrush = SolidColor(MiuixTheme.colorScheme.primary),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().focusRequester(searchFocusRequester),
                         )
                     }
                     if (searchQuery.isNotEmpty()) {
-                        Icon(
-                            imageVector = FlyCat.Close,
-                            contentDescription = "清除",
-                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        // 48dp 热区，图标本身仍 16dp
+                        Box(
                             modifier = Modifier
-                                .size(16.dp)
+                                .size(48.dp)
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = FlyTxt.Component.Button.Clear
+                                }
                                 .clickable { searchQuery = "" },
-                        )
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = FlyCat.Close,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -231,7 +256,7 @@ fun ToolsPager(mainInnerPadding: PaddingValues) {
             if (filteredSections.isEmpty()) {
                 item(key = "tools_empty") {
                     Text(
-                        text = "未找到匹配「$trimmedQuery」的工具",
+                        text = txt.NoResults.format(trimmedQuery),
                         fontSize = 13.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier
