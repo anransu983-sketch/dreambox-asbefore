@@ -48,7 +48,7 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.net.ssl.SSLParameters;
-import javax.net.ssl.SNIServerName;
+import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
@@ -525,7 +525,7 @@ public class WebDavPackEntry implements PackBridgeDispatcher {
                 SSLParameters params = socket.getSSLParameters();
                 params.setEndpointIdentificationAlgorithm("HTTPS");
                 if (!host.contains(":") && !host.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")) {
-                    params.setServerNames(Collections.singletonList(new SNIServerName(host)));
+                    params.setServerNames(Collections.singletonList(new SNIHostName(host)));
                 }
                 socket.setSSLParameters(params);
                 socket.startHandshake();
