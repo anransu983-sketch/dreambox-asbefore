@@ -72,8 +72,8 @@ object PackTrust {
             entryClass = "com.suanran.pack.unlock.UnlockPackEntry",
             permissions = setOf("android.permission.INTERNET"),
             pluginMethods = mapOf("Unlock" to setOf("probe")),
-            dexSha256 = "", // CI 实算回填，禁手填
-            zipSha256 = "", // CI 实算回填，禁手填
+            dexSha256 = "d10ce693b755215fe1616cb3f2e27d64963b7921ec856764d55ee92e0f04167d", // CI 实算回填，禁手填
+            zipSha256 = "0533bb4e341b3f372da9595d467e55789d85b212722ed1e9a6f138090a5028d6", // CI 实算回填，禁手填
         ),
         PackTrustEntry(
             id = "webdav",
