@@ -124,8 +124,8 @@ fun ConfigPreviewScreen(
             SmallTopBar(
                 title = title,
                 scrollBehavior = scrollBehavior,
-                navigationIcon = if (!effectiveReadOnly) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(UiDp.dp12)) {
+                navigationIcon = {
+                    if (!effectiveReadOnly) Row(horizontalArrangement = Arrangement.spacedBy(UiDp.dp12)) {
                         IconButton(
                             onClick = { editorState.undo() },
                             enabled = editorState.canUndo(),
@@ -139,8 +139,9 @@ fun ConfigPreviewScreen(
                             Icon(FlyCat.ArrowRight, null)
                         }
                     }
-                } else {},
-                actions = if (!effectiveReadOnly) {
+                },
+                actions = {
+                    if (!effectiveReadOnly) {
                     IconButton(
                         modifier = Modifier.padding(end = UiDp.dp12),
                         onClick = {
@@ -204,7 +205,8 @@ fun ConfigPreviewScreen(
                     ) {
                         Icon(FlyCat.Save, contentDescription = FlyTxt.Component.Editor.ConfigPreview.Save)
                     }
-                } else {},
+                    }
+                },
             )
         }
     ) { paddingValues ->
