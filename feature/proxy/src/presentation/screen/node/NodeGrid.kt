@@ -62,9 +62,17 @@ internal fun LazyListScope.nodeGridItems(
     itemVerticalPadding: Dp = UiDp.dp0,
     revealCount: State<Int> = RowRevealAll,
 ) {
+    // HP-25：同名节点 key 加出现序号防重复 key 崩溃（含双列行 key 的
+    // "a|b"+"c" 与 "a"+"b|c" 分隔符碰撞），唯一名时身份不变。
+    val seenProxyNames = mutableMapOf<String, Int>()
+    val proxyItemKeys = proxies.map { proxy ->
+        val occurrence = seenProxyNames.getOrDefault(proxy.name, 0)
+        seenProxyNames[proxy.name] = occurrence + 1
+        proxy.name to occurrence
+    }
     val isSingleColumn = displayMode.isSingleColumn
     if (isSingleColumn) {
-        itemsIndexed(items = proxies, key = { _, proxy -> proxy.name }, contentType = { _, _ -> "NodeCard1" }) { index, proxy ->
+        itemsIndexed(items = proxies, key = { index, _ -> proxyItemKeys[index] }, contentType = { _, _ -> "NodeCard1" }) { index, proxy ->
             NodeCard(
                 proxy = proxy,
                 isSelected = proxy.name == selectedProxyName,
@@ -92,9 +100,7 @@ internal fun LazyListScope.nodeGridItems(
         count = rowCount,
         key = { rowIndex ->
             val i = rowIndex * 2
-            val left = proxies.getOrNull(i)?.name.orEmpty()
-            val right = proxies.getOrNull(i + 1)?.name.orEmpty()
-            "$left|$right"
+            proxyItemKeys.getOrNull(i) to proxyItemKeys.getOrNull(i + 1)
         },
         contentType = { "ProxyRow2" },
     ) { rowIndex ->

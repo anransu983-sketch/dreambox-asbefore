@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -59,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
@@ -326,7 +328,8 @@ private fun ManualProfileContent(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var ageKeyVisible by remember { mutableStateOf(false) }
-    var agePublicKey by remember { mutableStateOf("") }
+    // 公钥绑定当前私钥：私钥一变旧公钥立即失效（PM-14）。
+    var agePublicKey by remember(ageSecretKeyTextFieldValue.text) { mutableStateOf("") }
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(UiDp.dp16),
@@ -358,6 +361,7 @@ private fun ManualProfileContent(
                         label = FlyTxt.ProfilesPage.Input.AutoUpdateInterval,
                         useLabelAsPlaceholder = true,
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
@@ -413,9 +417,7 @@ private fun ManualProfileContent(
                             )
                             if (keys != null) {
                                 agePublicKey = keys
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("age_key", keys))
-                                Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GeneratedPublicKey.format(keys), Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GeneratedPublicKey.withoutKeyArg(), Toast.LENGTH_SHORT).show()
                             } else {
                                 Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GenerateFailed, Toast.LENGTH_SHORT).show()
                             }
@@ -429,9 +431,13 @@ private fun ManualProfileContent(
                 }
                 IconButton(
                     onClick = {
+                        if (agePublicKey.isBlank()) {
+                            Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.PublicKeyEmptyDeriveFirst, Toast.LENGTH_SHORT).show()
+                            return@IconButton
+                        }
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         clipboard.setPrimaryClip(ClipData.newPlainText("age_key", agePublicKey))
-                        Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.CopiedPublicKey.format(agePublicKey), Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.CopiedPublicKey.withoutKeyArg(), Toast.LENGTH_SHORT).show()
                     },
                 ) {
                     Icon(
@@ -467,9 +473,8 @@ private fun ManualProfileContent(
                             val result = AgeKeyCrypto.genAgeKey()
                             if (result != null) {
                                 onAgeSecretKeyChange(TextFieldValue(result.secretKey, TextRange(result.secretKey.length)))
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("age_key", result.secretKey))
-                                Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GeneratedSecretKey.format(result.secretKey), Toast.LENGTH_SHORT).show()
+                                // 生成私钥不自动写剪贴板、toast 不带全文（PM-14）。
+                                Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GeneratedSecretKey.withoutKeyArg(), Toast.LENGTH_SHORT).show()
                             } else {
                                 Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GenerateFailed, Toast.LENGTH_SHORT).show()
                             }
@@ -483,9 +488,13 @@ private fun ManualProfileContent(
                 }
                 IconButton(
                     onClick = {
+                        if (ageSecretKeyTextFieldValue.text.isBlank()) {
+                            Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.SecretKeyEmpty, Toast.LENGTH_SHORT).show()
+                            return@IconButton
+                        }
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         clipboard.setPrimaryClip(ClipData.newPlainText("age_key", ageSecretKeyTextFieldValue.text))
-                        Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.CopiedSecretKey.format(ageSecretKeyTextFieldValue.text), Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.CopiedSecretKey.withoutKeyArg(), Toast.LENGTH_SHORT).show()
                     },
                 ) {
                     Icon(
@@ -598,3 +607,6 @@ private fun NodeSubContent(
         }
     }
 }
+
+/** Age 密钥 toast 只提示已生成/已复制，不带密钥全文（PM-14）。 */
+private fun String.withoutKeyArg(): String = format("").trimEnd(':', '：', ' ')

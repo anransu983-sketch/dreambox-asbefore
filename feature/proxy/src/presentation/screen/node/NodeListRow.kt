@@ -26,6 +26,9 @@ import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.feature.proxy.presentation.util.NodeFlagBadge
 import com.suanran.dreambox.locale.FlyTxt
 import com.suanran.dreambox.presentation.component.misc.EmojiAwareText
+import com.suanran.dreambox.presentation.icon.FlyCat
+import com.suanran.dreambox.presentation.icon.flycat.Check
+import top.yukonga.miuix.kmp.basic.Icon
 import androidx.compose.foundation.layout.size
 import com.suanran.dreambox.presentation.component.misc.rememberDelayHistory
 import com.suanran.dreambox.presentation.theme.RowRevealAll
@@ -46,9 +49,16 @@ internal fun LazyListScope.nodeListRows(
     itemVerticalPadding: Dp = UiDp.dp6,
     revealCount: State<Int> = RowRevealAll,
 ) {
+    // HP-25：同名节点 key 加出现序号防重复 key 崩溃，唯一名时身份不变。
+    val seenProxyNames = mutableMapOf<String, Int>()
+    val proxyItemKeys = proxies.map { proxy ->
+        val occurrence = seenProxyNames.getOrDefault(proxy.name, 0)
+        seenProxyNames[proxy.name] = occurrence + 1
+        proxy.name to occurrence
+    }
     itemsIndexed(
         items = proxies,
-        key = { _, proxy -> proxy.name },
+        key = { index, _ -> proxyItemKeys[index] },
         contentType = { _, _ -> "NodeListRow" },
     ) { index, proxy ->
         NodeListRow(
@@ -104,7 +114,8 @@ internal fun NodeListRow(
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.basicMarquee(),
+                        // HP-26：跑马灯只给选中行，其余省略。
+                        modifier = if (isSelected) Modifier.basicMarquee() else Modifier,
                     )
                 }
                 Row(
@@ -112,10 +123,21 @@ internal fun NodeListRow(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     NodeTypeChip(label = displayName(proxy.type))
-                    if (proxy.delay != null && proxy.delay != 0) {
+                    // HP-22：与 NodeCard 口径一致——65535 哨兵不算已测速，
+                    // delayLabel 非空（1..5000 或失效）才挂「已测速」chip。
+                    if (delayLabel != null) {
                         NodePingChip()
                     }
                 }
+            }
+            // HP-26：选中不只靠颜色，加勾选标记。
+            if (isSelected) {
+                Icon(
+                    imageVector = FlyCat.Check,
+                    contentDescription = "已选中",
+                    tint = MiuixTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
             }
             Column(
                 horizontalAlignment = Alignment.End,
@@ -148,6 +170,8 @@ private fun NodeTypeChip(label: String) {
         text = label,
         style = MiuixTheme.textStyles.footnote1.copy(fontSize = 10.sp),
         color = primary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
             .clip(RoundedCornerShape(50))
             .background(primary.copy(alpha = 0.1f))
@@ -162,6 +186,7 @@ private fun NodePingChip() {
         text = FlyTxt.Proxy.Node.Pinged,
         style = MiuixTheme.textStyles.footnote1.copy(fontSize = 10.sp),
         color = neutral,
+        maxLines = 1,
         modifier = Modifier
             .clip(RoundedCornerShape(50))
             .background(neutral.copy(alpha = 0.12f))

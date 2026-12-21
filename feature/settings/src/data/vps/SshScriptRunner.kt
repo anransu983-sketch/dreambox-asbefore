@@ -111,12 +111,18 @@ class SshScriptRunner {
 
     /**
      * 在 [server] 上执行任意 shell 命令并捕获完整输出。
+     *
+     * C-30：[stdin] 经 SSH 通道 stdin 喂给远端命令，敏感值（如 token）
+     * 只走这里，绝不拼进 [command]——命令行在服务器上对同机用户可见
+     * （ps / /proc/<pid>/cmdline）。无 stdin 时也主动关闭，避免远端
+     * 读 stdin 的命令挂住等输入。
      * @return Pair(退出码, 合并后的 stdout+stderr 文本)。
      */
     suspend fun runAndCapture(
         server: VpsServer,
         command: String,
         timeoutMinutes: Long = 2L,
+        stdin: String? = null,
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
         val ssh = SSHClient()
         ssh.addHostKeyVerifier(net.schmizz.sshj.transport.verification.PromiscuousVerifier())
@@ -150,7 +156,17 @@ class SshScriptRunner {
                         }
                     } catch (_: Exception) { }
                 }
+                // stdin 在独立线程写：远端先产出大量输出时不与 pump 互堵。
+                val stdinPump = thread(isDaemon = true) {
+                    runCatching {
+                        cmd.outputStream.use { out ->
+                            if (stdin != null) out.write(stdin.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        }
+                    }
+                }
                 cmd.join(timeoutMinutes, TimeUnit.MINUTES)
+                stdinPump.join(2_000)
                 outPump.join(5_000)
                 errPump.join(2_000)
                 val exit = cmd.exitStatus ?: -1

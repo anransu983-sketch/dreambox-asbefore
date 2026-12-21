@@ -21,8 +21,14 @@
 
 package com.suanran.dreambox.feature.profiles.presentation.viewmodel
 
+import android.annotation.SuppressLint
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.viewModelScope
 import com.suanran.dreambox.core.contract.OverrideApplyExecutor
 import com.suanran.dreambox.core.contract.OverrideConfigRepository
@@ -38,12 +44,16 @@ import com.suanran.dreambox.core.util.NodeLinkParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.suanran.dreambox.presentation.viewmodel.AndroidContractStateViewModel
+import com.suanran.dreambox.runtime.api.constants.Intents
 import com.suanran.dreambox.runtime.api.contract.ProfileRepositoryContract
 import com.suanran.dreambox.runtime.api.contract.ProxyControlContract
 import com.suanran.dreambox.runtime.api.remote.IFetchObserver
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -97,22 +107,88 @@ class ProfilesViewModel(
 
     private var toggleJob: Job? = null
 
+    // 审计04 A-05：订阅自动更新只发 ProfileChanged 广播（ProxyFacade 收集），
+    // 本 VM 的 _profiles 不收集任何 repository flow，列表 expire/流量不刷新。
+    // 在此注册同名广播接收器，收到后防抖刷新列表；onCleared 注销。
+    private var refreshJob: Job? = null
+    private var profileChangedDebounceJob: Job? = null
+    private val refreshGeneration = AtomicInteger(0)
+    private val profileChangedReceiverRegistered = AtomicBoolean(false)
+    private val profileChangedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val expected = Intents.actionProfileChanged(context?.packageName ?: return)
+            if (intent?.action != expected) return
+            scheduleProfileChangedRefresh()
+        }
+    }
+
     init {
+        registerProfileChangedReceiver()
         refreshProfiles()
+    }
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerProfileChangedReceiver() {
+        if (!profileChangedReceiverRegistered.compareAndSet(false, true)) return
+        val app = getApplication<Application>()
+        val filter = IntentFilter(Intents.actionProfileChanged(app.packageName))
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                app.registerReceiver(profileChangedReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                app.registerReceiver(profileChangedReceiver, filter)
+            }
+        }.onFailure { error ->
+            profileChangedReceiverRegistered.set(false)
+            Timber.w(error, "Failed to register profile changed receiver")
+        }
+    }
+
+    private fun unregisterProfileChangedReceiver() {
+        if (!profileChangedReceiverRegistered.compareAndSet(true, false)) return
+        runCatching { getApplication<Application>().unregisterReceiver(profileChangedReceiver) }
+            .onFailure { Timber.w(it, "Failed to unregister profile changed receiver") }
+    }
+
+    /** 300ms 尾随防抖：自动更新连发多个 ProfileChanged 时只刷一次。 */
+    private fun scheduleProfileChangedRefresh() {
+        profileChangedDebounceJob?.cancel()
+        profileChangedDebounceJob = viewModelScope.launch {
+            delay(300)
+            refreshProfiles()
+        }
+    }
+
+    override fun onCleared() {
+        unregisterProfileChangedReceiver()
+        profileChangedDebounceJob?.cancel()
+        refreshJob?.cancel()
+        super.onCleared()
     }
 
     @Suppress("TooGenericExceptionCaught")
     fun refreshProfiles() {
-        viewModelScope.launch {
+        // 代次 + Job 双防护：连发时取消旧 Job；旧查询若不可取消（如 IPC 已在途），
+        // 返回时凭 generation 校验丢弃，旧结果不覆盖新结果，旧 finally 也不清新 loading。
+        val generation = refreshGeneration.incrementAndGet()
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             try {
                 setLoading(true)
-                _profiles.value = profileCrud.queryAllProfiles()
+                val result = profileCrud.queryAllProfiles()
+                if (generation == refreshGeneration.get()) {
+                    _profiles.value = result
+                }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                Timber.e(error, "Failed to refresh profiles")
-                showError(FlyTxt.ProfilesVM.Message.UpdateFailed.format(error.message ?: "Unknown"))
+                if (generation == refreshGeneration.get()) {
+                    Timber.e(error, "Failed to refresh profiles")
+                    showError(FlyTxt.ProfilesVM.Message.UpdateFailed.format(error.message ?: "Unknown"))
+                }
             } finally {
-                setLoading(false)
+                if (generation == refreshGeneration.get()) {
+                    setLoading(false)
+                }
             }
         }
     }

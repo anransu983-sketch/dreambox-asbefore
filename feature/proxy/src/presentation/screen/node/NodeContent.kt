@@ -41,6 +41,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
@@ -69,9 +70,6 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 
 val NodeSheetContentPadding =
     PaddingValues(start = UiDp.dp0, end = UiDp.dp0, top = UiDp.dp8, bottom = UiDp.dp16)
-
-private fun LazyListState.isScrolledFromTop(): Boolean =
-    firstVisibleItemIndex > 0 || firstVisibleItemScrollOffset > 0
 
 private fun Modifier.nodeTabHaze(state: HazeState?, style: HazeBlurStyle?): Modifier {
     if (state == null || style == null) return this
@@ -116,7 +114,14 @@ internal fun NodeTabs(groups: List<ProxyGroupInfo>, selectedIndex: Int, onSelect
         horizontalArrangement = Arrangement.spacedBy(UiDp.dp8),
         overscrollEffect = null,
     ) {
-        itemsIndexed(groups, key = { _, group -> group.name }) { index, group ->
+        // HP-25：同名组 key 加出现序号防重复 key 崩溃。
+        val seenGroupNames = mutableMapOf<String, Int>()
+        val groupItemKeys = groups.map { group ->
+            val occurrence = seenGroupNames.getOrDefault(group.name, 0)
+            seenGroupNames[group.name] = occurrence + 1
+            group.name to occurrence
+        }
+        itemsIndexed(groups, key = { index, _ -> groupItemKeys[index] }) { index, group ->
             val selected = index == selectedIndex
             val background =
                 if (selected) {
@@ -168,12 +173,7 @@ internal fun NodeGroupSheetContent(
     val sheetHeight = rememberNodeSheetHeight(sheetHeightFraction)
     val revealCount = rememberRowReveal(itemCount = groups.size, listState = listState, leadMillis = SheetLeadMillis)
 
-    LaunchedEffect(testingGroupNames) {
-        if (testingGroupNames.isNotEmpty() && listState.isScrolledFromTop()) {
-            listState.animateScrollToItem(0)
-        }
-    }
-
+    // HP-19：测速开始不再把抽屉列表拽回顶部，保留阅读位置。
     LazyColumn(
         modifier = Modifier.fillMaxWidth().height(sheetHeight).overScrollVertical(),
         state = listState,
@@ -188,6 +188,9 @@ internal fun NodeGroupSheetContent(
             testingGroupNames = testingGroupNames,
             itemVerticalPadding = UiDp.dp0,
             revealCount = revealCount,
+            // HP-28：抽屉组卡与主页面板形态一致（面板样式+延迟 pill）；
+            // 明确降级：抽屉空间有限，不放主页面板的速率仪表头卡。
+            panelStyle = displayMode == ProxyDisplayMode.PANEL,
         )
     }
 }
@@ -207,12 +210,7 @@ fun NodeSheetContent(
     pinnedProxyName: String = "",
 ) {
     val revealCount = rememberRowReveal(itemCount = group.proxies.size, replayKey = group.name, listState = listState, leadMillis = SheetLeadMillis)
-    LaunchedEffect(isDelayTesting) {
-        if (isDelayTesting && listState.isScrolledFromTop()) {
-            listState.animateScrollToItem(0)
-        }
-    }
-
+    // HP-19：同上，节点抽屉测速不回顶。
     LazyColumn(
         modifier = modifier.fillMaxSize().overScrollVertical(),
         state = listState,
@@ -220,16 +218,31 @@ fun NodeSheetContent(
         contentPadding = NodeSheetContentPadding,
         overscrollEffect = null,
     ) {
+        // HP-8：空结果/空组给空态，不再整页空白像加载失败。
+        if (group.proxies.isEmpty()) {
+            item(key = "node_sheet_empty", contentType = "NodeSheetEmpty") {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = UiDp.dp24),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = FlyTxt.Proxy.Empty.NoNodes,
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+            }
+        }
         nodeGridItems(
             proxies = group.proxies,
             selectedProxyName = group.now,
             pinnedProxyName = pinnedProxyName,
             displayMode = displayMode,
             onProxyClick = { proxyName ->
-                if (group.type == Proxy.Type.Selector) {
+                if (Proxy.Type.canonicalGroupType(group.type) == Proxy.Type.Selector) {
                     onSelectProxy(proxyName)
                 } else if (
-                    (group.type == Proxy.Type.URLTest || group.type == Proxy.Type.Fallback) &&
+                    Proxy.Type.canonicalGroupType(group.type) in setOf(Proxy.Type.URLTest, Proxy.Type.Fallback) &&
                     onForceSelectProxy != null
                 ) {
                     val target = if (proxyName == group.fixed) "" else proxyName

@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -88,6 +89,7 @@ import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Checkbox
+import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
@@ -135,7 +137,11 @@ internal fun ProfileSettingsDialog(
     var editSource by remember {
         mutableStateOf(TextFieldValue(profile.source, TextRange(profile.source.length)))
     }
-    var editAgeSecretKey by remember { mutableStateOf(TextFieldValue()) }
+    var editAgeSecretKey by remember {
+        mutableStateOf(TextFieldValue(profile.ageSecretKey, TextRange(profile.ageSecretKey.length)))
+    }
+    var ageKeyVisible by remember { mutableStateOf(false) }
+    var agePublicKey by remember { mutableStateOf("") }
     var editInterval by remember { mutableStateOf("") }
     var ageSecretKeyEdited by remember { mutableStateOf(false) }
     var customRoutingSelected by remember { mutableStateOf(false) }
@@ -150,6 +156,8 @@ internal fun ProfileSettingsDialog(
             val selectedIds = pendingSelectedOverrideIds.toSet()
             visibleSelectedOverrideIds + selectableConfigs.asSequence().map(OverrideConfig::id).filterNot(selectedIds::contains).toList() }
     val currentVisibleSelectedOverrideIds by rememberUpdatedState(visibleSelectedOverrideIds)
+    // 绑定必须属于当前配置才算加载完成；null/串话时禁止保存，绝不以空表覆盖原绑定。
+    val bindingReady = binding != null && binding.profileId == profile.uuid.toString()
     val selectedOverrideListState = rememberLazyListState()
     val selectedOverrideReorderState =
         rememberReorderableLazyListState(selectedOverrideListState) { from, to ->
@@ -167,7 +175,10 @@ internal fun ProfileSettingsDialog(
             selectedSection = ProfileSettingsSection.Subscription
             editName = TextFieldValue(profile.name, TextRange(profile.name.length))
             editSource = TextFieldValue(profile.source, TextRange(profile.source.length))
-            editAgeSecretKey = TextFieldValue()
+            editAgeSecretKey =
+                TextFieldValue(profile.ageSecretKey, TextRange(profile.ageSecretKey.length))
+            ageKeyVisible = false
+            agePublicKey = ""
             editInterval = if (profile.interval > 0) profile.interval.toString() else ""
             ageSecretKeyEdited = false
             overrideSelectionInitialized = false
@@ -178,7 +189,9 @@ internal fun ProfileSettingsDialog(
 
     // Seed override selection from the binding exactly once it becomes available.
     LaunchedEffect(show, profile.uuid, binding) {
-        if (show && !overrideSelectionInitialized && binding != null) {
+        if (show && !overrideSelectionInitialized && binding != null &&
+            binding.profileId == profile.uuid.toString()
+        ) {
             val overrideIds = binding.overrideIds
             customRoutingSelected =
                 overrideIds.contains(OverrideInternalConstants.CUSTOM_ROUTING_OVERRIDE_ID)
@@ -194,42 +207,49 @@ internal fun ProfileSettingsDialog(
     }
     val saveSettings = {
         if (!isSaving) {
-            scope.launch {
-                isSaving = true
-                runCatching {
-                    val trimmedName = editName.text.trim()
-                    val trimmedSource = editSource.text.trim()
-                    val trimmedAgeSecretKey = editAgeSecretKey.text.trim()
-                    val newInterval = editInterval.toLongOrNull() ?: 0L
-                    val targetSource =
-                        if (profile.type == Profile.Type.Url && trimmedSource.isNotEmpty()) {
-                            trimmedSource
-                        } else {
-                            profile.source
-                        }
-                    val hasMetaChanges =
-                        trimmedName != profile.name || targetSource != profile.source || ageSecretKeyEdited || newInterval != profile.interval
-                    if (trimmedName.isNotEmpty() && targetSource.isNotEmpty() && hasMetaChanges) {
-                        onSaveProfileMeta(
-                            ProfileMetaUpdate(
-                                name = trimmedName,
-                                source = targetSource,
-                                interval = newInterval,
-                                updateAgeSecretKey = ageSecretKeyEdited,
-                                ageSecretKey = if (ageSecretKeyEdited) trimmedAgeSecretKey else null,
+            val trimmedName = editName.text.trim()
+            val trimmedSource = editSource.text.trim()
+            when {
+                trimmedName.isEmpty() ->
+                    context.toast(FlyTxt.ProfilesPage.Message.ProfileNameEmpty)
+                profile.type == Profile.Type.Url && trimmedSource.isEmpty() ->
+                    context.toast(FlyTxt.ProfilesPage.Message.SubscriptionUrlEmpty)
+                !bindingReady ->
+                    context.toast(FlyTxt.ProfilesPage.Message.OverrideBindingLoadingWait)
+                else -> scope.launch {
+                    isSaving = true
+                    runCatching {
+                        val trimmedAgeSecretKey = editAgeSecretKey.text.trim()
+                        val newInterval = editInterval.toLongOrNull() ?: 0L
+                        val targetSource =
+                            if (profile.type == Profile.Type.Url) trimmedSource else profile.source
+                        val hasMetaChanges =
+                            trimmedName != profile.name || targetSource != profile.source ||
+                                ageSecretKeyEdited || newInterval != profile.interval
+                        if (hasMetaChanges) {
+                            onSaveProfileMeta(
+                                ProfileMetaUpdate(
+                                    name = trimmedName,
+                                    source = targetSource,
+                                    interval = newInterval,
+                                    updateAgeSecretKey = ageSecretKeyEdited,
+                                    ageSecretKey = if (ageSecretKeyEdited) trimmedAgeSecretKey else null,
+                                )
                             )
-                        )
+                        }
+                        val finalSelectedOverrideIds =
+                            buildFinalOverrideIds(
+                                selectedOverrideIds = pendingSelectedOverrideIds,
+                                customRoutingSelected = customRoutingSelected,
+                            )
+                        onSaveOverrideSettings(finalSelectedOverrideIds)
                     }
-                    val finalSelectedOverrideIds =
-                        buildFinalOverrideIds(
-                            selectedOverrideIds = pendingSelectedOverrideIds,
-                            customRoutingSelected = customRoutingSelected,
-                        )
-                    onSaveOverrideSettings(finalSelectedOverrideIds)
+                        .onSuccess { onDismiss() }
+                        .onFailure { error ->
+                            context.toast(error.message ?: FlyTxt.ProfilesPage.SettingsDialog.SaveFailed)
+                        }
+                    isSaving = false
                 }
-                    .onSuccess { onDismiss() }
-                    .onFailure { error -> context.toast(error.message ?: FlyTxt.ProfilesPage.SettingsDialog.SaveFailed) }
-                isSaving = false
             }
         }
     }
@@ -246,14 +266,14 @@ internal fun ProfileSettingsDialog(
         },
         endAction = {
             AppBottomSheetConfirmAction(
-                enabled = !isSaving,
+                enabled = !isSaving && bindingReady,
                 onClick = saveSettings,
                 contentDescription = FlyTxt.ProfilesPage.Button.Confirm,
             )
         },
         onDismissRequest = onDismiss,
         onDismissFinished = onDismissFinished,
-        enableNestedScroll = true,
+        enableNestedScroll = false,
     ) {
         Column(modifier = Modifier.fillMaxWidth().wrapContentHeight().animateContentSize(animationSpec = tween(AnimationSpecs.DURATION_NORMAL, easing = AnimationSpecs.StandardEasing)).padding(bottom = UiDp.dp16), verticalArrangement = Arrangement.spacedBy(spacing.space16)) {
             Card {
@@ -306,8 +326,6 @@ internal fun ProfileSettingsDialog(
                             // Age secret key
                             val ageKeyContext = LocalContext.current
                             val ageScope = rememberCoroutineScope()
-                            var ageKeyVisible by remember { mutableStateOf(false) }
-                            var agePublicKey by remember { mutableStateOf("") }
                             // Age public key
                             Column(verticalArrangement = Arrangement.spacedBy(spacing.space4)) {
                                 Text(
@@ -335,9 +353,7 @@ internal fun ProfileSettingsDialog(
                                                 val key = AgeKeyCrypto.agePublicKey(editAgeSecretKey.text)
                                                 if (key != null) {
                                                     agePublicKey = key
-                                                    val clipboard = ageKeyContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                    clipboard.setPrimaryClip(ClipData.newPlainText("age_key", key))
-                                                    Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GeneratedPublicKey.format(key), Toast.LENGTH_SHORT).show()
+                                                    Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.DerivedPublicKey, Toast.LENGTH_SHORT).show()
                                                 } else {
                                                     Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GenerateFailed, Toast.LENGTH_SHORT).show()
                                                 }
@@ -348,10 +364,13 @@ internal fun ProfileSettingsDialog(
                                     }
                                     IconButton(
                                         onClick = {
-                                            val clipboard = ageKeyContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            val clip = ClipData.newPlainText("age_key", agePublicKey)
-                                            clipboard.setPrimaryClip(clip)
-                                            Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.CopiedPublicKey.format(agePublicKey), Toast.LENGTH_SHORT).show()
+                                            if (agePublicKey.isBlank()) {
+                                                Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.PublicKeyEmptyNotCopied, Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                val clipboard = ageKeyContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                clipboard.setPrimaryClip(ClipData.newPlainText("age_key", agePublicKey))
+                                                Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.CopiedPublicKeyPlain, Toast.LENGTH_SHORT).show()
+                                            }
                                         },
                                     ) {
                                         Icon(imageVector = FlyCat.Copy, contentDescription = FlyTxt.ProfilesPage.AgeKey.CopyPublicKey)
@@ -372,7 +391,11 @@ internal fun ProfileSettingsDialog(
                                 ) {
                                     TextField(
                                         value = editAgeSecretKey,
-                                        onValueChange = { editAgeSecretKey = it },
+                                        onValueChange = {
+                                            editAgeSecretKey = it
+                                            ageSecretKeyEdited = true
+                                            agePublicKey = ""
+                                        },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f),
                                         visualTransformation = if (ageKeyVisible) VisualTransformation.None
@@ -384,9 +407,9 @@ internal fun ProfileSettingsDialog(
                                                 val result = AgeKeyCrypto.genAgeKey()
                                                 if (result != null) {
                                                     editAgeSecretKey = TextFieldValue(result.secretKey, TextRange(result.secretKey.length))
-                                                    val clipboard = ageKeyContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                    clipboard.setPrimaryClip(ClipData.newPlainText("age_key", result.secretKey))
-                                                    Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GeneratedSecretKey.format(result.secretKey), Toast.LENGTH_SHORT).show()
+                                                    ageSecretKeyEdited = true
+                                                    agePublicKey = ""
+                                                    Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GeneratedSecretKeyNotCopied, Toast.LENGTH_SHORT).show()
                                                 } else {
                                                     Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.GenerateFailed, Toast.LENGTH_SHORT).show()
                                                 }
@@ -397,10 +420,13 @@ internal fun ProfileSettingsDialog(
                                     }
                                     IconButton(
                                         onClick = {
-                                            val clipboard = ageKeyContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            val clip = ClipData.newPlainText("age_key", editAgeSecretKey.text)
-                                            clipboard.setPrimaryClip(clip)
-                                            Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.CopiedSecretKey.format(editAgeSecretKey.text), Toast.LENGTH_SHORT).show()
+                                            if (editAgeSecretKey.text.isBlank()) {
+                                                Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.SecretKeyEmptyNotCopied, Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                val clipboard = ageKeyContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                clipboard.setPrimaryClip(ClipData.newPlainText("age_key", editAgeSecretKey.text))
+                                                Toast.makeText(context, FlyTxt.ProfilesPage.AgeKey.CopiedSecretKeyPlain, Toast.LENGTH_SHORT).show()
+                                            }
                                         },
                                     ) {
                                         Icon(imageVector = FlyCat.Copy, contentDescription = FlyTxt.ProfilesPage.AgeKey.CopySecretKey)
@@ -423,6 +449,7 @@ internal fun ProfileSettingsDialog(
                                         summary = FlyTxt.ProfilesPage.SettingsDialog.CustomRoutingSummary,
                                         checked = customRoutingSelected,
                                         onCheckedChange = {
+                                            if (!bindingReady) return@SwitchPreference
                                             overrideSelectionInitialized = true
                                             customRoutingSelected = it
                                             pendingSelectedOverrideIds =
@@ -433,7 +460,21 @@ internal fun ProfileSettingsDialog(
                                     )
                                 }
                             }
-                            if (overrideRowIds.isNotEmpty()) {
+                            if (!bindingReady) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = UiDp.dp16),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(UiDp.dp24))
+                                    Text(
+                                        text = FlyTxt.ProfilesPage.Message.OverrideBindingLoading,
+                                        style = MiuixTheme.textStyles.body2,
+                                        color = MiuixTheme.colorScheme.outline,
+                                        modifier = Modifier.padding(start = spacing.space8),
+                                    )
+                                }
+                            } else if (overrideRowIds.isNotEmpty()) {
                                 Card {
                                     LazyColumn(state = selectedOverrideListState, modifier = Modifier.fillMaxWidth().heightIn(max = componentSizes.profileSettingsListMaxHeight)) {
                                         items(overrideRowIds, key = { id -> "override-$id" }) { id ->
@@ -454,7 +495,10 @@ internal fun ProfileSettingsDialog(
                                                                     },
                                                                 )
                                                             },
-                                                            onClick = {},
+                                                            onClick = {
+                                                                overrideSelectionInitialized = true
+                                                                pendingSelectedOverrideIds = pendingSelectedOverrideIds - id
+                                                            },
                                                         )
                                                     }
                                                 } else {
@@ -507,9 +551,12 @@ private fun reorderVisibleOverrideIds(
     from: Int,
     to: Int,
 ): List<String> {
-    if (from !in visibleIds.indices || to !in visibleIds.indices || from == to) return allIds
+    if (from !in visibleIds.indices) return allIds
+    // 拖出已选段时钳制到已选段边界，而非整表弹回。
+    val clampedTo = to.coerceIn(visibleIds.indices)
+    if (from == clampedTo) return allIds
     val reorderedVisible = visibleIds.toMutableList()
-    reorderedVisible.add(to, reorderedVisible.removeAt(from))
+    reorderedVisible.add(clampedTo, reorderedVisible.removeAt(from))
     val visibleSet = visibleIds.toSet()
     val replacements = reorderedVisible.iterator()
     return allIds.map { id -> if (id in visibleSet) replacements.next() else id }

@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,6 +53,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -64,6 +69,7 @@ import com.suanran.dreambox.presentation.component.misc.EmojiAwareText
 import com.suanran.dreambox.presentation.component.state.LoadingDotsWave
 import com.suanran.dreambox.presentation.icon.FlyCat
 import com.suanran.dreambox.presentation.icon.flycat.BadgeDollarSign
+import com.suanran.dreambox.presentation.icon.flycat.Check
 import com.suanran.dreambox.presentation.icon.flycat.Cloud
 import com.suanran.dreambox.presentation.icon.flycat.Tags
 import com.suanran.dreambox.presentation.theme.AppTheme
@@ -259,7 +265,8 @@ internal fun NodeCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // CenterStart：短文本在整行内靠左，避免 weight/marquee 造成居中
+                // CenterStart：短文本在整行内靠左，避免 weight/marquee 造成居中。
+                // HP-26：跑马灯只给选中节点，其余省略——整列同时滚动难读难瞄准。
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     EmojiAwareText(
                         text = proxy.name,
@@ -268,7 +275,16 @@ internal fun NodeCard(
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.basicMarquee(),
+                        modifier = if (isSelected) Modifier.basicMarquee() else Modifier,
+                    )
+                }
+                // HP-26：选中不只靠颜色，加勾选标记（色弱/深色下也能分辨）。
+                if (isSelected) {
+                    Icon(
+                        imageVector = FlyCat.Check,
+                        contentDescription = "已选中",
+                        tint = MiuixTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 6.dp).size(18.dp),
                     )
                 }
             }
@@ -284,7 +300,12 @@ internal fun NodeCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     NodeTagChip(label = displayName(proxy.type))
-                    tags.keywords.forEach { keyword -> NodeTagChip(label = keyword) }
+                    // HP-18：关键词 chip 限枚数（双列更少），多出的折叠为 +N，
+                    // 避免 chip 行溢出把右侧延迟挤出卡片。
+                    val maxKeywords = if (isSingleColumn) 3 else 2
+                    tags.keywords.take(maxKeywords).forEach { keyword -> NodeTagChip(label = keyword) }
+                    val hiddenKeywordCount = tags.keywords.size - maxKeywords
+                    if (hiddenKeywordCount > 0) NodeTagChip(label = "+$hiddenKeywordCount")
                     tags.multiplier?.let { multiplier ->
                         if (multiplier > 0f) NodeMultiplierChip(multiplier = multiplier)
                     }
@@ -297,7 +318,7 @@ internal fun NodeCard(
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.basicMarquee(),
+                                modifier = if (isSelected) Modifier.basicMarquee() else Modifier,
                             )
                         }
                     }
@@ -333,10 +354,17 @@ internal fun ProxyDelayIndicator(
     // “没测过”。有类型时直接写“直连/拒绝”，不再拿云图标充数。
     proxyType: String? = null,
 ) {
-    val slotModifier = Modifier.widthIn(min = 20.dp)
+    // HP-27：interactionSource 无条件 remember，不再藏在 let/if 分支里。
+    val testInteractionSource = remember { MutableInteractionSource() }
+    // HP-17：延迟测速热区 ≥48dp（视觉文字/图标不变，外层 Box 扩热区），
+    // 避免嵌在整卡点击里想测速却选中节点。本模块无 material3 依赖，
+    // 不能用 minimumInteractiveComponentSize，故显式 sizeIn。
+    val testHitModifier = Modifier
+        .padding(start = 6.dp)
+        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
     when {
         isDelayTesting -> {
-            Box(modifier = slotModifier, contentAlignment = Alignment.CenterEnd) {
+            Box(modifier = testHitModifier, contentAlignment = Alignment.CenterEnd) {
                 LoadingDotsWave(
                     color = MiuixTheme.colorScheme.primary,
                     modifier = Modifier.size(13.dp),
@@ -345,21 +373,30 @@ internal fun ProxyDelayIndicator(
         }
         delayLabel != null -> {
             val (delayText, delayColor) = delayLabel
-            Text(
-                text = delayText,
-                style = MiuixTheme.textStyles.footnote1,
-                color = delayColor,
-                maxLines = 1,
-                modifier = Modifier
-                    .padding(start = 6.dp)
-                    .let { m ->
-                        if (onDelayTestClick != null) m.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
+            Box(
+                modifier = if (onDelayTestClick != null) {
+                    testHitModifier
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = "${FlyTxt.Proxy.Action.Test} $delayText"
+                        }
+                        .clickable(
+                            interactionSource = testInteractionSource,
                             indication = null,
+                            role = Role.Button,
                             onClick = onDelayTestClick,
-                        ) else m
-                    },
-            )
+                        )
+                } else {
+                    Modifier.padding(start = 6.dp)
+                },
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                Text(
+                    text = delayText,
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = delayColor,
+                    maxLines = 1,
+                )
+            }
         }
         else -> {
             val pseudoLabel = when (proxyType) {
@@ -376,20 +413,33 @@ internal fun ProxyDelayIndicator(
                     modifier = Modifier.padding(start = 6.dp),
                 )
             } else {
-                Icon(
-                    imageVector = FlyCat.Cloud,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .size(16.dp)
-                        .let { m ->
-                            if (onDelayTestClick != null) m.clickable(
-                                interactionSource = remember { MutableInteractionSource() },
+                // HP-26：未测速云图标改主题次级色（旧 0xFFC7C7CC 浅底几乎看不见），
+                // 补 contentDescription 说明可点测速。
+                Box(
+                    modifier = if (onDelayTestClick != null) {
+                        testHitModifier
+                            .semantics(mergeDescendants = true) {
+                                role = Role.Button
+                                contentDescription = "未测速，${FlyTxt.Proxy.Action.Test}"
+                            }
+                            .clickable(
+                                interactionSource = testInteractionSource,
                                 indication = null,
+                                role = Role.Button,
                                 onClick = onDelayTestClick,
-                            ) else m
-                        },
-                    tint = Color(0xFFC7C7CC),
-                )
+                            )
+                    } else {
+                        Modifier.padding(start = 6.dp)
+                    },
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    Icon(
+                        imageVector = FlyCat.Cloud,
+                        contentDescription = if (onDelayTestClick != null) null else "未测速",
+                        modifier = Modifier.size(20.dp),
+                        tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
             }
         }
     }
@@ -430,8 +480,12 @@ private fun NodeTagChip(label: String) {
         text = label,
         style = MiuixTheme.textStyles.footnote1.copy(fontSize = 10.sp),
         color = primary,
+        // HP-18：chip 单行省略 + 最大宽度，长标签不再撑爆 chip 行。
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
         modifier =
-            Modifier.clip(RoundedCornerShape(radii.full))
+            Modifier.widthIn(max = 72.dp)
+                .clip(RoundedCornerShape(radii.full))
                 .background(primary.copy(alpha = opacity.subtle))
                 .padding(horizontal = spacing.space4, vertical = spacing.space2),
     )
@@ -474,6 +528,8 @@ private fun NodeMultiplierChip(multiplier: Float) {
             text = label,
             style = MiuixTheme.textStyles.footnote1.copy(fontSize = 10.sp),
             color = chipColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

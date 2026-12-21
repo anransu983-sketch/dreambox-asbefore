@@ -470,11 +470,14 @@ private fun ProviderCard(
                 if (info.expire > 0) {
                     Spacer(modifier = Modifier.height(4.dp))
                     val diff = info.expire * 1000 - System.currentTimeMillis()
-                    val days = diff / (1000 * 60 * 60 * 24)
+                    // A-14: ceil of remaining duration, matching the
+                    // profile list; truncating division showed 0 days for
+                    // anything under 24h and for just-expired providers.
+                    val days = if (diff > 0L) (diff + 86_399_999L) / 86_400_000L else 0L
                     val dateFormat = remember { java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd") }
                     val dateLabel = java.time.Instant.ofEpochMilli(info.expire * 1000).atZone(java.time.ZoneId.systemDefault()).format(dateFormat)
                     val suffix = when {
-                        days >= 0 -> FlyTxt.Providers.Info.ExpireDays.format(dateLabel, days.toInt())
+                        diff > 0L -> FlyTxt.Providers.Info.ExpireDays.format(dateLabel, days.toInt())
                         else -> FlyTxt.Providers.Info.Expired.format(dateLabel)
                     }
                     Text(

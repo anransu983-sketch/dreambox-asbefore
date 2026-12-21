@@ -26,10 +26,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -42,6 +44,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,7 +77,8 @@ internal fun PanelDashboardHeader(
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(20.dp)
-    val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+    // HP-32：深色判定与首页统一看 background（此前看 surface）。
+    val dark = MiuixTheme.colorScheme.background.luminance() < 0.5f
     val downloadColor = if (dark) Color(0xFF60A5FA) else PanelDownloadBlue
     val uploadColor = if (dark) Color(0xFFF472B6) else PanelUploadPink
     val borderColor = if (dark) Color.White.copy(alpha = 0.08f) else Color(0xFFEAEAEF)
@@ -124,12 +128,21 @@ internal fun PanelDashboardHeader(
                 modifier = Modifier.weight(1f, fill = false),
             )
             if (onTogglePanelMode != null) {
-                Text(
-                    text = "切回列表",
-                    style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.SemiBold),
-                    color = MiuixTheme.colorScheme.primary,
-                    modifier = Modifier.clickable(onClick = onTogglePanelMode),
-                )
+                // HP-17：「切回列表」裸文字热区扩到 ≥48dp 高。
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = UiDp.dp48)
+                        .clickable(role = Role.Button, onClick = onTogglePanelMode)
+                        .padding(horizontal = UiDp.dp12),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "切回列表",
+                        style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.SemiBold),
+                        color = MiuixTheme.colorScheme.primary,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }

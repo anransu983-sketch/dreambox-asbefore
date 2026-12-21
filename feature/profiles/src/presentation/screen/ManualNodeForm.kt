@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -35,7 +36,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import com.suanran.dreambox.locale.FlyTxt
 import com.suanran.dreambox.presentation.theme.AppTheme
 import com.suanran.dreambox.presentation.theme.UiDp
@@ -88,12 +93,60 @@ class ManualNodeFormState {
     var dns by mutableStateOf(TextFieldValue(""))
     var mtu by mutableStateOf(TextFieldValue("1280"))
 
+    /** 切协议时把 cipher 校正为该协议选项内的合法值，避免显示与保存不一致（PM-7）。 */
+    fun normalizeCipher(protocol: ManualNodeProtocol) {
+        val options = when (protocol) {
+            ManualNodeProtocol.VMESS -> VMESS_CIPHERS
+            ManualNodeProtocol.SHADOWSOCKS -> SHADOWSOCKS_CIPHERS
+            else -> return
+        }
+        if (cipher !in options) cipher = options.first()
+    }
+
+    /** 重置全部字段（含凭据），添加页关闭/重开时不驻留（PM-13）。 */
+    fun reset() {
+        name = TextFieldValue("")
+        server = TextFieldValue("")
+        port = TextFieldValue("")
+        uuid = TextFieldValue("")
+        password = TextFieldValue("")
+        cipher = "aes-128-gcm"
+        alterId = TextFieldValue("0")
+        network = "tcp"
+        tls = false
+        sni = TextFieldValue("")
+        wsPath = TextFieldValue("/")
+        wsHost = TextFieldValue("")
+        grpcServiceName = TextFieldValue("")
+        flow = TextFieldValue("")
+        skipCertVerify = false
+        username = TextFieldValue("")
+        obfs = "none"
+        obfsPassword = TextFieldValue("")
+        privateKey = TextFieldValue("")
+        publicKey = TextFieldValue("")
+        presharedKey = TextFieldValue("")
+        localIp = TextFieldValue("")
+        dns = TextFieldValue("")
+        mtu = TextFieldValue("1280")
+    }
+
+    companion object {
+        val VMESS_CIPHERS = listOf("auto", "aes-128-gcm", "chacha20-poly1305", "none")
+        val SHADOWSOCKS_CIPHERS =
+            listOf("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305")
+    }
+
     fun validate(protocol: ManualNodeProtocol): String? {
         if (server.text.isBlank()) return FlyTxt.ManualNode.Validation.ServerRequired
-        val p = port.text.toIntOrNull()
+        val p = port.text.trim().toIntOrNull()
         if (p == null || p <= 0 || p > 65535) return FlyTxt.ManualNode.Validation.PortInvalid
         when (protocol) {
-            ManualNodeProtocol.VMESS, ManualNodeProtocol.VLESS -> {
+            ManualNodeProtocol.VMESS -> {
+                if (uuid.text.isBlank()) return FlyTxt.ManualNode.Validation.UuidRequired
+                if (alterId.text.trim().toIntOrNull() == null) return FlyTxt.ManualNode.Validation.AlterIdInvalid
+            }
+            ManualNodeProtocol.VLESS -> {
                 if (uuid.text.isBlank()) return FlyTxt.ManualNode.Validation.UuidRequired
             }
             ManualNodeProtocol.TROJAN, ManualNodeProtocol.HYSTERIA2 -> {
@@ -105,22 +158,31 @@ class ManualNodeFormState {
             ManualNodeProtocol.WIREGUARD -> {
                 if (privateKey.text.isBlank()) return FlyTxt.ManualNode.Validation.PrivateKeyRequired
                 if (publicKey.text.isBlank()) return FlyTxt.ManualNode.Validation.PublicKeyRequired
+                val mtuValue = mtu.text.trim().toIntOrNull()
+                if (mtuValue == null || mtuValue <= 0) return FlyTxt.ManualNode.Validation.MtuInvalid
             }
             else -> {}
         }
         return null
     }
 
-    /** 生成 Mihomo/Clash 格式的 proxy Map。 */
+    /** 生成 Mihomo/Clash 格式的 proxy Map。所有文本字段 trim 后写入（PM-23）。 */
     fun buildProxyMap(protocol: ManualNodeProtocol): Map<String, Any?> {
-        val nodeName = name.text.ifBlank { "${server.text}:${port.text}" }
-        val portInt = port.text.toIntOrNull() ?: 0
+        // 保存前再校正一次 cipher，保证与界面显示一致（PM-7）。
+        normalizeCipher(protocol)
+        val serverValue = server.text.trim()
+        val portValue = port.text.trim()
+        val nodeName = name.text.trim().ifBlank { "$serverValue:$portValue" }
+        val portInt = portValue.toIntOrNull() ?: 0
+        val passwordValue = password.text.trim()
+        val sniValue = sni.text.trim()
         return when (protocol) {
             ManualNodeProtocol.VMESS -> {
                 val m = linkedMapOf<String, Any?>(
                     "name" to nodeName, "type" to "vmess",
-                    "server" to server.text, "port" to portInt,
-                    "uuid" to uuid.text, "alterId" to (alterId.text.toIntOrNull() ?: 0),
+                    "server" to serverValue, "port" to portInt,
+                    "uuid" to uuid.text.trim(),
+                    "alterId" to (alterId.text.trim().toIntOrNull() ?: 0),
                     "cipher" to cipher,
                 )
                 m.applyManualTransport()
@@ -129,80 +191,86 @@ class ManualNodeFormState {
             ManualNodeProtocol.VLESS -> {
                 val m = linkedMapOf<String, Any?>(
                     "name" to nodeName, "type" to "vless",
-                    "server" to server.text, "port" to portInt,
-                    "uuid" to uuid.text, "encryption" to "none",
+                    "server" to serverValue, "port" to portInt,
+                    "uuid" to uuid.text.trim(), "encryption" to "none",
                 )
-                if (flow.text.isNotBlank()) m["flow"] = flow.text
+                if (flow.text.isNotBlank()) m["flow"] = flow.text.trim()
                 m.applyManualTransport()
                 m
             }
             ManualNodeProtocol.TROJAN -> {
                 val m = linkedMapOf<String, Any?>(
                     "name" to nodeName, "type" to "trojan",
-                    "server" to server.text, "port" to portInt,
-                    "password" to password.text,
+                    "server" to serverValue, "port" to portInt,
+                    "password" to passwordValue,
                 )
-                if (sni.text.isNotBlank()) m["sni"] = sni.text
+                if (sniValue.isNotEmpty()) m["sni"] = sniValue
                 if (skipCertVerify) m["skip-cert-verify"] = true
                 m.applyManualTransport()
                 m
             }
             ManualNodeProtocol.SHADOWSOCKS -> linkedMapOf(
                 "name" to nodeName, "type" to "ss",
-                "server" to server.text, "port" to portInt,
-                "cipher" to cipher, "password" to password.text,
+                "server" to serverValue, "port" to portInt,
+                "cipher" to cipher, "password" to passwordValue,
             )
             ManualNodeProtocol.SOCKS -> {
                 val m = linkedMapOf<String, Any?>(
                     "name" to nodeName, "type" to "socks5",
-                    "server" to server.text, "port" to portInt,
+                    "server" to serverValue, "port" to portInt,
                 )
                 if (username.text.isNotBlank()) {
-                    m["username"] = username.text
-                    m["password"] = password.text
+                    m["username"] = username.text.trim()
+                    m["password"] = passwordValue
                 }
-                if (tls) m["tls"] = true
+                if (tls) {
+                    m["tls"] = true
+                    if (sniValue.isNotEmpty()) m["sni"] = sniValue
+                }
                 if (skipCertVerify) m["skip-cert-verify"] = true
                 m
             }
             ManualNodeProtocol.HTTP -> {
                 val m = linkedMapOf<String, Any?>(
                     "name" to nodeName, "type" to "http",
-                    "server" to server.text, "port" to portInt,
+                    "server" to serverValue, "port" to portInt,
                 )
                 if (username.text.isNotBlank()) {
-                    m["username"] = username.text
-                    m["password"] = password.text
+                    m["username"] = username.text.trim()
+                    m["password"] = passwordValue
                 }
-                if (tls) m["tls"] = true
+                if (tls) {
+                    m["tls"] = true
+                    if (sniValue.isNotEmpty()) m["sni"] = sniValue
+                }
                 if (skipCertVerify) m["skip-cert-verify"] = true
                 m
             }
             ManualNodeProtocol.HYSTERIA2 -> {
                 val m = linkedMapOf<String, Any?>(
                     "name" to nodeName, "type" to "hysteria2",
-                    "server" to server.text, "port" to portInt,
-                    "password" to password.text,
+                    "server" to serverValue, "port" to portInt,
+                    "password" to passwordValue,
                 )
-                if (sni.text.isNotBlank()) m["sni"] = sni.text
+                if (sniValue.isNotEmpty()) m["sni"] = sniValue
                 if (skipCertVerify) m["skip-cert-verify"] = true
                 if (obfs != "none") {
                     m["obfs"] = obfs
-                    if (obfsPassword.text.isNotBlank()) m["obfs-password"] = obfsPassword.text
+                    if (obfsPassword.text.isNotBlank()) m["obfs-password"] = obfsPassword.text.trim()
                 }
                 m
             }
             ManualNodeProtocol.WIREGUARD -> {
                 val m = linkedMapOf<String, Any?>(
                     "name" to nodeName, "type" to "wireguard",
-                    "server" to server.text, "port" to portInt,
-                    "ip" to localIp.text.ifBlank { "10.0.0.2/32" },
-                    "private-key" to privateKey.text,
-                    "public-key" to publicKey.text,
+                    "server" to serverValue, "port" to portInt,
+                    "ip" to localIp.text.trim().ifBlank { "10.0.0.2/32" },
+                    "private-key" to privateKey.text.trim(),
+                    "public-key" to publicKey.text.trim(),
                 )
-                if (presharedKey.text.isNotBlank()) m["preshared-key"] = presharedKey.text
+                if (presharedKey.text.isNotBlank()) m["preshared-key"] = presharedKey.text.trim()
                 if (dns.text.isNotBlank()) m["dns"] = dns.text.split(",").map { it.trim() }.filter { it.isNotBlank() }
-                m["mtu"] = mtu.text.toIntOrNull() ?: 1280
+                m["mtu"] = mtu.text.trim().toIntOrNull() ?: 1280
                 m
             }
         }
@@ -211,19 +279,19 @@ class ManualNodeFormState {
     private fun MutableMap<String, Any?>.applyManualTransport() {
         if (tls) {
             this["tls"] = true
-            if (sni.text.isNotBlank()) this["servername"] = sni.text
+            if (sni.text.isNotBlank()) this["servername"] = sni.text.trim()
             if (skipCertVerify) this["skip-cert-verify"] = true
         }
         when (network) {
             "ws" -> {
                 this["network"] = "ws"
-                val wsOpts = linkedMapOf<String, Any?>("path" to wsPath.text.ifBlank { "/" })
-                if (wsHost.text.isNotBlank()) wsOpts["headers"] = mapOf("Host" to wsHost.text)
+                val wsOpts = linkedMapOf<String, Any?>("path" to wsPath.text.trim().ifBlank { "/" })
+                if (wsHost.text.isNotBlank()) wsOpts["headers"] = mapOf("Host" to wsHost.text.trim())
                 this["ws-opts"] = wsOpts
             }
             "grpc" -> {
                 this["network"] = "grpc"
-                this["grpc-opts"] = linkedMapOf("grpc-service-name" to grpcServiceName.text)
+                this["grpc-opts"] = linkedMapOf("grpc-service-name" to grpcServiceName.text.trim())
             }
         }
     }
@@ -238,81 +306,100 @@ internal fun ManualNodeContent(
     onSave: () -> Unit,
 ) {
     val spacing = AppTheme.spacing
+    // 保存按钮固定在滚动区外，避免长表单滚到底才保存、与 sheet 手势竞争（PM-26）。
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(UiDp.dp16),
     ) {
-        Card {
-            WindowSpinnerPreference(
-                title = FlyTxt.ManualNode.Protocol,
-                items = ManualNodeProtocol.entries.map { DropdownItem(it.titleKey) },
-                selectedIndex = protocol.ordinal,
-                onSelectedIndexChange = { onProtocolChange(ManualNodeProtocol.entries[it]) },
-            )
-        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(UiDp.dp16),
+        ) {
+            Card {
+                WindowSpinnerPreference(
+                    title = FlyTxt.ManualNode.Protocol,
+                    items = ManualNodeProtocol.entries.map { DropdownItem(it.titleKey) },
+                    selectedIndex = protocol.ordinal,
+                    onSelectedIndexChange = { onProtocolChange(ManualNodeProtocol.entries[it]) },
+                )
+            }
 
-        Card {
-            Column(
-                modifier = Modifier.padding(horizontal = UiDp.dp16, vertical = UiDp.dp8),
-                verticalArrangement = Arrangement.spacedBy(UiDp.dp4),
-            ) {
-                NodeTextField(
-                    value = form.name, onValueChange = { form.name = it },
-                    label = FlyTxt.ManualNode.Name,
-                )
-                NodeTextField(
-                    value = form.server, onValueChange = { form.server = it },
-                    label = FlyTxt.ManualNode.Server,
-                )
-                NodeTextField(
-                    value = form.port, onValueChange = { input -> val v = input.text.filter { c -> c.isDigit() }.take(5); form.port = TextFieldValue(v, androidx.compose.ui.text.TextRange(v.length)) },
-                    label = FlyTxt.ManualNode.Port,
-                )
+            Card {
+                Column(
+                    modifier = Modifier.padding(horizontal = UiDp.dp16, vertical = UiDp.dp8),
+                    verticalArrangement = Arrangement.spacedBy(UiDp.dp4),
+                ) {
+                    NodeTextField(
+                        value = form.name, onValueChange = { form.name = it },
+                        label = FlyTxt.ManualNode.Name,
+                    )
+                    NodeTextField(
+                        value = form.server, onValueChange = { form.server = it },
+                        label = FlyTxt.ManualNode.Server,
+                    )
+                    NodeTextField(
+                        value = form.port,
+                        onValueChange = { form.port = digitTextFieldValue(it, maxLength = 5) },
+                        label = FlyTxt.ManualNode.Port,
+                        keyboardType = KeyboardType.Number,
+                    )
 
-                when (protocol) {
-                    ManualNodeProtocol.VMESS -> {
-                        NodeTextField(value = form.uuid, onValueChange = { form.uuid = it }, label = FlyTxt.ManualNode.Uuid)
-                        NodeTextField(value = form.alterId, onValueChange = { form.alterId = it }, label = FlyTxt.ManualNode.AlterId)
-                        CipherSelector(selected = form.cipher, onSelect = { form.cipher = it }, options = listOf("auto", "aes-128-gcm", "chacha20-poly1305", "none"))
-                        TransportSelector(form)
-                        TlsSwitch(form)
-                    }
-                    ManualNodeProtocol.VLESS -> {
-                        NodeTextField(value = form.uuid, onValueChange = { form.uuid = it }, label = FlyTxt.ManualNode.Uuid)
-                        NodeTextField(value = form.flow, onValueChange = { form.flow = it }, label = FlyTxt.ManualNode.Flow)
-                        TransportSelector(form)
-                        TlsSwitch(form)
-                    }
-                    ManualNodeProtocol.TROJAN -> {
-                        NodeTextField(value = form.password, onValueChange = { form.password = it }, label = FlyTxt.ManualNode.Password)
-                        NodeTextField(value = form.sni, onValueChange = { form.sni = it }, label = FlyTxt.ManualNode.Sni)
-                        SkipCertVerifySwitch(form)
-                        TransportSelector(form)
-                    }
-                    ManualNodeProtocol.SHADOWSOCKS -> {
-                        CipherSelector(selected = form.cipher, onSelect = { form.cipher = it }, options = listOf("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"))
-                        NodeTextField(value = form.password, onValueChange = { form.password = it }, label = FlyTxt.ManualNode.Password)
-                    }
-                    ManualNodeProtocol.SOCKS, ManualNodeProtocol.HTTP -> {
-                        NodeTextField(value = form.username, onValueChange = { form.username = it }, label = FlyTxt.ManualNode.Username)
-                        NodeTextField(value = form.password, onValueChange = { form.password = it }, label = FlyTxt.ManualNode.Password)
-                        TlsSwitch(form)
-                    }
-                    ManualNodeProtocol.HYSTERIA2 -> {
-                        NodeTextField(value = form.password, onValueChange = { form.password = it }, label = FlyTxt.ManualNode.Password)
-                        NodeTextField(value = form.sni, onValueChange = { form.sni = it }, label = FlyTxt.ManualNode.Sni)
-                        ObfsSelector(form)
-                        SkipCertVerifySwitch(form)
-                    }
-                    ManualNodeProtocol.WIREGUARD -> {
-                        NodeTextField(value = form.privateKey, onValueChange = { form.privateKey = it }, label = FlyTxt.ManualNode.PrivateKey)
-                        NodeTextField(value = form.publicKey, onValueChange = { form.publicKey = it }, label = FlyTxt.ManualNode.PublicKey)
-                        NodeTextField(value = form.presharedKey, onValueChange = { form.presharedKey = it }, label = FlyTxt.ManualNode.PresharedKey)
-                        NodeTextField(value = form.localIp, onValueChange = { form.localIp = it }, label = FlyTxt.ManualNode.LocalIp)
-                        NodeTextField(value = form.dns, onValueChange = { form.dns = it }, label = FlyTxt.ManualNode.Dns)
-                        NodeTextField(value = form.mtu, onValueChange = { form.mtu = it }, label = FlyTxt.ManualNode.Mtu)
+                    when (protocol) {
+                        ManualNodeProtocol.VMESS -> {
+                            NodeTextField(value = form.uuid, onValueChange = { form.uuid = it }, label = FlyTxt.ManualNode.Uuid)
+                            NodeTextField(
+                                value = form.alterId,
+                                onValueChange = { form.alterId = digitTextFieldValue(it, maxLength = 6) },
+                                label = FlyTxt.ManualNode.AlterId,
+                                keyboardType = KeyboardType.Number,
+                            )
+                            CipherSelector(selected = form.cipher, onSelect = { form.cipher = it }, options = ManualNodeFormState.VMESS_CIPHERS)
+                            TransportSelector(form)
+                            TlsSwitch(form)
+                        }
+                        ManualNodeProtocol.VLESS -> {
+                            NodeTextField(value = form.uuid, onValueChange = { form.uuid = it }, label = FlyTxt.ManualNode.Uuid)
+                            NodeTextField(value = form.flow, onValueChange = { form.flow = it }, label = FlyTxt.ManualNode.Flow)
+                            TransportSelector(form)
+                            TlsSwitch(form)
+                        }
+                        ManualNodeProtocol.TROJAN -> {
+                            NodeTextField(value = form.password, onValueChange = { form.password = it }, label = FlyTxt.ManualNode.Password, isPassword = true)
+                            NodeTextField(value = form.sni, onValueChange = { form.sni = it }, label = FlyTxt.ManualNode.Sni)
+                            SkipCertVerifySwitch(form)
+                            TransportSelector(form)
+                        }
+                        ManualNodeProtocol.SHADOWSOCKS -> {
+                            CipherSelector(selected = form.cipher, onSelect = { form.cipher = it }, options = ManualNodeFormState.SHADOWSOCKS_CIPHERS)
+                            NodeTextField(value = form.password, onValueChange = { form.password = it }, label = FlyTxt.ManualNode.Password, isPassword = true)
+                        }
+                        ManualNodeProtocol.SOCKS, ManualNodeProtocol.HTTP -> {
+                            NodeTextField(value = form.username, onValueChange = { form.username = it }, label = FlyTxt.ManualNode.Username)
+                            NodeTextField(value = form.password, onValueChange = { form.password = it }, label = FlyTxt.ManualNode.Password, isPassword = true)
+                            TlsSwitch(form)
+                        }
+                        ManualNodeProtocol.HYSTERIA2 -> {
+                            NodeTextField(value = form.password, onValueChange = { form.password = it }, label = FlyTxt.ManualNode.Password, isPassword = true)
+                            NodeTextField(value = form.sni, onValueChange = { form.sni = it }, label = FlyTxt.ManualNode.Sni)
+                            ObfsSelector(form)
+                            SkipCertVerifySwitch(form)
+                        }
+                        ManualNodeProtocol.WIREGUARD -> {
+                            NodeTextField(value = form.privateKey, onValueChange = { form.privateKey = it }, label = FlyTxt.ManualNode.PrivateKey, isPassword = true)
+                            NodeTextField(value = form.publicKey, onValueChange = { form.publicKey = it }, label = FlyTxt.ManualNode.PublicKey)
+                            NodeTextField(value = form.presharedKey, onValueChange = { form.presharedKey = it }, label = FlyTxt.ManualNode.PresharedKey, isPassword = true)
+                            NodeTextField(value = form.localIp, onValueChange = { form.localIp = it }, label = FlyTxt.ManualNode.LocalIp)
+                            NodeTextField(value = form.dns, onValueChange = { form.dns = it }, label = FlyTxt.ManualNode.Dns)
+                            NodeTextField(
+                                value = form.mtu,
+                                onValueChange = { form.mtu = digitTextFieldValue(it, maxLength = 5) },
+                                label = FlyTxt.ManualNode.Mtu,
+                                keyboardType = KeyboardType.Number,
+                            )
+                        }
                     }
                 }
             }
@@ -334,11 +421,21 @@ internal fun ManualNodeContent(
     }
 }
 
+/** 只保留数字并按光标前数字个数恢复光标位置，不强制甩到末尾（PM-23）。 */
+internal fun digitTextFieldValue(input: TextFieldValue, maxLength: Int): TextFieldValue {
+    val digitsBeforeCursor = input.text.take(input.selection.start).count(Char::isDigit)
+    val filtered = input.text.filter(Char::isDigit).take(maxLength)
+    val cursor = digitsBeforeCursor.coerceAtMost(filtered.length)
+    return TextFieldValue(filtered, TextRange(cursor))
+}
+
 @Composable
 private fun NodeTextField(
     value: TextFieldValue,
     onValueChange: (TextFieldValue) -> Unit,
     label: String,
+    isPassword: Boolean = false,
+    keyboardType: KeyboardType? = null,
 ) {
     TextField(
         value = value,
@@ -346,6 +443,14 @@ private fun NodeTextField(
         label = label,
         useLabelAsPlaceholder = true,
         singleLine = true,
+        visualTransformation = if (isPassword) {
+            PasswordVisualTransformation()
+        } else {
+            VisualTransformation.None
+        },
+        keyboardOptions = KeyboardOptions(
+            keyboardType = keyboardType ?: if (isPassword) KeyboardType.Password else KeyboardType.Text,
+        ),
         modifier = Modifier.fillMaxWidth(),
     )
 }
@@ -414,6 +519,6 @@ private fun ObfsSelector(form: ManualNodeFormState) {
         onSelectedIndexChange = { form.obfs = options[it] },
     )
     if (form.obfs != "none") {
-        NodeTextField(value = form.obfsPassword, onValueChange = { form.obfsPassword = it }, label = FlyTxt.ManualNode.ObfsPassword)
+        NodeTextField(value = form.obfsPassword, onValueChange = { form.obfsPassword = it }, label = FlyTxt.ManualNode.ObfsPassword, isPassword = true)
     }
 }

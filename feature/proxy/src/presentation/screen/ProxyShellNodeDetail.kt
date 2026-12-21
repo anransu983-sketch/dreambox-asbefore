@@ -9,6 +9,7 @@
 
 package com.suanran.dreambox.feature.proxy.presentation.screen
 
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -27,6 +28,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -85,30 +87,41 @@ fun ProxyShellNodeDetail(mainInnerPadding: PaddingValues, onNavigateToProviders:
     LaunchedEffect(proxyViewModel) { proxyViewModel.ensureCoreLoaded(true, source = "proxy_detail") }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { proxyViewModel.onForegroundResume() }
     DisposableEffect(proxyViewModel) { onDispose { proxyViewModel.ensureCoreLoaded(false, source = "proxy_detail") } }
-    val requestDelayTest = remember(coroutineScope, nodeListState, selectedGroupName, currentGroupName, proxyViewModel) {
+    // HP-19：测速不把列表拽回顶部（与主代理页同口径）。
+    val requestDelayTest = remember(selectedGroupName, currentGroupName, proxyViewModel) {
         {
             val groupName = selectedGroupName ?: currentGroupName ?: return@remember
-            coroutineScope.launch {
-                if (nodeListState.firstVisibleItemIndex > 0 || nodeListState.firstVisibleItemScrollOffset > 0) {
-                    nodeListState.animateScrollToItem(0)
-                }
-                proxyViewModel.testDelay(groupName)
-            }
+            proxyViewModel.testDelay(groupName)
         }
     }
-    val locateCurrentProxy = remember(coroutineScope, currentGroup, nodeListState, selectedGroupName, displayMode) {
+    val detailContext = LocalContext.current
+    val locateCurrentProxy = remember(
+        coroutineScope,
+        currentGroup,
+        nodeListState,
+        selectedGroupName,
+        nodeSearchQuery,
+        detailContext,
+    ) {
         if (selectedGroupName == null || currentGroup == null) {
             null
         } else {
             fun() {
-                val proxyIndex = currentGroup.proxies.indexOfFirst { proxy -> proxy.name == currentGroup.now }
-                if (proxyIndex < 0) return
-                // 搜索栏固定在滚动列表外，列表无头部偏移。
-                val listItemIndex =
-                    if (displayMode.isSingleColumn) proxyIndex
-                    else proxyIndex / 2
+                // HP-2：NodeListPage 恒单列渲染，索引按过滤后实际渲染列表算，
+                // 不按 displayMode 双列除 2，也不用未过滤列表（越界由 animateLocateToItem 钳制）。
+                val visibleProxies = currentGroup.filterNodes(nodeSearchQuery)
+                val proxyIndex = visibleProxies.indexOfFirst { proxy -> proxy.name == currentGroup.now }
+                if (proxyIndex < 0) {
+                    val message = if (nodeSearchQuery.isNotBlank()) {
+                        "当前节点不在搜索结果中"
+                    } else {
+                        "当前组还没有选定节点"
+                    }
+                    Toast.makeText(detailContext, message, Toast.LENGTH_SHORT).show()
+                    return
+                }
                 coroutineScope.launch {
-                    nodeListState.animateLocateToItem(listItemIndex)
+                    nodeListState.animateLocateToItem(proxyIndex)
                 }
             }
         }
@@ -130,6 +143,8 @@ fun ProxyShellNodeDetail(mainInnerPadding: PaddingValues, onNavigateToProviders:
                 onSortSelected = proxyViewModel::setSortMode,
                 onTestAllDelay = { currentGroupName?.let { proxyViewModel.testDelay(it) } },
                 searchVisible = nodeSearchVisible,
+                // HP-8：过滤生效中图标保持激活态（与主代理页同口径）。
+                searchActive = nodeSearchQuery.isNotBlank(),
                 onSearchToggle = {
                     nodeSearchVisible = !nodeSearchVisible
                     if (!nodeSearchVisible) nodeSearchQuery = ""
@@ -185,6 +200,8 @@ fun ProxyShellNodeDetail(mainInnerPadding: PaddingValues, onNavigateToProviders:
                 onUnbindApp = proxyViewModel::unbindApp,
                 onSetBindingEnabled = proxyViewModel::setBindingEnabled,
                 onConfirmBindingEnvironment = proxyViewModel::confirmBindingEnvironment,
+                onRegenerateBindingBaseline = proxyViewModel::regenerateBindingBaseline,
+                onRebindChainGroup = proxyViewModel::rebindChainGroup,
                 bindingBypassWarning = proxyViewModel::bindingBypassWarning,
             )
         }
@@ -222,6 +239,7 @@ private fun DetailTopBar(
     onTestAllDelay: () -> Unit,
     onTitleScrollTop: () -> Unit = {},
     searchVisible: Boolean = false,
+    searchActive: Boolean = false,
     onSearchToggle: (() -> Unit)? = null,
 ) {
     // 双栏右栏标题即组名，单段可点滚到节点列表顶。
@@ -242,6 +260,7 @@ private fun DetailTopBar(
         onDisplayModeSelected = onDisplayModeSelected,
         onSortSelected = onSortSelected,
         searchVisible = searchVisible,
+        searchActive = searchActive,
         onSearchToggle = onSearchToggle,
     )
 }

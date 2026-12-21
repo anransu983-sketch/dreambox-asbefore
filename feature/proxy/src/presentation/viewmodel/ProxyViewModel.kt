@@ -109,6 +109,8 @@ class ProxyViewModel(
 
     private companion object {
         const val FORCE_REFRESH_COOLDOWN_MS = 30_000L
+        // HP-24：应用列表缓存有效期，过期后开抽屉后台刷新。
+        const val BINDABLE_APPS_TTL_MS = 60_000L
 
         val BUILTIN_PROXY_TYPES =
             setOf(
@@ -768,8 +770,8 @@ class ProxyViewModel(
                 clearError()
                 val currentGroups = proxyGroups.value
                 if (groupName != null) {
+                    // 只报一条：此前连发两条 message，提示接通后会连弹两次。
                     showMessage(FlyTxt.Proxy.Testing.Group.format(groupName))
-                    showMessage(FlyTxt.Proxy.Testing.RequestSent)
                     val targets = currentGroups.firstOrNull { group -> group.name == groupName }?.proxies.orEmpty().map { proxy -> proxy.name }
                     markedTargets = setOf(groupName)
                     _testingGroupNames.update { it + markedTargets }
@@ -971,15 +973,39 @@ class ProxyViewModel(
         _nodeVisibility.value = withContext(Dispatchers.IO) { NodeVisibilityStore.load(profileDir) }
     }
 
-    /** 绑定抽屉打开时调用：首次加载已安装应用列表，之后复用。 */
+    // HP-24：应用列表加载时刻。过期后抽屉再打开会重读，新装应用不用等 VM 重建。
+    private var bindableAppsLoadedAtMs = 0L
+
+    /**
+     * 绑定抽屉打开时调用：首次加载已安装应用列表；列表超过
+     * [BINDABLE_APPS_TTL_MS] 后打开抽屉会后台刷新。
+     * 后台刷新不置 loading、不先清空旧列表：HP-4 的保存门闩只在首次
+     * 加载（列表为空）时生效，刷新中保存仍按旧列表整表替换，
+     * 不可见绑定的保留逻辑兜底；刷新读到空（读取失败）时保留旧列表
+     * 且不更新时刻，下次打开再试。
+     */
     fun ensureBindableAppsLoaded() {
-        if (_bindableApps.value.isNotEmpty() || _bindableAppsLoading.value) return
+        if (_bindableAppsLoading.value) return
+        val now = System.currentTimeMillis()
+        if (
+            _bindableApps.value.isNotEmpty() &&
+                now - bindableAppsLoadedAtMs < BINDABLE_APPS_TTL_MS
+        ) {
+            return
+        }
+        val firstLoad = _bindableApps.value.isEmpty()
         viewModelScope.launch {
-            _bindableAppsLoading.value = true
+            if (firstLoad) _bindableAppsLoading.value = true
             try {
-                _bindableApps.value = withContext(Dispatchers.IO) { loadBindableApps() }
+                val loaded = withContext(Dispatchers.IO) { loadBindableApps() }
+                if (loaded.isNotEmpty()) {
+                    _bindableApps.value = loaded
+                    bindableAppsLoadedAtMs = System.currentTimeMillis()
+                } else if (firstLoad) {
+                    _bindableApps.value = loaded
+                }
             } finally {
-                _bindableAppsLoading.value = false
+                if (firstLoad) _bindableAppsLoading.value = false
             }
         }
     }
@@ -1050,6 +1076,15 @@ class ProxyViewModel(
      * 原先绑在该节点但这次没勾选的应用解除绑定，勾选了别的应用则改绑到该节点。
      */
     fun setNodeBindings(nodeName: String, selectedApps: List<BindableApp>) {
+        // HP-4 防线：应用列表未加载完时整表替换会清空绑定，宁可拒绝保存。
+        // （抽屉侧已禁用保存按钮，这里兜住任何其他调用路径。）
+        if (_bindableAppsLoading.value || _bindableApps.value.isEmpty()) {
+            showError("应用列表还没加载完，已取消保存，绑定未改动")
+            return
+        }
+        // 已绑定但不在当前应用列表里的包（已卸载/其他用户不可见）用户在抽屉里
+        // 看不见也勾不掉，保存时必须保留，不能被整表替换顺手删掉。
+        val bindablePackages = _bindableApps.value.map { it.packageName }.toSet()
         viewModelScope.launch {
             val selectedPackages = selectedApps.map { it.packageName }.toSet()
             val baseline =
@@ -1062,8 +1097,15 @@ class ProxyViewModel(
                         current.filter {
                             it.nodeName != nodeName && it.packageName !in selectedPackages
                         }
+                    val preservedInvisible =
+                        current.filter {
+                            it.nodeName == nodeName &&
+                                it.packageName !in selectedPackages &&
+                                it.packageName !in bindablePackages
+                        }
                     val next =
                         kept +
+                            preservedInvisible +
                             selectedApps.map { app ->
                                 val existing = currentByPackage[app.packageName]
                                 if (
@@ -1091,11 +1133,23 @@ class ProxyViewModel(
             _appBindings.value = updated
             networkSettingsController.requestRestartIfRunning()
             refreshIsolationGuardIfStopped()
+            val preservedCount =
+                updated.count {
+                    it.nodeName == nodeName &&
+                        it.packageName !in selectedPackages &&
+                        it.packageName !in bindablePackages
+                }
+            val preservedNote =
+                if (preservedCount > 0) {
+                    "（另有 $preservedCount 个不可见应用的绑定已保留）"
+                } else {
+                    ""
+                }
             showMessage(
-                if (selectedApps.isEmpty()) {
+                if (selectedApps.isEmpty() && preservedCount == 0) {
                     "已解除「$nodeName」的全部应用隔离"
                 } else {
-                    "已把 ${selectedApps.size} 个应用隔离到「$nodeName」"
+                    "已把 ${selectedApps.size} 个应用隔离到「$nodeName」$preservedNote"
                 },
             )
         }
@@ -1210,6 +1264,48 @@ class ProxyViewModel(
             networkSettingsController.requestRestartIfRunning()
             refreshIsolationGuardIfStopped()
             showMessage("已确认「${binding.appLabel.ifBlank { packageName }}」的新环境")
+        }
+    }
+
+    /**
+     * A-15 空 baseline 恢复入口：绑定时没采到端点指纹（baselineEndpoint 空）时，
+     * 环境指纹校验整体被跳过、隔离看似启用实则少一层守护。UI 明示后由用户点
+     * 「重新采集基线」走这里：采到才写回（出口基线不动，仍由监视器采纳），
+     * 采不到明确报失败、不清现有字段、不假成功。
+     */
+    fun regenerateBindingBaseline(packageName: String) {
+        viewModelScope.launch {
+            val binding =
+                _appBindings.value.firstOrNull { it.packageName == packageName } ?: return@launch
+            val fresh = captureBaseline(binding.nodeName)
+            if (fresh.endpoint.isBlank()) {
+                showMessage(
+                    "基线采集失败：当前配置里找不到节点「${binding.nodeName}」的端点，" +
+                        "请先切到含该节点的配置并确保代理可用后再试",
+                )
+                return@launch
+            }
+            val updated =
+                withContext(Dispatchers.IO) {
+                    val next =
+                        AppBindingStore.load(appContext.filesDir).map {
+                            if (it.packageName == packageName) {
+                                it.copy(
+                                    baselineEndpoint = fresh.endpoint,
+                                    baselineIp = fresh.ip.ifBlank { it.baselineIp },
+                                    baselineAsn = fresh.asn.ifBlank { it.baselineAsn },
+                                )
+                            } else {
+                                it
+                            }
+                        }
+                    AppBindingStore.save(appContext.filesDir, next)
+                    AppBindingStore.load(appContext.filesDir)
+                }
+            _appBindings.value = updated
+            networkSettingsController.requestRestartIfRunning()
+            refreshIsolationGuardIfStopped()
+            showMessage("已为「${binding.appLabel.ifBlank { packageName }}」重新采集环境基线")
         }
     }
 
@@ -1338,14 +1434,23 @@ class ProxyViewModel(
         takenNames: Set<String>,
     ): String? {
         val existing = _chainGroups.value
-        ChainGroupLogic.validate(desiredName, entry, exit, existing)
-            ?.let { return it }
+        if (desiredName.isBlank()) return "链式组名字不能为空"
+        // C-12 接线：先 uniqueName 定名（撞已有组/节点名自动改名，保留
+        // 既有体验），再 validate(定名, externalNames=takenNames) 做最后
+        // 把关，堵住成员名/保留名与当前配置现存组/节点的冲突。顺序反了
+        // 会把「自动改名」变成「报错拦截」。
         val taken = takenNames + existing.flatMap {
             listOf(it.name, it.chainProxyName, it.entryDirectName, it.exitDirectName)
         }
         val name = ChainGroupLogic.uniqueName(desiredName, taken)
+        val chainId = "chain-" + System.currentTimeMillis().toString(36)
+        ChainGroupLogic.validate(
+            name, entry, exit, existing,
+            externalNames = takenNames,
+            newChainId = chainId,
+        )?.let { return it }
         val chain = ChainGroup(
-            id = "chain-" + System.currentTimeMillis().toString(36),
+            id = chainId,
             name = name,
             entryName = entry.name,
             exitName = exit.name,
@@ -1400,6 +1505,67 @@ class ProxyViewModel(
             }
             _chainGroups.value = updated
             networkSettingsController.requestRestartIfRunning()
+        }
+    }
+
+    /**
+     * A-34 空 profileUuid 链式组重新绑定入口：旧定义只存节点名，注入侧按当前
+     * 配置同名节点解析，可能串到同名节点。仅当某侧节点名在全部配置里恰好
+     * 只有一个候选时才自动补上来源 uuid；多候选/无候选不猜，明确提示用户
+     * 删除后按来源配置重新创建。已绑定的侧不动。
+     */
+    fun rebindChainGroup(id: String) {
+        viewModelScope.launch {
+            val chain = _chainGroups.value.firstOrNull { it.id == id } ?: return@launch
+            if (chain.entryProfileUuid.isNotBlank() && chain.exitProfileUuid.isNotBlank()) {
+                showMessage("链式组「${chain.name}」入口/出口都已绑定来源配置，无需重新绑定")
+                return@launch
+            }
+            // 重新扫一遍目录，避免用抽屉打开时的旧候选表误绑。
+            reloadChainGroups()
+            val candidates = _chainScan.value.candidates
+            fun uniqueCandidate(nodeName: String) =
+                candidates.filter { it.name == nodeName && it.profileUuid.isNotBlank() }
+                    .distinctBy { it.key }
+                    .singleOrNull()
+            val entryCandidate =
+                if (chain.entryProfileUuid.isBlank()) uniqueCandidate(chain.entryName) else null
+            val exitCandidate =
+                if (chain.exitProfileUuid.isBlank()) uniqueCandidate(chain.exitName) else null
+            val unresolved = buildList {
+                if (chain.entryProfileUuid.isBlank() && entryCandidate == null) {
+                    add("入口「${chain.entryName}」")
+                }
+                if (chain.exitProfileUuid.isBlank() && exitCandidate == null) {
+                    add("出口「${chain.exitName}」")
+                }
+            }
+            if (unresolved.isNotEmpty()) {
+                showMessage(
+                    "无法自动重新绑定：${unresolved.joinToString("、")}在全部配置里不是唯一同名节点" +
+                        "（没有或多份），不猜来源。请删除该链式组后按来源配置重新创建",
+                )
+                return@launch
+            }
+            val updated = withContext(Dispatchers.IO) {
+                val next = ChainGroupStore.load(appContext.filesDir).map {
+                    if (it.id == id) {
+                        it.copy(
+                            entryProfileUuid = entryCandidate?.profileUuid ?: it.entryProfileUuid,
+                            entryProfileName = entryCandidate?.profileName ?: it.entryProfileName,
+                            exitProfileUuid = exitCandidate?.profileUuid ?: it.exitProfileUuid,
+                            exitProfileName = exitCandidate?.profileName ?: it.exitProfileName,
+                        )
+                    } else {
+                        it
+                    }
+                }
+                ChainGroupStore.save(appContext.filesDir, next)
+                ChainGroupStore.load(appContext.filesDir)
+            }
+            _chainGroups.value = updated
+            networkSettingsController.requestRestartIfRunning()
+            showMessage("链式组「${chain.name}」已重新绑定来源配置，不再按节点名猜测")
         }
     }
 
@@ -1575,6 +1741,10 @@ class ProxyViewModel(
 
     fun clearError() {
         clearErrorState()
+    }
+
+    fun clearMessage() {
+        clearMessageState()
     }
 
     data class ProxyUiState(

@@ -54,6 +54,9 @@ internal fun NodeSearchToolbar(
     query: String,
     onQueryChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    // HP-8：仅用户主动点搜索图标唤出时自动聚焦；切回页面/恢复组合时传 false，
+    // 避免搜索框还开着就莫名弹键盘。默认 true 保持既有调用方行为。
+    autoFocus: Boolean = true,
 ) {
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -62,7 +65,7 @@ internal fun NodeSearchToolbar(
     var inputFocused by remember { mutableStateOf(false) }
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
     // 由顶栏放大镜唤出时自动聚焦，减少一次点击。
-    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    LaunchedEffect(autoFocus) { if (autoFocus) focusRequester.requestFocus() }
 
     LaunchedEffect(imeVisible) {
         if (!imeVisible && inputFocused) {

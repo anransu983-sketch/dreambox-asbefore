@@ -24,7 +24,7 @@ package com.suanran.dreambox.feature.settings.data.vps
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
-/** VPS 服务器（SSH 密码登录）。密码以明文存于本机 MMKV，不打日志。 */
+/** VPS 服务器（SSH 密码登录）。落盘时密码加密（见 VpsTestRepository），内存中为明文，不打日志。 */
 @Serializable
 data class VpsServer(
     val id: String = UUID.randomUUID().toString(),

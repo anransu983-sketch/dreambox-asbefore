@@ -4,11 +4,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 三个种子模块（内联小名单，域名都是公开周知的广告/追踪服务，
+ * 七个种子模块（内联小名单，域名都是公开周知的广告/追踪服务，
  * 不含任何编造的规则源地址）。
  *
- * 注意：这里的种子内容必须和 modules.json 远程索引里的三条保持一致，
- * 改一边就要改另一边；种子是远程索引拉不到时的兜底，市场打开就有东西可装。
+ * A-33：远程索引 modules.json 由 toIndexJson() 从本文件生成后上传，
+ * 改种子后必须重新生成并同步远程索引，否则离线兜底与在线市场内容漂移；
+ * 种子 version 与远程同 id 版本不一致时会触发更新提示（防降级逻辑兜底）。
  */
 object SeedModules {
     val AD_BLOCK = ModuleDef(
@@ -171,12 +172,12 @@ object SeedModules {
 
     val ALL: List<ModuleDef> = listOf(AD_BLOCK, TRACKING, SPLASH, VIDEO_ADS, ANTI_MALWARE, PRIVACY_PLUS, SHOPPING)
 
-    /** 生成远程索引 modules.json 的内容（和本文件三条一致）。 */
+    /** 生成远程索引 modules.json 的内容（与本文件七条一致，改种子后重新生成上传）。 */
     fun toIndexJson(): String {
         val root = JSONObject()
         root.put("version", 1)
         val arr = JSONArray()
-        ALL.forEach { arr.put(it.toJson()) }
+        ALL.forEach { arr.put(it.toJson(encryptArgumentValues = false)) // 对外索引不加密：密文绑本机密钥 }
         root.put("modules", arr)
         return root.toString(2)
     }

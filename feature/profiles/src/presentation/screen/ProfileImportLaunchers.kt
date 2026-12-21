@@ -28,7 +28,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import com.suanran.dreambox.locale.FlyTxt
-import com.suanran.dreambox.presentation.util.isYamlConfigFileName
 import com.suanran.dreambox.presentation.util.readDisplayName
 import com.suanran.dreambox.presentation.util.toast
 import kotlinx.coroutines.launch
@@ -50,7 +49,9 @@ internal fun rememberProfileImportLaunchers(
         rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             uri ?: return@rememberLauncherForActivityResult
             val fileName = readDisplayName(context, uri, FlyTxt.ProfilesPage.Message.UnknownFile)
-            if (!isYamlConfigFileName(fileName)) {
+            // 放行 .json（sing-box 转换已有，PM-24）。
+            val extension = fileName.substringAfterLast(".", "").lowercase()
+            if (extension !in setOf("yaml", "yml", "json")) {
                 onUnsupportedFile()
                 return@rememberLauncherForActivityResult
             }

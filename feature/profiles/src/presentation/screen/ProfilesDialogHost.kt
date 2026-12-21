@@ -21,7 +21,9 @@
 
 package com.suanran.dreambox.feature.profiles.presentation.screen
 
+import android.widget.Toast
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
@@ -36,6 +38,7 @@ import com.suanran.dreambox.core.model.profile.ProfileBinding
 import com.suanran.dreambox.feature.profiles.presentation.viewmodel.ProfilesViewModel
 import com.suanran.dreambox.locale.FlyTxt
 import com.suanran.dreambox.presentation.util.toast
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 import timber.log.Timber
@@ -53,6 +56,34 @@ internal fun ProfilesDialogHost(
     val bindingProvider: ProfileBindingReader = koinInject()
     val OverrideApplyExecutor: OverrideApplyExecutor = koinInject()
     val routingBootstrapper: CustomRoutingInitializer = koinInject()
+    val uiState by profilesViewModel.uiState.collectAsStateWithLifecycle()
+
+    // PM-4 宿主半边：添加页未打开时，uiState 的 message/error 由宿主统一 toast 并清除；
+    // 添加页打开时由 AddProfileSheet 自己消费，宿主不抢。sheet 关闭瞬间若消息未被消费，
+    // showAdd 变 false 会重触发本 effect 兜底 toast，不丢反馈。
+    LaunchedEffect(uiState.message, state.showAdd.value) {
+        val message = uiState.message
+        if (message != null && !state.showAdd.value) {
+            context.toast(message)
+            profilesViewModel.clearMessage()
+        }
+    }
+    LaunchedEffect(uiState.error, state.showAdd.value) {
+        val error = uiState.error
+        if (error != null && !state.showAdd.value) {
+            context.toast(error, Toast.LENGTH_LONG)
+            profilesViewModel.clearError()
+        }
+    }
+
+    // PM-1：importUrl 只供本次打开预填。AddSheet 以 importUrl 为 DisposableEffect 键，
+    // 打开期间清它会触发重组把预填抹掉，故等添加页关闭后才清，下次手动添加不再预填旧 URL。
+    LaunchedEffect(state.showAdd.value) {
+        if (!state.showAdd.value) {
+            state.importUrl = null
+            state.scannedUrl = null
+        }
+    }
 
     AddProfileSheet(
         show = state.showAdd,
@@ -65,7 +96,10 @@ internal fun ProfilesDialogHost(
             profilesViewModel.patchProfile(uuid, name, source, interval, ageSecretKey)
         },
         onDownloadComplete = {
-            state.isDownloading = false
+            // PM-10：添加完成只清添加自己的状态，不得清掉更新持有的守卫。
+            if (!state.updateInFlight) {
+                state.isDownloading = false
+            }
             state.showAdd.value = false
             profilesViewModel.clearDownloadProgress()
         },
@@ -95,11 +129,39 @@ internal fun ProfilesDialogHost(
         onDismiss = { state.showEditOptions = false },
         onDismissFinished = { state.editOptionsTarget = null },
         onSettingsRequested = { profile ->
+            // PM-3 宿主侧：打开前先清旧 binding 并记录目标 uuid；异步结果回来时
+            // 校验仍是当前目标才写入，快速切换配置时旧结果不会串话。
+            val targetId = profile.uuid.toString()
             state.profileToEdit = profile
-            scope.launch {
-                state.binding = bindingProvider.getBinding(profile.uuid.toString())
-            }
+            state.binding = null
+            state.bindingProfileId = targetId
             state.showSettings.value = true
+            scope.launch {
+                try {
+                    val loaded = bindingProvider.getBinding(targetId)
+                    if (state.bindingProfileId == targetId) {
+                        // 无绑定配置 getBinding 返回 null：下发 profileId=目标 uuid 的空绑定，
+                        // 否则弹窗侧「binding 非 null 且 profileId 一致」的保存门闩永远打不开。
+                        // 同时把 profileId 归一化为目标 uuid，保证 binding.profileId 可靠。
+                        state.binding =
+                            loaded?.copy(profileId = targetId)
+                                ?: ProfileBinding.disabled(targetId)
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Timber.e(error, "Failed to load binding for profile %s", targetId)
+                    if (state.bindingProfileId == targetId) {
+                        // 异常时同样下发空绑定不让弹窗卡死，并明确反馈读取失败。
+                        state.binding = ProfileBinding.disabled(targetId)
+                        context.toast(
+                            error.message
+                                ?: FlyTxt.ProfilesPage.SettingsDialog.SaveFailed,
+                            Toast.LENGTH_LONG,
+                        )
+                    }
+                }
+            }
         },
     )
 }
@@ -135,7 +197,6 @@ private fun ProfileSettingsDialogHost(
 ) {
     val profile = state.profileToEdit ?: return
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val currentProfile by profilesViewModel.currentProfile.collectAsStateWithLifecycle()
 
     ProfileSettingsDialog(
@@ -148,6 +209,7 @@ private fun ProfileSettingsDialogHost(
         onDismissFinished = {
             state.profileToEdit = null
             state.binding = null
+            state.bindingProfileId = null
         },
         onSaveProfileMeta = { update ->
             if (update.name.isNotBlank() && update.source.isNotBlank()) {
@@ -156,25 +218,31 @@ private fun ProfileSettingsDialogHost(
                     name = update.name,
                     source = update.source,
                     interval = update.interval,
-                    ageSecretKey = update.ageSecretKey,
+                    // PM-2 宿主半边：仅当弹窗标记密钥被编辑过才下发新密钥，
+                    // 未编辑传 null 表示不改动已有密钥，不忽略 updateAgeSecretKey。
+                    ageSecretKey =
+                        if (update.updateAgeSecretKey) update.ageSecretKey else null,
                 )
             }
         },
         onSaveOverrideSettings = { ids ->
-            scope.launch {
-                state.binding =
-                    saveProfileOverrides(
-                        profile = profile,
-                        selectedIds = ids,
-                        binding = state.binding,
-                        bindingProvider = bindingProvider,
-                        routingBootstrapper = routingBootstrapper,
-                        OverrideApplyExecutor = OverrideApplyExecutor,
-                        currentProfileUuid = currentProfile?.uuid,
-                        isRunning = isRunning,
-                        context = context,
-                    )
+            // PM-12：suspend 回调真正等待落盘完成，异常上抛给弹窗处理（不关窗、可重试），
+            // 不再 scope.launch 后立即返回。保存前再校验目标身份，防串话写到别的配置。
+            check(state.bindingProfileId == profile.uuid.toString()) {
+                FlyTxt.ProfilesPage.SettingsDialog.SaveFailed
             }
+            state.binding =
+                saveProfileOverrides(
+                    profile = profile,
+                    selectedIds = ids,
+                    binding = state.binding,
+                    bindingProvider = bindingProvider,
+                    routingBootstrapper = routingBootstrapper,
+                    OverrideApplyExecutor = OverrideApplyExecutor,
+                    currentProfileUuid = currentProfile?.uuid,
+                    isRunning = isRunning,
+                    context = context,
+                )
         },
     )
 }
@@ -192,8 +260,9 @@ private suspend fun saveProfileOverrides(
 ): ProfileBinding? {
     val profileId = profile.uuid.toString()
     val overrideIds = selectedIds.distinct()
+    // profileId 一律归一化为目标配置，旧 binding 即使串话也不会把覆写写到别的配置头上。
     val updatedBinding =
-        binding?.copy(overrideIds = overrideIds)
+        binding?.copy(profileId = profileId, overrideIds = overrideIds)
             ?: ProfileBinding(profileId = profileId, overrideIds = overrideIds)
 
     bindingProvider.setBinding(updatedBinding)

@@ -62,6 +62,9 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.suanran.dreambox.core.model.profile.Profile
 import com.suanran.dreambox.feature.profiles.presentation.viewmodel.DownloadProgress
@@ -73,7 +76,7 @@ import com.suanran.dreambox.presentation.component.dialog.AppBottomSheetConfirmA
 import com.suanran.dreambox.presentation.theme.AnimationSpecs
 import com.suanran.dreambox.presentation.theme.UiDp
 import com.suanran.dreambox.presentation.util.ProfileImportType
-import com.suanran.dreambox.presentation.util.isYamlConfigFileName
+import com.suanran.dreambox.presentation.util.isSubscriptionUrl
 import com.suanran.dreambox.presentation.util.profileNameFromConfigFileName
 import com.suanran.dreambox.presentation.util.readClipboardSubscriptionUrl
 import com.suanran.dreambox.presentation.util.readDisplayName
@@ -128,6 +131,8 @@ internal fun AddProfileSheet(
     var intervalTextFieldValue by remember { mutableStateOf(TextFieldValue()) }
     var error by remember { mutableStateOf("") }
     var isDownloading by remember { mutableStateOf(false) }
+    // 本页提交后等待结果期间为 true；只有此时才消费 message/error（PM-4）。
+    var awaitingSubmitResult by remember { mutableStateOf(false) }
     val downloadProgress by profilesViewModel.downloadProgress.collectAsStateWithLifecycle()
     val uiState by profilesViewModel.uiState.collectAsStateWithLifecycle()
     var hasShownCompleteAnimation by remember { mutableStateOf(false) }
@@ -137,6 +142,7 @@ internal fun AddProfileSheet(
         if (!show.value) {
             hasShownCompleteAnimation = false
             isDownloading = false
+            awaitingSubmitResult = false
         }
     }
 
@@ -167,25 +173,11 @@ internal fun AddProfileSheet(
         intervalTextFieldValue = TextFieldValue()
         error = ""
         isDownloading = false
+        awaitingSubmitResult = false
         hasShownCompleteAnimation = false
-    }
-
-    val clearCurrentTypeState = {
-        when (selectedImportType) {
-            ProfileImportType.Url -> applyUrlText("")
-            ProfileImportType.NodeSub -> applyUrlText("")
-            ProfileImportType.LocalFile -> {
-                filePath = ""
-                applyFileNameText("")
-            }
-            ProfileImportType.Clipboard -> {
-                clipboardLinks = ""
-                clipboardTextFieldValue = TextFieldValue()
-            }
-            ProfileImportType.Manual -> {}
-            ProfileImportType.Qr -> {}
-        }
-        error = ""
+        // 手动表单凭据不驻留：随添加页一并重置（PM-13）。
+        manualForm.reset()
+        manualProtocol = ManualNodeProtocol.VLESS
     }
 
     var hasCameraPermission by remember {
@@ -208,6 +200,20 @@ internal fun AddProfileSheet(
         if (selectedImportType == ProfileImportType.Qr && !hasCameraPermission) {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
+    }
+
+    // 回到前台时重读相机权限：系统设置里改完回来即生效（PM-28）。
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission =
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val showCameraPreview by remember(show.value, selectedImportType, isDownloading, hasCameraPermission) {
@@ -250,13 +256,17 @@ internal fun AddProfileSheet(
         }
         onDispose {}
     }
-    LaunchedEffect(uiState.error) {
+    // 契约（PM-4）：仅添加页打开时消费 error——本页提交失败写表单，其余 toast；
+    // show=false 时绝不 clear，宿主负责 toast。
+    LaunchedEffect(uiState.error, show.value) {
         val errorMessage = uiState.error
-        if (errorMessage != null) {
-            context.toast(errorMessage, Toast.LENGTH_LONG)
-            if (isDownloading) {
+        if (errorMessage != null && show.value) {
+            if (awaitingSubmitResult) {
+                awaitingSubmitResult = false
                 isDownloading = false
                 error = errorMessage
+            } else {
+                context.toast(errorMessage, Toast.LENGTH_LONG)
             }
             profilesViewModel.clearError()
         }
@@ -269,12 +279,19 @@ internal fun AddProfileSheet(
         }
     }
 
-    LaunchedEffect(uiState.message) {
-        if (uiState.message != null && isDownloading && !hasShownCompleteAnimation) {
-            hasShownCompleteAnimation = true
-            onDownloadComplete()
-        }
-        if (uiState.message != null) {
+    // 同上（PM-4）：本页提交成功关弹窗，其余消息 toast；show=false 不消费。
+    LaunchedEffect(uiState.message, show.value) {
+        val message = uiState.message
+        if (message != null && show.value) {
+            if (awaitingSubmitResult) {
+                awaitingSubmitResult = false
+                if (!hasShownCompleteAnimation) {
+                    hasShownCompleteAnimation = true
+                    onDownloadComplete()
+                }
+            } else {
+                context.toast(message)
+            }
             profilesViewModel.clearMessage()
         }
     }
@@ -285,8 +302,10 @@ internal fun AddProfileSheet(
                 val actualFileName =
                     readDisplayName(context, it, FlyTxt.ProfilesPage.Message.UnknownFile)
 
-                if (!isYamlConfigFileName(actualFileName)) {
-                    error = FlyTxt.ProfilesPage.Validation.YamlOnly
+                // 放行 .json：copyProfileImport 已有 sing-box JSON 转换（PM-24）。
+                val extension = actualFileName.substringAfterLast(".", "").lowercase()
+                if (extension !in setOf("yaml", "yml", "json")) {
+                    error = FlyTxt.ProfilesPage.Validation.ConfigFileOnly
                     return@let
                 }
 
@@ -345,9 +364,19 @@ internal fun AddProfileSheet(
         ) {
             return
         }
-        if (selectedImportType == ProfileImportType.Url && urlTextFieldValue.text.isBlank()) {
-            error = FlyTxt.ProfilesPage.Validation.EnterUrl
-            return
+        val trimmedUrl = urlTextFieldValue.text.trim()
+        if (selectedImportType == ProfileImportType.Url ||
+            selectedImportType == ProfileImportType.NodeSub
+        ) {
+            if (trimmedUrl.isEmpty()) {
+                error = FlyTxt.ProfilesPage.Validation.EnterUrl
+                return
+            }
+            // 订阅 URL 必须 http/https（PM-24）；编辑已有配置不拦截原链接。
+            if (profileToEdit == null && !isSubscriptionUrl(trimmedUrl)) {
+                error = FlyTxt.ProfilesPage.LinkSettings.Validation.InvalidUrl
+                return
+            }
         }
         if (selectedImportType == ProfileImportType.LocalFile && filePath.isBlank()) {
             error = FlyTxt.ProfilesPage.Validation.SelectFile
@@ -359,21 +388,17 @@ internal fun AddProfileSheet(
         }
         keyboardController?.hide()
         profilesViewModel.clearError()
+        profilesViewModel.clearMessage()
         hasShownCompleteAnimation = false
+        error = ""
 
         // 节点订阅：直接走节点导入流程
         if (selectedImportType == ProfileImportType.NodeSub) {
-            if (urlTextFieldValue.text.isBlank()) {
-                error = FlyTxt.ProfilesPage.Validation.EnterUrl
-                return
-            }
-            keyboardController?.hide()
-            profilesViewModel.clearError()
-            hasShownCompleteAnimation = false
             isDownloading = true
+            awaitingSubmitResult = true
             profilesViewModel.importNodeSubscription(
-                name = nameTextFieldValue.text.ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
-                url = urlTextFieldValue.text.trim(),
+                name = nameTextFieldValue.text.trim().ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
+                url = trimmedUrl,
             )
             return
         }
@@ -385,13 +410,17 @@ internal fun AddProfileSheet(
                 error = FlyTxt.ProfilesPage.Validation.NoValidNode
                 return
             }
-            // 节点订阅：直接走节点导入流程
+            // 提交前置 isDownloading 防连点重复建（PM-5）；失败由 error 监听写表单。
+            isDownloading = true
+            awaitingSubmitResult = true
             profilesViewModel.createProfileFromNodes(
-                name = nameTextFieldValue.text.ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
+                name = nameTextFieldValue.text.trim().ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
                 nodes = nodes,
             ) { success, _ ->
                 isDownloading = false
                 if (success) {
+                    awaitingSubmitResult = false
+                    hasShownCompleteAnimation = true
                     if (failed > 0) {
                         context.toast(FlyTxt.ProfilesPage.Message.NodesAddedWithFailed.format(nodes.size, failed))
                     }
@@ -402,6 +431,7 @@ internal fun AddProfileSheet(
         }
 
         isDownloading = true
+        awaitingSubmitResult = true
         val trimmedAgeSecretKey = ageSecretKeyTextFieldValue.text.trim()
         val ageKeyUpdate = if (trimmedAgeSecretKey != initialAgeSecretKey) trimmedAgeSecretKey else null
         if (selectedImportType == ProfileImportType.Url) {
@@ -409,15 +439,15 @@ internal fun AddProfileSheet(
             if (profileToEdit != null) {
                 onUpdateProfile(
                     profileToEdit.uuid,
-                    nameTextFieldValue.text,
-                    urlTextFieldValue.text,
+                    nameTextFieldValue.text.trim(),
+                    trimmedUrl,
                     newInterval,
                     ageKeyUpdate,
                 )
             } else {
                 onAddProfile(
-                    nameTextFieldValue.text.ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
-                    urlTextFieldValue.text,
+                    nameTextFieldValue.text.trim().ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
+                    trimmedUrl,
                     Profile.Type.Url,
                     newInterval,
                     null,
@@ -435,7 +465,7 @@ internal fun AddProfileSheet(
                 )
             } else {
                 onAddProfile(
-                    nameTextFieldValue.text.ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
+                    nameTextFieldValue.text.trim().ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
                     filePath,
                     Profile.Type.File,
                     0L,
@@ -535,9 +565,10 @@ internal fun AddProfileSheet(
                         onContainerMeasured = {
                             stableSheetHeightPx = max(stableSheetHeightPx, it.height)
                         },
+                        // 切换导入类型不清已填字段（PM-6），Url/NodeSub 共用 URL 框保留。
                         onTypeSelected = {
                             selectedImportType = it
-                            clearCurrentTypeState()
+                            error = ""
                         },
                         onNameChange = { updatedTextFieldValue ->
                             nameTextFieldValue = updatedTextFieldValue
@@ -566,6 +597,7 @@ internal fun AddProfileSheet(
                         },
                         onManualProtocolChange = {
                             manualProtocol = it
+                            manualForm.normalizeCipher(it)
                             error = ""
                         },
                         onManualSave = {
@@ -575,14 +607,22 @@ internal fun AddProfileSheet(
                                 return@ProfileFormContent
                             }
                             error = ""
+                            profilesViewModel.clearError()
+                            profilesViewModel.clearMessage()
+                            hasShownCompleteAnimation = false
                             isDownloading = true
+                            awaitingSubmitResult = true
                             val node = manualForm.buildProxyMap(manualProtocol)
                             profilesViewModel.createProfileFromNodes(
-                                name = manualForm.name.text.ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
+                                name = manualForm.name.text.trim().ifBlank { FlyTxt.ProfilesPage.Input.NewProfile },
                                 nodes = listOf(node),
                             ) { success, _ ->
                                 isDownloading = false
-                                if (success) onDownloadComplete()
+                                if (success) {
+                                    awaitingSubmitResult = false
+                                    hasShownCompleteAnimation = true
+                                    onDownloadComplete()
+                                }
                             }
                         },
                         onAgeSecretKeyChange = { updatedTextFieldValue ->
@@ -590,9 +630,10 @@ internal fun AddProfileSheet(
                             ageSecretKey = updatedTextFieldValue.text
                         },
                         onIntervalChange = { updatedTextFieldValue ->
-                            val filtered = updatedTextFieldValue.text.filter(Char::isDigit).take(6)
-                            intervalTextFieldValue = TextFieldValue(filtered, TextRange(filtered.length))
-                            interval = filtered
+                            // 数字过滤但保留光标位置（PM-23）。
+                            val digitValue = digitTextFieldValue(updatedTextFieldValue, maxLength = 6)
+                            intervalTextFieldValue = digitValue
+                            interval = digitValue.text
                             error = ""
                         },
                         onPickFile = { launcher.launch("*/*") },

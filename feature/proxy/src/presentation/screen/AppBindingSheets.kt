@@ -35,8 +35,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -46,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,12 +52,15 @@ import com.suanran.dreambox.core.model.proxy.Proxy
 import com.suanran.dreambox.core.util.AppBinding
 import com.suanran.dreambox.feature.proxy.presentation.viewmodel.ProxyViewModel
 import com.suanran.dreambox.presentation.component.dialog.AppActionBottomSheet
+import com.suanran.dreambox.presentation.component.dialog.AppConfirmDialog
 import com.suanran.dreambox.presentation.component.rememberAppIconBitmap
 import com.suanran.dreambox.presentation.theme.LocalSpacing
 import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.koin.compose.koinInject
 
 /** 只有真实出站节点能当隔离目标；策略组与内置节点不给绑（绑到组等于允许在组内切换）。 */
 internal fun Proxy.isBindableLeaf(): Boolean =
@@ -99,6 +101,7 @@ internal fun AppBindingsSheet(
     onUnbindApp: (String) -> Unit,
     onSetBindingEnabled: (String, Boolean) -> Unit,
     onConfirmEnvironment: (String) -> Unit,
+    onRegenerateBaseline: (String) -> Unit = {},
     forceStopOnTrip: Boolean = false,
     onSetForceStopOnTrip: (Boolean) -> Unit = {},
     freezeOnTrip: Boolean = false,
@@ -115,6 +118,24 @@ internal fun AppBindingsSheet(
     val spacing = LocalSpacing.current
     var step by remember { mutableStateOf(BindingStep.Overview) }
     var pendingApp by remember { mutableStateOf<ProxyViewModel.BindableApp?>(null) }
+    // HP-27：remember 提升到条件分支外，分支切换不串位。
+    val leafNodeNames = remember(leafNodes) { leafNodes.map { it.name }.toSet() }
+    // HP-23：「已生效」要看运行态；与 Proxy.kt 同路经 koin 读运行状态，不改签名。
+    val proxyControl =
+        koinInject<com.suanran.dreambox.runtime.api.contract.ProxyControlContract>()
+    val isRunning by proxyControl.isRunning.collectAsStateWithLifecycle()
+    // HP-15：解绑先确认。
+    var pendingUnbind by remember(show) { mutableStateOf<AppBinding?>(null) }
+    // HP-24：自检结果只认本次打开后触发的，带时间；绑定/开关变更后失效。
+    var selfCheckPending by remember(show) { mutableStateOf(false) }
+    var selfCheckShownAt by remember(show) { mutableStateOf<Long?>(null) }
+    var selfCheckFingerprint by remember(show) { mutableStateOf<String?>(null) }
+    val currentFingerprint =
+        remember(bindings, forceStopOnTrip, freezeOnTrip, privilegeAvailable, isRunning) {
+            bindings.joinToString("|") {
+                "${it.packageName}:${it.nodeName}:${it.enabled}:${it.guardTripped}"
+            } + "#$forceStopOnTrip#$freezeOnTrip#$privilegeAvailable#$isRunning"
+        }
     LaunchedEffect(show) {
         if (show) {
             step = BindingStep.Overview
@@ -122,6 +143,28 @@ internal fun AppBindingsSheet(
             onRefreshPrivilege()
         }
     }
+    // HP-27：组合期不写状态，pendingApp 为空时经 effect 回总览。
+    LaunchedEffect(step, pendingApp) {
+        if (step == BindingStep.PickNode && pendingApp == null) {
+            step = BindingStep.Overview
+        }
+    }
+    LaunchedEffect(show, selfCheckRunning, selfCheckItems) {
+        if (!show) return@LaunchedEffect
+        if (selfCheckRunning) {
+            // 自检中清旧结果，不让旧结论冒充进行中的状态。
+            selfCheckShownAt = null
+            selfCheckFingerprint = null
+        } else if (selfCheckPending && selfCheckItems.isNotEmpty() && selfCheckShownAt == null) {
+            selfCheckShownAt = System.currentTimeMillis()
+            selfCheckFingerprint = currentFingerprint
+        }
+    }
+    val selfCheckFresh =
+        selfCheckPending && selfCheckShownAt != null &&
+            selfCheckFingerprint == currentFingerprint
+    val selfCheckStale =
+        selfCheckPending && selfCheckShownAt != null && !selfCheckFresh && !selfCheckRunning
     AppActionBottomSheet(
         show = show,
         title =
@@ -132,14 +175,18 @@ internal fun AppBindingsSheet(
             },
         onDismissRequest = onDismiss,
     ) {
+        // HP-16：高度封顶 + 单层滚动 + 底部按钮固定，横屏/键盘弹起也不溢出。
+        val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp
         Column(
             modifier =
                 Modifier.fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .heightIn(max = sheetMaxHeight)
                     .padding(horizontal = spacing.space16, vertical = spacing.space8),
         ) {
             when (step) {
                 BindingStep.Overview -> {
+                  LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
+                    item(key = "status") {
                     top.yukonga.miuix.kmp.basic.Card(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                     ) {
@@ -154,20 +201,48 @@ internal fun AppBindingsSheet(
                             color = MiuixTheme.colorScheme.onSurface,
                             modifier = Modifier.weight(1f),
                         )
-                        if (privilegeChecked && privilegeAvailable) {
-                            Box(
-                                modifier =
-                                    Modifier.background(
-                                        Color(0xFFE3F4E8),
-                                        androidx.compose.foundation.shape.RoundedCornerShape(50),
-                                    ).padding(horizontal = spacing.space8, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = "已生效",
-                                    style = MiuixTheme.textStyles.footnote1,
-                                    color = Color(0xFF2E9E5B),
-                                )
+                        // HP-23/32：有启用绑定+运行+节点都在才「已生效」，否则报真实状态；
+                        // 颜色取主题色（primary/error/surfaceVariant），深色下不再是浅绿块。
+                        val enabledBindings = bindings.filter { it.enabled }
+                        val pillText =
+                            when {
+                                !privilegeChecked -> "检测中"
+                                enabledBindings.isEmpty() ->
+                                    if (bindings.isEmpty()) "未绑定" else "已暂停"
+                                enabledBindings.any { it.guardTripped } -> "已断网·待确认"
+                                enabledBindings.any { it.nodeName !in leafNodeNames } ->
+                                    "节点缺失·已断网"
+                                !isRunning -> "未运行·守护断网"
+                                !privilegeAvailable -> "已生效·强隔离降级"
+                                else -> "已生效"
                             }
+                        val pillOk = pillText.startsWith("已生效")
+                        val pillBad =
+                            pillText.contains("断网") && pillText != "未运行·守护断网"
+                        Box(
+                            modifier =
+                                Modifier.background(
+                                    when {
+                                        pillOk ->
+                                            MiuixTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                        pillBad ->
+                                            MiuixTheme.colorScheme.error.copy(alpha = 0.15f)
+                                        else -> MiuixTheme.colorScheme.surfaceVariant
+                                    },
+                                    androidx.compose.foundation.shape.RoundedCornerShape(50),
+                                ).padding(horizontal = spacing.space8, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = pillText,
+                                style = MiuixTheme.textStyles.footnote1,
+                                color =
+                                    when {
+                                        pillOk -> MiuixTheme.colorScheme.primary
+                                        pillBad -> MiuixTheme.colorScheme.error
+                                        else ->
+                                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                    },
+                            )
                         }
                     }
                     Text(
@@ -199,19 +274,38 @@ internal fun AppBindingsSheet(
                     )
                         }
                     }
+                    }
+                    item(key = "selfcheck") {
                     top.yukonga.miuix.kmp.basic.Card(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                     ) {
                         Column(modifier = Modifier.padding(spacing.space16)) {
                     top.yukonga.miuix.kmp.basic.Button(
-                        onClick = { if (!selfCheckRunning) onRunSelfCheck() },
+                        onClick = {
+                            if (!selfCheckRunning) {
+                                selfCheckPending = true
+                                selfCheckShownAt = null
+                                selfCheckFingerprint = null
+                                onRunSelfCheck()
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                     ) {
                         Text(text = if (selfCheckRunning) "自检中…" else "一键自检")
                     }
-                    if (selfCheckItems.isNotEmpty()) {
+                    if (selfCheckStale) {
                         Text(
-                            text = "自检结果",
+                            text = "上次自检结果已过期（绑定或运行状态已变更），重新自检再看。",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(bottom = spacing.space8),
+                        )
+                    }
+                    if (selfCheckFresh && selfCheckItems.isNotEmpty()) {
+                        Text(
+                            text = "自检结果 · " + java.text.SimpleDateFormat(
+                                "HH:mm:ss", java.util.Locale.getDefault(),
+                            ).format(java.util.Date(selfCheckShownAt ?: 0L)),
                             style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.Bold),
                             color = MiuixTheme.colorScheme.onSurface,
                             modifier = Modifier.padding(bottom = spacing.space8),
@@ -263,6 +357,8 @@ internal fun AppBindingsSheet(
                     }
                         }
                     }
+                    }
+                    item(key = "trigger") {
                     top.yukonga.miuix.kmp.basic.Card(
                         modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                     ) {
@@ -319,6 +415,8 @@ internal fun AppBindingsSheet(
                     }
                         }
                     }
+                    }
+                    item(key = "bindings") {
                     if (bindings.isEmpty()) {
                         Text(
                             text = "还没有隔离绑定。",
@@ -327,12 +425,12 @@ internal fun AppBindingsSheet(
                             modifier = Modifier.padding(bottom = spacing.space8),
                         )
                     } else {
-                        val leafNodeNames = remember(leafNodes) { leafNodes.map { it.name }.toSet() }
                         top.yukonga.miuix.kmp.basic.Card(
                             modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
                         ) {
-                        LazyColumn(modifier = Modifier.heightIn(max = 420.dp).padding(spacing.space16)) {
-                            items(bindings, key = { it.packageName }) { binding ->
+                        // HP-16：绑定行直接进外层单列表，不再内嵌 LazyColumn。
+                        Column(modifier = Modifier.padding(spacing.space16)) {
+                            bindings.forEach { binding ->
                                 BindingOverviewRow(
                                     binding = binding,
                                     nodePresent = binding.nodeName in leafNodeNames,
@@ -340,27 +438,35 @@ internal fun AppBindingsSheet(
                                     onSetEnabled = { enabled ->
                                         onSetBindingEnabled(binding.packageName, enabled)
                                     },
-                                    onUnbind = { onUnbindApp(binding.packageName) },
+                                    onUnbind = { pendingUnbind = binding },
                                     onConfirmEnvironment = {
                                         onConfirmEnvironment(binding.packageName)
+                                    },
+                                    onRegenerateBaseline = {
+                                        onRegenerateBaseline(binding.packageName)
                                     },
                                 )
                             }
                         }
                         }
                     }
+                    }
+                    item(key = "note") {
                     Text(
                         text = "隔离在规则模式下生效，模式被切走会自动切回。梦盒关闭后隔离守护让绑定应用保持断网；有 root 时绑定应用只允许经 TUN 出口、其余出站由内核拦截，梦盒被强停也继续断网。重启手机后内核规则消失，重新取得 root 后自动恢复。",
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = spacing.space8, bottom = spacing.space8),
                     )
+                    }
+                  }
+                    // HP-16：添加绑定固定在底部，不随列表滚走。
                     top.yukonga.miuix.kmp.basic.Button(
                         onClick = {
                             onEnsureAppsLoaded()
                             step = BindingStep.PickApp
                         },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().padding(top = spacing.space8),
                     ) {
                         Text(text = "添加绑定")
                     }
@@ -371,6 +477,7 @@ internal fun AppBindingsSheet(
                         apps = apps,
                         appsLoading = appsLoading,
                         bindings = bindings,
+                        listModifier = Modifier.weight(1f, fill = false),
                         onPick = { app ->
                             pendingApp = app
                             step = BindingStep.PickNode
@@ -379,14 +486,20 @@ internal fun AppBindingsSheet(
                     top.yukonga.miuix.kmp.basic.TextButton(
                         text = "返回",
                         onClick = { step = BindingStep.Overview },
-                        modifier = Modifier.fillMaxWidth().padding(top = spacing.space8),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .padding(top = spacing.space8),
                     )
                 }
 
                 BindingStep.PickNode -> {
                     val app = pendingApp
                     if (app == null) {
-                        step = BindingStep.Overview
+                        // HP-27：回总览由 LaunchedEffect 做，组合期不写状态。
+                        Text(
+                            text = "正在返回…",
+                            style = MiuixTheme.textStyles.body2,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
                     } else {
                         Text(
                             text = "把「${app.label}」隔离到哪个节点？",
@@ -401,11 +514,12 @@ internal fun AppBindingsSheet(
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )
                         } else {
-                            LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                            LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
                                 items(leafNodes, key = { it.name }) { node ->
                                     Row(
                                         modifier =
                                             Modifier.fillMaxWidth()
+                                                .heightIn(min = 48.dp)
                                                 .clickable {
                                                     onBindApp(app, node.name)
                                                     step = BindingStep.Overview
@@ -445,13 +559,27 @@ internal fun AppBindingsSheet(
                         top.yukonga.miuix.kmp.basic.TextButton(
                             text = "返回",
                             onClick = { step = BindingStep.PickApp },
-                            modifier = Modifier.fillMaxWidth().padding(top = spacing.space8),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .padding(top = spacing.space8),
                         )
                     }
                 }
             }
         }
     }
+    // HP-15：解绑确认（复用现有 AppConfirmDialog 模式）。
+    AppConfirmDialog(
+        show = pendingUnbind != null,
+        title = "解绑应用隔离",
+        message = "解绑「${pendingUnbind?.appLabel?.ifBlank { pendingUnbind?.packageName.orEmpty() } ?: pendingUnbind?.packageName.orEmpty()}」" +
+            "后它不再只走「${pendingUnbind?.nodeName.orEmpty()}」，会恢复普通出网。确定解绑？",
+        confirmText = "解绑",
+        onDismissRequest = { pendingUnbind = null },
+        onConfirm = {
+            pendingUnbind?.let { onUnbindApp(it.packageName) }
+            pendingUnbind = null
+        },
+    )
 }
 
 @Composable
@@ -462,6 +590,7 @@ private fun BindingOverviewRow(
     onSetEnabled: (Boolean) -> Unit,
     onUnbind: () -> Unit,
     onConfirmEnvironment: () -> Unit,
+    onRegenerateBaseline: () -> Unit = {},
 ) {
     val spacing = LocalSpacing.current
     Column(
@@ -516,7 +645,30 @@ private fun BindingOverviewRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            top.yukonga.miuix.kmp.basic.TextButton(text = "解绑", onClick = onUnbind)
+            top.yukonga.miuix.kmp.basic.TextButton(
+                text = "解绑",
+                onClick = onUnbind,
+                modifier = Modifier.heightIn(min = 48.dp),
+            )
+        }
+        // A-15：空 baseline 时环境指纹校验被跳过，不能装作隔离完整——明示+恢复入口。
+        if (binding.enabled && !binding.guardTripped && binding.baselineEndpoint.isBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 46.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "环境基线未采集：端点指纹校验未启用，节点被换/出口漂移可能察觉不到",
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f),
+                )
+                top.yukonga.miuix.kmp.basic.TextButton(
+                    text = "重新采集基线",
+                    onClick = onRegenerateBaseline,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+            }
         }
         if (binding.guardTripped) {
             Row(
@@ -537,6 +689,7 @@ private fun BindingOverviewRow(
                 top.yukonga.miuix.kmp.basic.TextButton(
                     text = "确认新环境",
                     onClick = onConfirmEnvironment,
+                    modifier = Modifier.heightIn(min = 48.dp),
                 )
             }
         }
@@ -575,14 +728,23 @@ internal fun NodeBindingSheet(
     LaunchedEffect(show) {
         if (show) onEnsureAppsLoaded()
     }
+    // HP-4：应用列表没加载完（或加载失败为空）时禁止保存。保存按
+    // apps.filter { it.packageName in selected } 整表替换，此时保存会把
+    // 该节点已有绑定无声清空。
+    val appsReady = !appsLoading && apps.isNotEmpty()
     AppActionBottomSheet(
         show = show,
         title = "绑定应用",
         onDismissRequest = onDismiss,
     ) {
+        // HP-16：高度封顶、应用列表占剩余空间滚动、保存行固定底部，
+        // 横屏/小屏/键盘弹起时保存与取消不被推出抽屉。
+        val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp
         Column(
             modifier =
-                Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space8),
+                Modifier.fillMaxWidth()
+                    .heightIn(max = sheetMaxHeight)
+                    .padding(horizontal = spacing.space16, vertical = spacing.space8),
         ) {
             Text(
                 text = "勾选的应用只走「$nodeName」，节点不在或不通时断网，不会切到别的 IP。",
@@ -594,6 +756,7 @@ internal fun NodeBindingSheet(
                 apps = apps,
                 appsLoading = appsLoading,
                 bindings = bindings,
+                listModifier = Modifier.weight(1f, fill = false),
                 selectedPackages = selected,
                 onToggle = { app ->
                     selected =
@@ -604,6 +767,19 @@ internal fun NodeBindingSheet(
                         }
                 },
             )
+            if (!appsReady) {
+                Text(
+                    text =
+                        if (appsLoading) {
+                            "应用列表读取中，读完才能保存，已有绑定不会被改动。"
+                        } else {
+                            "应用列表没读到，暂时不能保存，已有绑定不会被改动；关闭后重新打开重试。"
+                        },
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(top = spacing.space8),
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = spacing.space10),
                 horizontalArrangement = Arrangement.spacedBy(spacing.space10),
@@ -611,16 +787,17 @@ internal fun NodeBindingSheet(
                 top.yukonga.miuix.kmp.basic.TextButton(
                     text = "取消",
                     onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 )
                 top.yukonga.miuix.kmp.basic.Button(
                     onClick = {
                         onSave(apps.filter { it.packageName in selected })
                         onDismiss()
                     },
-                    modifier = Modifier.weight(1f),
+                    enabled = appsReady,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 ) {
-                    Text(text = "保存")
+                    Text(text = if (appsLoading) "读取中…" else "保存")
                 }
             }
         }
@@ -636,28 +813,14 @@ private fun AppPickList(
     apps: List<ProxyViewModel.BindableApp>,
     appsLoading: Boolean,
     bindings: List<AppBinding>,
+    listModifier: Modifier = Modifier.heightIn(max = 420.dp),
     selectedPackages: Set<String>? = null,
     onToggle: ((ProxyViewModel.BindableApp) -> Unit)? = null,
     onPick: ((ProxyViewModel.BindableApp) -> Unit)? = null,
 ) {
     val spacing = LocalSpacing.current
     var query by remember { mutableStateOf("") }
-    top.yukonga.miuix.kmp.basic.TextField(
-        value = query,
-        onValueChange = { query = it },
-        label = "搜索应用",
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
-    )
-    if (appsLoading && apps.isEmpty()) {
-        Text(
-            text = "正在读取应用列表…",
-            style = MiuixTheme.textStyles.body2,
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            modifier = Modifier.padding(bottom = spacing.space8),
-        )
-        return
-    }
+    // HP-27：remember 全部在早返回之前，加载态切换不串位。
     val boundNodeByPackage = remember(bindings) { bindings.associate { it.packageName to it.nodeName } }
     val filtered =
         remember(apps, query, selectedPackages, boundNodeByPackage) {
@@ -675,6 +838,22 @@ private fun AppPickList(
                 }
             }
         }
+    top.yukonga.miuix.kmp.basic.TextField(
+        value = query,
+        onValueChange = { query = it },
+        label = "搜索应用",
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space8),
+    )
+    if (appsLoading && apps.isEmpty()) {
+        Text(
+            text = "正在读取应用列表…",
+            style = MiuixTheme.textStyles.body2,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            modifier = Modifier.padding(bottom = spacing.space8),
+        )
+        return
+    }
     if (filtered.isEmpty()) {
         Text(
             text = "没有符合的应用。",
@@ -684,11 +863,12 @@ private fun AppPickList(
         )
         return
     }
-    LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+    LazyColumn(modifier = listModifier) {
         items(filtered, key = { it.packageName }) { app ->
             Row(
                 modifier =
                     Modifier.fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .clickable {
                             if (selectedPackages != null) onToggle?.invoke(app) else onPick?.invoke(app)
                         }

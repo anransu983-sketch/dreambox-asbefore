@@ -42,7 +42,13 @@ internal class ProfilesDialogState {
     var shareTarget by mutableStateOf<Profile?>(null)
     var profileToEdit by mutableStateOf<Profile?>(null)
     var binding by mutableStateOf<ProfileBinding?>(null)
+
+    /** 当前设置弹窗的目标配置 uuid；binding 只接受与它一致的异步结果（PM-3）。 */
+    var bindingProfileId by mutableStateOf<String?>(null)
     var isDownloading by mutableStateOf(false)
+
+    /** isDownloading 是否由「全部/单配置更新」持有；添加完成回调不得清掉更新守卫（PM-10）。 */
+    var updateInFlight by mutableStateOf(false)
     var importUrl by mutableStateOf<String?>(null)
     var scannedUrl by mutableStateOf<String?>(null)
 }

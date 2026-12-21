@@ -55,7 +55,6 @@ import com.suanran.dreambox.presentation.icon.flycat.Check
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.luminance
 import com.suanran.dreambox.presentation.icon.flycat.BadgePlus
 import com.suanran.dreambox.presentation.icon.flycat.CircleFadingArrowUp
 import com.suanran.dreambox.presentation.icon.flycat.chevron
@@ -64,6 +63,7 @@ import com.suanran.dreambox.presentation.theme.UiDp
 import kotlinx.coroutines.launch
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
+import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -95,11 +95,11 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.graphics.Brush
@@ -109,6 +109,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.text.TextStyle
@@ -125,7 +126,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.suanran.dreambox.core.util.format.ByteFormatter
 import com.suanran.dreambox.presentation.util.enabled
+import com.suanran.dreambox.presentation.component.misc.bocchiDark
 import com.suanran.dreambox.presentation.util.getDisplayProvider
+import com.suanran.dreambox.presentation.util.toast
 import com.suanran.dreambox.presentation.util.totalBytes
 import com.suanran.dreambox.presentation.util.usedBytes
 import com.suanran.dreambox.presentation.component.navigation.BottomBarDestination
@@ -145,6 +148,7 @@ import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import java.util.UUID
 
 @Composable
 internal fun ProfilesPageHost(
@@ -348,13 +352,15 @@ internal fun ProfilesSummarySection(
     onEditProfile: (Profile) -> Unit,
     onToggleProfile: (Profile) -> Unit,
 ) {
-    val isDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
-    val cardBg = if (isDark) MiuixTheme.colorScheme.surface else Color.White
-    val dividerColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFE5E5EA)
-    val sectionLabelColor = if (isDark) MiuixTheme.colorScheme.onSurfaceVariantSummary else Color(0xFF6D6D72)
-    val accentBlue = if (isDark) Color(0xFF0A84FF) else Color(0xFF007AFF)
+    // 与设置节统一口径：按 surface 亮度判深色（bocchiDark），颜色走 colorScheme 角色。
+    val isDark = bocchiDark()
+    val cardBg = MiuixTheme.colorScheme.surface
+    val dividerColor = MiuixTheme.colorScheme.outline.copy(alpha = 0.35f)
+    val sectionLabelColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    val accentBlue = MiuixTheme.colorScheme.primary
     val cardShape = RoundedCornerShape(14.dp)
-    var menuProfileIndex by remember { mutableStateOf<Int?>(null) }
+    val context = LocalContext.current
+    var menuProfileUuid by remember { mutableStateOf<UUID?>(null) }
 
     Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -372,27 +378,45 @@ internal fun ProfilesSummarySection(
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Normal,
                 color = sectionLabelColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 if (onUpdateAll != null) {
-                    Text(
-                        text = "全部更新",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = accentBlue,
+                    Row(
                         modifier = Modifier
+                            .height(48.dp)
                             .clip(RoundedCornerShape(6.dp))
+                            .semantics {
+                                role = Role.Button
+                                contentDescription =
+                                    if (isDownloading) FlyTxt.ProfilesPage.Action.UpdateAllInProgress else FlyTxt.ProfilesPage.Action.UpdateAllShort
+                            }
                             .clickable(enabled = !isDownloading, onClick = onUpdateAll)
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                    )
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (isDownloading) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp))
+                        }
+                        Text(
+                            text = if (isDownloading) FlyTxt.ProfilesPage.Action.Updating else FlyTxt.ProfilesPage.Action.UpdateAllShort,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (isDownloading) sectionLabelColor else accentBlue,
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
+                        .semantics { role = Role.Button }
                         .clickable(onClick = onAddProfile),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -433,7 +457,7 @@ internal fun ProfilesSummarySection(
                         isDownloading = isDownloading,
                         accentColor = accentBlue,
                         onSelect = { onToggleProfile(profile) },
-                        onOpenMenu = { menuProfileIndex = index },
+                        onOpenMenu = { menuProfileUuid = profile.uuid },
                     )
                     if (index < profiles.lastIndex) {
                         Box(
@@ -449,40 +473,47 @@ internal fun ProfilesSummarySection(
         }
     }
 
-    val activeIndex = menuProfileIndex
-    val menuProfile = if (activeIndex != null && activeIndex in profiles.indices) profiles[activeIndex] else null
-    if (menuProfile != null && activeIndex != null) {
+    // 菜单按 uuid 绑定：列表增删/重排后仍作用于同一份配置，查不到关菜单并提示。
+    val menuUuid = menuProfileUuid
+    val menuIndex = if (menuUuid == null) -1 else profiles.indexOfFirst { it.uuid == menuUuid }
+    val menuProfile = profiles.getOrNull(menuIndex)
+    LaunchedEffect(menuUuid, menuProfile) {
+        if (menuUuid != null && menuProfile == null) {
+            menuProfileUuid = null
+            context.toast(FlyTxt.ProfilesPage.Message.ProfileGone)
+        }
+    }
+    if (menuProfile != null && menuUuid != null) {
+        fun currentMenuProfile(): Profile? {
+            val current = profiles.firstOrNull { it.uuid == menuUuid }
+            if (current == null) context.toast(FlyTxt.ProfilesPage.Message.ProfileGone)
+            menuProfileUuid = null
+            return current
+        }
         CompactProfileActionsDialog(
             profile = menuProfile,
             isDark = isDark,
+            isDownloading = isDownloading,
             canUpdate = menuProfile.shouldShowUpdateButton(),
-            canMoveUp = activeIndex > 0,
-            canMoveDown = activeIndex < profiles.lastIndex,
-            onDismiss = { menuProfileIndex = null },
-            onUpdate = {
-                menuProfileIndex = null
-                onUpdateProfile(menuProfile)
-            },
-            onEdit = {
-                menuProfileIndex = null
-                onEditProfile(menuProfile)
-            },
-            onShare = {
-                menuProfileIndex = null
-                onShareProfile(menuProfile)
-            },
+            canMoveUp = menuIndex > 0,
+            canMoveDown = menuIndex in 0 until profiles.lastIndex,
+            onDismiss = { menuProfileUuid = null },
+            onUpdate = { currentMenuProfile()?.let(onUpdateProfile) },
+            onEdit = { currentMenuProfile()?.let(onEditProfile) },
+            onShare = { currentMenuProfile()?.let(onShareProfile) },
             onMoveUp = {
-                menuProfileIndex = null
-                onReorderProfiles(activeIndex, activeIndex - 1)
+                val from = profiles.indexOfFirst { it.uuid == menuUuid }
+                menuProfileUuid = null
+                if (from > 0) onReorderProfiles(from, from - 1)
+                else if (from < 0) context.toast(FlyTxt.ProfilesPage.Message.ProfileGone)
             },
             onMoveDown = {
-                menuProfileIndex = null
-                onReorderProfiles(activeIndex, activeIndex + 1)
+                val from = profiles.indexOfFirst { it.uuid == menuUuid }
+                menuProfileUuid = null
+                if (from in 0 until profiles.lastIndex) onReorderProfiles(from, from + 1)
+                else if (from < 0) context.toast(FlyTxt.ProfilesPage.Message.ProfileGone)
             },
-            onDelete = {
-                menuProfileIndex = null
-                onDeleteProfile(menuProfile)
-            },
+            onDelete = { currentMenuProfile()?.let(onDeleteProfile) },
         )
     }
 }
@@ -496,34 +527,48 @@ private fun CompactProfileRow(
     onSelect: () -> Unit,
     onOpenMenu: () -> Unit,
 ) {
-    val mutedColor = if (isDark) MiuixTheme.colorScheme.onSurfaceVariantSummary else Color(0xFF8E8E93)
-    val ringColor = if (isDark) Color.White.copy(alpha = 0.25f) else Color(0xFFC7C7CC)
-    val trackEmpty = if (isDark) Color.White.copy(alpha = 0.09f) else Color(0xFFE5E5EA)
+    val mutedColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    val ringColor = MiuixTheme.colorScheme.outline
+    val trackEmpty = MiuixTheme.colorScheme.surfaceVariant
 
     val totalBytesValue = profile.totalBytes
     val usedBytesValue = profile.usedBytes
     val hasTotal = totalBytesValue != null && totalBytesValue > 0
-    val percent = if (hasTotal) {
-        (usedBytesValue * 100 / totalBytesValue!!).toInt().coerceIn(0, 100)
+    val usageFraction = if (hasTotal) {
+        (usedBytesValue.toFloat() / totalBytesValue!!.toFloat()).coerceIn(0f, 1f)
     } else {
-        0
+        0f
     }
     val barColor = when {
-        percent >= 85 -> Color(0xFFFF3B30)
-        percent >= 60 -> Color(0xFFFF9500)
+        usageFraction >= 0.85f -> MiuixTheme.colorScheme.error
+        usageFraction >= 0.60f -> Color(0xFFFF9500)
         profile.enabled -> accentColor
-        else -> if (isDark) Color.White.copy(alpha = 0.35f) else Color(0xFF8E8E93)
+        else -> mutedColor.copy(alpha = 0.6f)
     }
 
     val expireAt = profile.expireAt
-    val daysLeft = remember(expireAt) {
-        if (expireAt == null) null else {
-            val expireDate = java.time.Instant.ofEpochMilli(expireAt)
-                .atZone(java.time.ZoneId.systemDefault())
-                .toLocalDate()
-            java.time.temporal.ChronoUnit.DAYS.between(java.time.LocalDate.now(), expireDate).toInt()
+    // 按真实到期时刻算剩余量，并每分钟刷新，跨午夜/临近到期不 stale。
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(expireAt) {
+        if (expireAt == null) return@LaunchedEffect
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            delay(60_000L)
         }
     }
+    val remainingMillis = expireAt?.let { it - nowMillis }
+    val isExpired = remainingMillis != null && remainingMillis <= 0L
+    val daysLeft = remainingMillis?.takeIf { it > 0L }?.let {
+        ((it + 86_399_999L) / 86_400_000L).toInt()
+    }
+    val expireLabel = when {
+        remainingMillis == null -> null
+        isExpired -> FlyTxt.ProfilesPage.Message.Expired
+        remainingMillis < 86_400_000L ->
+            FlyTxt.ProfilesPage.Message.ExpiresInHours.format(((remainingMillis + 3_599_999L) / 3_600_000L).coerceAtLeast(1L))
+        else -> FlyTxt.ProfilesPage.Message.ExpiresInDays.format(daysLeft)
+    }
+    val expireUrgent = isExpired || (daysLeft != null && daysLeft <= 14)
 
     val isRemote = profile.shouldShowUpdateButton()
     val metaText = when {
@@ -536,8 +581,10 @@ private fun CompactProfileRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !isDownloading, onClick = onSelect)
-            .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+            .alpha(if (isDownloading) 0.55f else 1f)
+            .semantics { selected = profile.enabled }
+            .clickable(enabled = !isDownloading, role = Role.RadioButton, onClick = onSelect)
+            .padding(start = 14.dp, end = 0.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // Surge / Egern style circular radio checkmark (replaces 5 bulky pill switches)
@@ -558,7 +605,7 @@ private fun CompactProfileRow(
                 Icon(
                     imageVector = FlyCat.Check,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = MiuixTheme.colorScheme.onPrimary,
                     modifier = Modifier.size(12.dp),
                 )
             }
@@ -578,48 +625,52 @@ private fun CompactProfileRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (daysLeft != null && daysLeft <= 14) {
-                    val urgentLabel = when {
-                        daysLeft > 0 -> "剩${daysLeft}天"
-                        daysLeft == 0 -> "今天到期"
-                        else -> "已过期"
-                    }
+                if (expireUrgent && expireLabel != null) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(5.dp))
-                            .background(if (isDark) Color(0xFFFF453A).copy(alpha = 0.2f) else Color(0xFFFFE5E5))
+                            .background(MiuixTheme.colorScheme.error.copy(alpha = 0.15f))
                             .padding(horizontal = 5.dp, vertical = 1.dp),
                     ) {
                         Text(
-                            text = urgentLabel,
+                            text = expireLabel,
                             style = MiuixTheme.textStyles.footnote1.copy(
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Medium,
                                 fontFeatureSettings = "tnum",
                             ),
-                            color = if (isDark) Color(0xFFFF6961) else Color(0xFFFF3B30),
+                            color = MiuixTheme.colorScheme.error,
                             maxLines = 1,
                         )
                     }
                 }
             }
             Spacer(modifier = Modifier.height(2.dp))
-            val fullSubtitle = if (daysLeft != null && daysLeft > 14) {
-                "$metaText · 剩${daysLeft}天"
-            } else {
-                metaText
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = metaText,
+                    style = MiuixTheme.textStyles.footnote1.copy(
+                        fontSize = 12.sp,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = mutedColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (!expireUrgent && expireLabel != null) {
+                    Text(
+                        text = " · $expireLabel",
+                        style = MiuixTheme.textStyles.footnote1.copy(
+                            fontSize = 12.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = mutedColor,
+                        maxLines = 1,
+                    )
+                }
             }
-            Text(
-                text = fullSubtitle,
-                style = MiuixTheme.textStyles.footnote1.copy(
-                    fontSize = 12.sp,
-                    fontFeatureSettings = "tnum",
-                ),
-                color = mutedColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (hasTotal && percent > 0) {
+            if (hasTotal && usageFraction > 0f) {
                 Spacer(modifier = Modifier.height(5.dp))
                 Box(
                     modifier = Modifier
@@ -630,7 +681,7 @@ private fun CompactProfileRow(
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth((percent / 100f).coerceIn(0.02f, 1f))
+                            .fillMaxWidth(usageFraction.coerceIn(0.02f, 1f))
                             .height(2.dp)
                             .clip(RoundedCornerShape(50))
                             .background(barColor),
@@ -641,8 +692,12 @@ private fun CompactProfileRow(
         // Crisp pixel-centered 3-dot overflow button
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(48.dp)
                 .clip(CircleShape)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = FlyTxt.ProfilesPage.Message.MoreActions.format(profile.name)
+                }
                 .clickable(onClick = onOpenMenu),
             contentAlignment = Alignment.Center,
         ) {
@@ -667,6 +722,7 @@ private fun CompactProfileRow(
 private fun CompactProfileActionsDialog(
     profile: Profile,
     isDark: Boolean,
+    isDownloading: Boolean,
     canUpdate: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
@@ -678,9 +734,23 @@ private fun CompactProfileActionsDialog(
     onMoveDown: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val cardBg = if (isDark) MiuixTheme.colorScheme.surface else Color.White
-    val cardBorder = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFEAEAEF)
-    val dividerColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFECECF1)
+    val cardBg = MiuixTheme.colorScheme.surface
+    val cardBorder = MiuixTheme.colorScheme.outline.copy(alpha = 0.35f)
+    val dividerColor = MiuixTheme.colorScheme.outline.copy(alpha = 0.35f)
+    // 真实副标题：自动更新间隔 / 流量 / 到期，不再显示恒为泛称的假 provider。
+    val menuSubtitle = listOfNotNull(
+        profile.interval.takeIf { it > 0 }?.let {
+            if (it >= 60) FlyTxt.ProfilesPage.Message.AutoUpdateEveryMinutes.format(it / 60) else FlyTxt.ProfilesPage.Message.AutoUpdateEverySeconds.format(it)
+        },
+        profile.totalBytes?.takeIf { it > 0 }?.let {
+            "${ByteFormatter.format(profile.usedBytes)} / ${ByteFormatter.format(it)}"
+        },
+        profile.expireAt?.let {
+            val date = java.time.Instant.ofEpochMilli(it)
+                .atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+            if (it <= System.currentTimeMillis()) FlyTxt.ProfilesPage.Message.ExpiredOn.format(date.toString()) else FlyTxt.ProfilesPage.Message.ExpiresOn.format(date.toString())
+        },
+    ).joinToString(" · ")
     val shape = RoundedCornerShape(20.dp)
 
     Dialog(onDismissRequest = onDismiss) {
@@ -701,11 +771,15 @@ private fun CompactProfileActionsDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = profile.getDisplayProvider(),
-                    fontSize = 12.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                )
+                if (menuSubtitle.isNotEmpty()) {
+                    Text(
+                        text = menuSubtitle,
+                        fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             Box(
                 modifier = Modifier
@@ -715,15 +789,15 @@ private fun CompactProfileActionsDialog(
                     .background(dividerColor),
             )
             if (canUpdate) {
-                ProfileActionRow("更新订阅", MiuixTheme.colorScheme.onSurface, onUpdate)
+                ProfileActionRow("更新订阅", MiuixTheme.colorScheme.onSurface, onUpdate, enabled = !isDownloading)
             }
-            ProfileActionRow("编辑配置", MiuixTheme.colorScheme.onSurface, onEdit)
-            ProfileActionRow("分享 / 导出", MiuixTheme.colorScheme.onSurface, onShare)
+            ProfileActionRow("编辑配置", MiuixTheme.colorScheme.onSurface, onEdit, enabled = !isDownloading)
+            ProfileActionRow("分享 / 导出", MiuixTheme.colorScheme.onSurface, onShare, enabled = !isDownloading)
             if (canMoveUp) {
-                ProfileActionRow("上移", MiuixTheme.colorScheme.onSurface, onMoveUp)
+                ProfileActionRow("上移", MiuixTheme.colorScheme.onSurface, onMoveUp, enabled = !isDownloading)
             }
             if (canMoveDown) {
-                ProfileActionRow("下移", MiuixTheme.colorScheme.onSurface, onMoveDown)
+                ProfileActionRow("下移", MiuixTheme.colorScheme.onSurface, onMoveDown, enabled = !isDownloading)
             }
             Box(
                 modifier = Modifier
@@ -732,7 +806,7 @@ private fun CompactProfileActionsDialog(
                     .height(0.5.dp)
                     .background(dividerColor),
             )
-            ProfileActionRow("删除配置", Color(0xFFEF4444), onDelete)
+            ProfileActionRow("删除配置", MiuixTheme.colorScheme.error, onDelete, enabled = !isDownloading)
         }
     }
 }
@@ -742,11 +816,13 @@ private fun ProfileActionRow(
     label: String,
     color: Color,
     onClick: () -> Unit,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .alpha(if (enabled) 1f else 0.4f)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

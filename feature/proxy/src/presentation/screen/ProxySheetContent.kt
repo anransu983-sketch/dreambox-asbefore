@@ -30,6 +30,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,8 +51,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.suanran.dreambox.core.model.proxy.Proxy
@@ -81,6 +85,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
 import top.yukonga.miuix.kmp.basic.PopupPositionProvider
+import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -106,6 +111,8 @@ private fun LazyListState.isScrolledFromTop(): Boolean = firstVisibleItemIndex >
 
 @Composable
 fun ProxySheetContent(onDismiss: () -> Unit, proxyViewModel: ProxyViewModel = koinViewModel()) {
+    // HP-1：抽屉是独立 Activity，主界面的收集在 STARTED 以下暂停，这里单独接提示。
+    ProxyEffectToastHost(proxyViewModel)
     val proxyGroups by proxyViewModel.sortedProxyGroups.collectAsStateWithLifecycle()
     val sortMode by proxyViewModel.sortMode.collectAsStateWithLifecycle()
     val displayMode by proxyViewModel.displayMode.collectAsStateWithLifecycle()
@@ -123,6 +130,11 @@ fun ProxySheetContent(onDismiss: () -> Unit, proxyViewModel: ProxyViewModel = ko
     val nodeListState = rememberSaveable(selectedGroupName, saver = LazyListState.Saver) { LazyListState() }
     var nodeSearchQuery by rememberSaveable(selectedGroupName) { mutableStateOf("") }
     var nodeSearchVisible by rememberSaveable(selectedGroupName) { mutableStateOf(false) }
+    // HP-8：只有用户点搜索图标唤出时才自动聚焦弹键盘；抽屉恢复/切回时
+    // searchVisible 可能仍为 true，但此标记为 false，不再莫名弹键盘。
+    var searchFocusRequested by remember { mutableStateOf(false) }
+    // HP-27：无条件收集，不再藏在 AnimatedContent 的条件分支里。
+    val testingGroupNames by proxyViewModel.testingGroupNames.collectAsStateWithLifecycle()
     DisposableEffect(Unit) {
         proxyViewModel.ensureCoreLoaded(true, source = "proxy_sheet")
         onDispose { proxyViewModel.ensureCoreLoaded(false, source = "proxy_sheet") }
@@ -174,12 +186,25 @@ fun ProxySheetContent(onDismiss: () -> Unit, proxyViewModel: ProxyViewModel = ko
                     )
                 )
                 if (selectedGroup != null) {
+                    // HP-8：过滤生效时搜索图标主色高亮 + 描述带过滤词，
+                    // 滚动收起搜索框后也能看出列表正被过滤。
+                    val filterActive = nodeSearchQuery.isNotBlank()
                     AppBottomSheetIconAction(
                         action = AppBottomSheetAction(
                             icon = FlyCat.Search,
-                            contentDescription = FlyTxt.Component.Editor.Action.Search,
+                            contentDescription = if (filterActive) {
+                                "${FlyTxt.Component.Editor.Action.Search}（已过滤：$nodeSearchQuery）"
+                            } else {
+                                FlyTxt.Component.Editor.Action.Search
+                            },
+                            tint = if (filterActive) {
+                                MiuixTheme.colorScheme.primary
+                            } else {
+                                Color.Unspecified
+                            },
                             onClick = {
                                 nodeSearchVisible = !nodeSearchVisible
+                                searchFocusRequested = nodeSearchVisible
                                 if (!nodeSearchVisible) nodeSearchQuery = ""
                             },
                         )
@@ -188,21 +213,28 @@ fun ProxySheetContent(onDismiss: () -> Unit, proxyViewModel: ProxyViewModel = ko
             }
         },
         endAction = {
-            AnimatedContent(
-                targetState = selectedGroup != null,
-                transitionSpec = {
-                    val motion = AnimationSpecs.Proxy
-                    val forward = targetState
-                    proxySheetTransition(
-                        enterSlideMillis = if (forward) motion.SheetSlideInDuration else motion.SheetSlideOutDuration,
-                        exitSlideMillis = motion.SheetSlideOutDuration,
-                        enterOffsetX = { width -> if (forward) width / 3 else -width / 3 },
-                        exitOffsetX = { width -> if (forward) -width / 3 else width / 3 },
+            // HP-28：排序入口常驻，进节点页不被返回键替换（与返回并列），
+            // 与主代理页顶栏恒有排序一致；排序菜单同时含单/双列切换（HP-20）。
+            Row(horizontalArrangement = Arrangement.spacedBy(UiDp.dp4)) {
+                Box {
+                    AppBottomSheetIconAction(
+                        action = AppBottomSheetAction(
+                            icon = FlyCat.ListChevronsUpDown,
+                            contentDescription = FlyTxt.Proxy.Action.Sort,
+                            onClick = { showSortPopup.value = true },
+                        )
                     )
-                },
-                label = "notification_node_sheet_end_action",
-            ) { showBackAction ->
-                if (showBackAction) {
+                    NodeSortPopup(
+                        show = showSortPopup.value,
+                        onDismiss = { showSortPopup.value = false },
+                        displayMode = displayMode,
+                        sortMode = sortMode,
+                        alignment = PopupPositionProvider.Align.BottomEnd,
+                        onDisplayModeSelected = proxyViewModel::setDisplayMode,
+                        onSortSelected = proxyViewModel::setSortMode,
+                    )
+                }
+                AnimatedVisibility(visible = selectedGroup != null) {
                     AppBottomSheetIconAction(
                         action = AppBottomSheetAction(
                             icon = MiuixIcons.Back,
@@ -210,25 +242,6 @@ fun ProxySheetContent(onDismiss: () -> Unit, proxyViewModel: ProxyViewModel = ko
                             onClick = groupSelection.clearSelection,
                         )
                     )
-                } else {
-                    Box {
-                        AppBottomSheetIconAction(
-                            action = AppBottomSheetAction(
-                                icon = FlyCat.ListChevronsUpDown,
-                                contentDescription = FlyTxt.Proxy.Action.Sort,
-                                onClick = { showSortPopup.value = true },
-                            )
-                        )
-                        NodeSortPopup(
-                            show = showSortPopup.value,
-                            onDismiss = { showSortPopup.value = false },
-                            displayMode = displayMode,
-                            sortMode = sortMode,
-                            alignment = PopupPositionProvider.Align.BottomEnd,
-                            onDisplayModeSelected = proxyViewModel::setDisplayMode,
-                            onSortSelected = proxyViewModel::setSortMode,
-                        )
-                    }
                 }
             }
         },
@@ -265,7 +278,6 @@ fun ProxySheetContent(onDismiss: () -> Unit, proxyViewModel: ProxyViewModel = ko
                 proxyGroups.firstOrNull { group -> group.name == name }
             }
             if (targetGroup == null) {
-                val testingGroupNames by proxyViewModel.testingGroupNames.collectAsStateWithLifecycle()
                 NodeGroupSheetContent(
                     groups = proxyGroups,
                     displayMode = displayMode,
@@ -285,7 +297,11 @@ fun ProxySheetContent(onDismiss: () -> Unit, proxyViewModel: ProxyViewModel = ko
                     searchQuery = nodeSearchQuery,
                     onSearchQueryChange = { nodeSearchQuery = it },
                     searchVisible = nodeSearchVisible,
-                    onSearchVisibleChange = { nodeSearchVisible = it },
+                    onSearchVisibleChange = { visible ->
+                        nodeSearchVisible = visible
+                        if (!visible) searchFocusRequested = false
+                    },
+                    searchAutoFocus = searchFocusRequested,
                 )
             }
         }
@@ -304,6 +320,7 @@ private fun ProxySheetNodeContent(
     onSearchQueryChange: (String) -> Unit = {},
     searchVisible: Boolean = false,
     onSearchVisibleChange: (Boolean) -> Unit = {},
+    searchAutoFocus: Boolean = false,
 ) {
     val groupProxyNames = remember(group.proxies) { group.proxies.mapTo(linkedSetOf()) { it.name } }
     val filteredGroup = remember(group, searchQuery) {
@@ -327,7 +344,7 @@ private fun ProxySheetNodeContent(
     .collectAsStateWithLifecycle(initialValue = emptySet())
     val onSelectProxy = remember(group.name, group.type, proxyViewModel, onTestDelay) {
         { proxyName: String ->
-            if (group.type == Proxy.Type.Selector) {
+            if (Proxy.Type.canonicalGroupType(group.type) == Proxy.Type.Selector) {
                 proxyViewModel.selectProxy(group.name, proxyName)
             } else {
                 onTestDelay()
@@ -356,39 +373,90 @@ private fun ProxySheetNodeContent(
                 query = searchQuery,
                 onQueryChange = onSearchQueryChange,
                 modifier = Modifier.fillMaxWidth().padding(top = UiDp.dp12, bottom = UiDp.dp4),
+                autoFocus = searchAutoFocus,
             )
         }
-        Box(modifier = Modifier.fillMaxWidth().height(sheetHeight).clipToBounds()) {
-            NodeTestPullToRefresh(
-                isRefreshing = isDelayTesting,
-                onRefresh = onTestDelay,
-                tested = delayTestProgress?.tested ?: 0,
-                total = delayTestProgress?.total ?: 0,
-                modifier = Modifier.fillMaxSize(),
+        // HP-8：滚动收起搜索框后过滤仍生效时，显式提示并可一键清除，
+        // 不再让节点「不见了」却看不出是被过滤。
+        if (!searchVisible && searchQuery.isNotBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = UiDp.dp8)
+                    .clickable { onSearchQueryChange("") }
+                    .padding(horizontal = UiDp.dp4, vertical = UiDp.dp8),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                NodeSheetContent(
-                    group = filteredGroup,
-                    displayMode = displayMode,
-                    isDelayTesting = isDelayTesting,
-                    testingProxyNames = testingProxyNames,
-                    onSelectProxy = onSelectProxy,
-                    onForceSelectProxy = onForceSelectProxy,
-                    onTestDelay = onTestDelay,
-                    onTestProxyDelay = onSingleNodeTestClick,
-                    listState = listState,
-                    pinnedProxyName = group.fixed,
+                Text(
+                    text = "已过滤：$searchQuery",
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                Text(
+                    text = FlyTxt.Component.Button.Clear,
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.primary,
+                    maxLines = 1,
+                )
+            }
+        }
+        Box(modifier = Modifier.fillMaxWidth().height(sheetHeight).clipToBounds()) {
+            if (filteredGroup.proxies.isEmpty()) {
+                // HP-8：过滤无结果/空组给空态 + 清除入口，不再整页空白。
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(UiDp.dp16),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = if (searchQuery.isBlank()) {
+                            FlyTxt.Proxy.Empty.NoNodes
+                    } else {
+                        "无匹配节点"
+                    },
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1,
+                )
+                if (searchQuery.isNotBlank()) {
+                    Text(
+                        text = FlyTxt.Component.Button.Clear,
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.primary,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .padding(top = UiDp.dp8)
+                            .clickable { onSearchQueryChange("") }
+                            .padding(horizontal = UiDp.dp12, vertical = UiDp.dp8),
+                    )
+                }
+            }
+            } else {
+              NodeTestPullToRefresh(
+                  isRefreshing = isDelayTesting,
+                  onRefresh = onTestDelay,
+                  tested = delayTestProgress?.tested ?: 0,
+                  total = delayTestProgress?.total ?: 0,
+                  modifier = Modifier.fillMaxSize(),
+              ) {
+                  NodeSheetContent(
+                      group = filteredGroup,
+                      displayMode = displayMode,
+                      isDelayTesting = isDelayTesting,
+                      testingProxyNames = testingProxyNames,
+                      onSelectProxy = onSelectProxy,
+                      onForceSelectProxy = onForceSelectProxy,
+                      onTestDelay = onTestDelay,
+                      onTestProxyDelay = onSingleNodeTestClick,
+                      listState = listState,
+                      pinnedProxyName = group.fixed,
+                  )
+              }
             }
         }
     }
 }
 
-private fun ProxyGroupInfo.filterNodes(query: String): List<Proxy> {
-    val normalizedQuery = query.trim()
-    if (normalizedQuery.isEmpty()) return proxies
-    return proxies.filter { proxy ->
-        proxy.name.contains(normalizedQuery, ignoreCase = true) ||
-            proxy.title.contains(normalizedQuery, ignoreCase = true) ||
-            proxy.subtitle.contains(normalizedQuery, ignoreCase = true)
-    }
-}

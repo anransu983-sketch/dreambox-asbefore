@@ -92,16 +92,19 @@ internal class ProxyGroupSorter {
                     .sortedWith(
                         compareBy<Proxy>(
                             { proxy ->
+                                // HP-22：与 NodeCard.nodeLatencyLabel 同口径——
+                                // 1..5000 才算有效延迟；65535 等 >5000 是测速失败
+                                // 哨兵，与 <0 的失效同档，排在未测速（0）之后。
                                 when {
-                                    proxy.delay > 0 -> 0
-                                    proxy.delay < 0 -> 2
-                                    else -> 1
+                                    proxy.delay in 1..5000 -> 0
+                                    proxy.delay == 0 -> 1
+                                    else -> 2
                                 }
                             },
                             { proxy ->
                                 when {
-                                    proxy.delay > 0 -> proxy.delay
-                                    proxy.delay < 0 -> Int.MAX_VALUE - 1
+                                    proxy.delay in 1..5000 -> proxy.delay
+                                    proxy.delay == 0 -> Int.MAX_VALUE - 1
                                     else -> Int.MAX_VALUE
                                 }
                             },

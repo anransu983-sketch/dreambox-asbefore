@@ -27,6 +27,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.suanran.dreambox.core.model.proxy.ProxyGroupInfo
+import kotlinx.coroutines.delay
 
 data class ProxyGroupSelectionState(
     val selectedGroupName: String?,
@@ -72,13 +73,41 @@ fun rememberProxyGroupSelectionState(
             proxyGroups.firstOrNull { group -> group.name == groupName }
         }
     }
-    val displayGroup = remember(selectedGroup, selectedGroupSnapshotState.value, retainLastKnownGroup) {
-        selectedGroup ?: selectedGroupSnapshotState.value.takeIf { retainLastKnownGroup }
+    val displayGroup = remember(
+        selectedGroup,
+        selectedGroupName,
+        selectedGroupSnapshotState.value,
+        retainLastKnownGroup,
+    ) {
+        // HP-10：快照只在与当前选中组同名时才可回退展示，
+        // 避免切组/配置切换后把上一个组的快照顶到新组名下。
+        selectedGroup ?: selectedGroupSnapshotState.value.takeIf {
+            retainLastKnownGroup && it.name == selectedGroupName
+        }
     }
 
     LaunchedEffect(selectedGroup, retainLastKnownGroup) {
         if (retainLastKnownGroup) {
             selectedGroup?.let { selectedGroupSnapshotState.value = it }
+        }
+    }
+
+    // HP-10 失效出口：retain 的目的是切组/刷新瞬时 null 时防闪烁，
+    // 但组持续缺失（切换配置/停内核/改名）时旧快照会变幽灵列表，点选测速全对着不存在的组。
+    // 取舍：连续缺失满 5 秒才清选择+快照（回组列表/空态），瞬时 null 不受影响；
+    // 代价是真消失后最多多看 5 秒旧列表，且内核重启注入若超过 5 秒且期间组列表为空，
+    // 选择会被清掉需重新进组（待真机确认重启时长）。
+    // 冷启动恢复选中组时组列表还没加载（为空且无快照）不算消失，别把恢复的选择清掉。
+    val selectedGroupMissing = selectedGroupName != null && selectedGroup == null &&
+        (proxyGroups.isNotEmpty() || selectedGroupSnapshotState.value != null)
+    LaunchedEffect(selectedGroupName, selectedGroupMissing, retainLastKnownGroup, controlledSetter) {
+        if (!retainLastKnownGroup || !selectedGroupMissing) return@LaunchedEffect
+        delay(5_000L)
+        selectedGroupSnapshotState.value = null
+        if (controlledSetter != null) {
+            controlledSetter(null)
+        } else {
+            uncontrolledNameState.value = null
         }
     }
 

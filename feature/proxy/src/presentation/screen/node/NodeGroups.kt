@@ -55,6 +55,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -102,9 +105,18 @@ internal fun LazyListScope.nodeGroupItems(
     panelStyle: Boolean = false,
 ) {
     // 策略组统一纵向列表样式，不再分单/双栏。
+    // HP-25：同名组（多 provider 合并）key 加出现序号防重复 key 崩溃，
+    // 唯一名时身份不变、重排动画不受影响。
+    val seenGroupKeys = mutableMapOf<Pair<String, String>, Int>()
+    val groupItemKeys = groups.map { group ->
+        val base = group.type to group.name
+        val occurrence = seenGroupKeys.getOrDefault(base, 0)
+        seenGroupKeys[base] = occurrence + 1
+        Triple(group.type, group.name, occurrence)
+    }
     itemsIndexed(
         items = groups,
-        key = { _, group -> "${group.type}:${group.name}" },
+        key = { index, _ -> groupItemKeys[index] },
         contentType = { _, _ -> "NodeGroupCard" },
     ) { index, group ->
         NodeGroupCard(
@@ -141,14 +153,21 @@ internal fun NodeGroupCard(
 
     val proxiesByName = remember(group.proxies) { group.proxies.associateBy(Proxy::name) }
     val currentProxy = remember(group.now, proxiesByName) { proxiesByName[group.now] }
+    // HP-21：now 为空（URLTest 未测出节点）显示「未选择」，不再假报 DIRECT。
     val currentNodeName = remember(currentProxy?.name, group.now) {
-        (currentProxy?.name ?: group.now).trim().ifBlank { FlyTxt.Proxy.Mode.Direct }
+        (currentProxy?.name ?: group.now).trim().ifBlank { "未选择" }
     }
+    // HP-27：remember 提升到无条件位置，不再藏在图标/国旗的条件分支里。
+    val tileColor = remember(group.name) { groupTileColor(group.name) }
+    val tileGlyph = remember(group.name) { groupTileGlyph(group.name) }
+    val flagEmoji = remember(currentNodeName) { nodeFlagEmoji(currentNodeName) }
     // 贴纸徽章配色：Selector 粉 / URLTest·Fallback 蓝
-    val isSelector = group.type == Proxy.Type.Selector
+    val isSelector = Proxy.Type.canonicalGroupType(group.type) == Proxy.Type.Selector
     val badgeFg = if (isSelector) BocchiStar else Color(0xFF4A90D9)
     // 深色跟随主题：卡面换深色面、徽章换半透明色底（旧版恒白卡配主题浅字，深色下组名看不清，1.77 改）
-    val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+    // HP-32：深色判定与首页 DashboardHomeScreen 统一看 background（此前代理页看
+    // surface，自定义主题下两页可能一深一浅）；卡面本身仍用 surfaceContainer/白。
+    val dark = MiuixTheme.colorScheme.background.luminance() < 0.5f
     val badgeBg = if (dark) badgeFg.copy(alpha = 0.18f) else if (isSelector) BocchiPinkBg else BocchiBlueBg
 
     Row(
@@ -171,7 +190,7 @@ internal fun NodeGroupCard(
                     null
                 },
             )
-            .padding(horizontal = UiDp.dp12, vertical = UiDp.dp8)
+            .padding(horizontal = UiDp.dp12, vertical = if (panelStyle) UiDp.dp12 else UiDp.dp8)
             .heightIn(min = UiDp.dp48),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -185,9 +204,7 @@ internal fun NodeGroupCard(
                     .clip(RoundedCornerShape(10.dp)),
             )
         } else {
-            // Surge 式彩色图标方块：按组名定色，块内放组名首字（emoji 组名取其后首字）。
-            val tileColor = remember(group.name) { groupTileColor(group.name) }
-            val tileGlyph = remember(group.name) { groupTileGlyph(group.name) }
+            // Surge 式彩色图标方块：按组名定色，块内放组名首字（emoji 组名直接显示 emoji）。
             Box(
                 modifier = Modifier
                     .padding(end = UiDp.dp10)
@@ -229,7 +246,6 @@ internal fun NodeGroupCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(top = UiDp.dp2),
             ) {
-                val flagEmoji = remember(currentNodeName) { nodeFlagEmoji(currentNodeName) }
                 if (flagEmoji != null) {
                     Text(
                         text = flagEmoji,
@@ -245,16 +261,14 @@ internal fun NodeGroupCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                // 组内最快：已测速节点里最小的有效延迟，一眼看出这个组还有没有救。
-                // 65535 是内核测速失败的哨兵值（uint16 最大），>5000 一律不算有效延迟，
-                // 否则节点明明能用却显示「最快 65535ms」。口径与 nodeLatencyLabel 一致。
-                // 面板模式不显示这一项，右侧延迟 pill 已是当前节点的延迟。
+                // 经典模式不在组卡重复当前节点延迟（状态条已有）；面板模式右侧 pill 显示。
 
             }
         }
-        // 面板模式：右侧显示当前节点的延迟 pill（无有效延迟时显示「未测速」）。
+        // HP-20：panelStyle 真正接线——仅面板模式右侧显示当前节点延迟 pill
+        // （无有效延迟显示「--」），经典模式不显示。此前 pill 恒显示、panelStyle 未用。
         // nodeLatencyLabel 是 @Composable，不能放进 remember 的计算块里，直接调。
-        run {
+        if (panelStyle) run {
             val currentDelayLabel = nodeLatencyLabel(currentProxy?.delay, withUnit = true)
             val pillBg = currentDelayLabel?.second?.copy(alpha = 0.18f)
                 ?: MiuixTheme.colorScheme.onSurface.copy(alpha = 0.10f)
@@ -273,32 +287,49 @@ internal fun NodeGroupCard(
             )
         }
         if (onTestClick != null) {
+            // HP-17：视觉圆钮仍 28dp，外层热区扩到 48dp，避免想测速却进组。
+            // HP-30：补 Role.Button + contentDescription，TalkBack 能读出测速钮。
             Box(
                 modifier = Modifier
-                    .padding(start = UiDp.dp8)
-                    .size(UiDp.dp28)
-                    .clip(CircleShape)
-                    .background(badgeBg)
+                    .padding(start = UiDp.dp4)
+                    .size(UiDp.dp48)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription =
+                            if (isDelayTesting) {
+                                FlyTxt.Proxy.Testing.InProgress
+                            } else {
+                                "${FlyTxt.Proxy.Action.Test} ${group.name}"
+                            }
+                    }
                     .clickable(
                         interactionSource = testInteractionSource,
                         indication = null,
                         enabled = !isDelayTesting,
+                        role = Role.Button,
                         onClick = { onTestClick(group) },
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                if (isDelayTesting) {
-                    LoadingDotsWave(
-                        color = badgeFg,
-                        modifier = Modifier.size(UiDp.dp14),
-                    )
-                } else {
-                    Icon(
-                        FlyCat.Speed,
-                        contentDescription = FlyTxt.Proxy.Action.Test,
-                        modifier = Modifier.size(UiDp.dp14),
-                        tint = badgeFg,
-                    )
+                Box(
+                    modifier = Modifier
+                        .size(UiDp.dp28)
+                        .clip(CircleShape)
+                        .background(badgeBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isDelayTesting) {
+                        LoadingDotsWave(
+                            color = badgeFg,
+                            modifier = Modifier.size(UiDp.dp14),
+                        )
+                    } else {
+                        Icon(
+                            FlyCat.Speed,
+                            contentDescription = null,
+                            modifier = Modifier.size(UiDp.dp14),
+                            tint = badgeFg,
+                        )
+                    }
                 }
             }
         }
@@ -368,17 +399,58 @@ private fun groupTileColor(name: String): Color {
         "emby" in lower -> Color(0xFF52B54B)
         "youtube" in lower -> Color(0xFFFF0000)
         "telegram" in lower -> Color(0xFF229ED9)
-        "ai" in lower -> Color(0xFF10A37F)
+        // HP-21：ai 按词边界匹配，Taiwan/Main/Daily 不再被子串误染；OpenAI 显式命中。
+        "openai" in lower || AI_WORD_REGEX.containsMatchIn(lower) -> Color(0xFF10A37F)
         "漏网" in name -> Color(0xFF0A84FF)
         "链式" in name -> Color(0xFFFF9F0A)
         else -> GroupTilePalette[(name.hashCode() and Int.MAX_VALUE) % GroupTilePalette.size]
     }
 }
 
+private val AI_WORD_REGEX = Regex("(?<![a-z])ai(?![a-z])")
+
+/**
+ * HP-21：取首个完整 code point/字素。emoji 组名（🚀/🇭🇰 等）直接显示 emoji 本身，
+ * 不再取到孤高代理字符显示豆腐；国旗取区域指示符对，ZWJ/变体选择符/肤色修饰一并带上。
+ * 前导标点跳过（与旧行为一致），但 emoji 不跳过。
+ */
 private fun groupTileGlyph(name: String): String {
-    val cleaned = name.trim().trimStart { !it.isLetterOrDigit() && it.code < 0x2E80 }
-    val first = cleaned.firstOrNull() ?: return "P"
-    return if (first.isAsciiLetter()) first.uppercaseChar().toString() else first.toString()
+    val trimmed = name.trim()
+    var index = 0
+    while (index < trimmed.length) {
+        val codePoint = Character.codePointAt(trimmed, index)
+        val isEmoji = codePoint >= 0x1F000 || codePoint in 0x2600..0x2BFF
+        if (isEmoji || Character.isLetterOrDigit(codePoint) || codePoint >= 0x2E80) {
+            val end = graphemeEnd(trimmed, index, codePoint)
+            val glyph = trimmed.substring(index, end)
+            return if (glyph.length == 1 && glyph[0] in 'a'..'z') glyph.uppercase() else glyph
+        }
+        index += Character.charCount(codePoint)
+    }
+    return "P"
 }
 
-private fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
+/** 返回从 [start] 处首个 code point 开始的一个字素簇的结束下标（近似实现，够图标块用）。 */
+private fun graphemeEnd(text: String, start: Int, firstCodePoint: Int): Int {
+    var end = start + Character.charCount(firstCodePoint)
+    // 国旗：区域指示符必须成对
+    if (firstCodePoint in 0x1F1E6..0x1F1FF && end < text.length) {
+        val next = Character.codePointAt(text, end)
+        if (next in 0x1F1E6..0x1F1FF) end += Character.charCount(next)
+    }
+    while (end < text.length) {
+        val next = Character.codePointAt(text, end)
+        when {
+            // 变体选择符 / 肤色修饰符 / 组合记号跟随前一字符
+            next == 0xFE0F || next in 0x1F3FB..0x1F3FF || next in 0x0300..0x036F ->
+                end += Character.charCount(next)
+            // ZWJ 连接的下一个 emoji 同属一个字素
+            next == 0x200D && end + Character.charCount(next) < text.length -> {
+                end += Character.charCount(next)
+                end += Character.charCount(Character.codePointAt(text, end))
+            }
+            else -> return end
+        }
+    }
+    return end
+}

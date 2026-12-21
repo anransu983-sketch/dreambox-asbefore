@@ -18,6 +18,12 @@ import top.yukonga.miuix.kmp.window.WindowListPopup
 internal val NodeSortModes =
     listOf(ProxySortMode.DEFAULT, ProxySortMode.BY_NAME, ProxySortMode.BY_LATENCY)
 
+private val NodeDisplayModes: List<Pair<ProxyDisplayMode, String>>
+    get() = listOf(
+        ProxyDisplayMode.SINGLE_DETAILED to FlyTxt.Proxy.DisplayMode.SingleDetailed,
+        ProxyDisplayMode.DOUBLE_DETAILED to FlyTxt.Proxy.DisplayMode.DoubleDetailed,
+    )
+
 private val ProxySortMode.displayName: String
     get() = when (this) {
         ProxySortMode.DEFAULT -> FlyTxt.Proxy.SortMode.Default
@@ -26,10 +32,12 @@ private val ProxySortMode.displayName: String
     }
 
 /**
- * 排序菜单：定位当前节点 / 默认顺序 / 按名称排序 / 按延迟排序。
- * displayMode 参数保留兼容，不再展示。
+ * 排序菜单：定位当前节点 / 默认顺序 / 按名称排序 / 按延迟排序 / 单列 / 双列。
+ * HP-20：displayMode 单/双列在此渲染并接 onDisplayModeSelected（此前无任何入口，
+ * 默认双列改不掉）。面板模式下单/双列均不选中，选任一即退出面板回经典列表。
  * 测速方式切换已下线（2026-11-02 用户拍板删「TCP 握手」）：恒用面板测速，
- * delayTestMode / onDelayTestModeSelected 参数仅保留签名兼容，不再渲染。
+ * 且 ProxyViewModel.delayTestMode 恒映射为 PANEL，渲染 TCP 选项只会是点了没反应的
+ * 死控件，故 delayTestMode / onDelayTestModeSelected 仅保留签名兼容，不渲染。
  */
 @Composable
 internal fun NodeSortPopup(
@@ -72,6 +80,19 @@ internal fun NodeSortPopup(
                     isSelected = selectedSortIndex == index,
                     onSelectedIndexChange = {
                         if (mode != sortMode) onSortSelected(mode)
+                        onDismiss()
+                    },
+                    index = index,
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            NodeDisplayModes.forEachIndexed { index, (mode, label) ->
+                DropdownImpl(
+                    text = label,
+                    optionSize = NodeDisplayModes.size,
+                    isSelected = displayMode == mode,
+                    onSelectedIndexChange = {
+                        if (mode != displayMode) onDisplayModeSelected(mode)
                         onDismiss()
                     },
                     index = index,

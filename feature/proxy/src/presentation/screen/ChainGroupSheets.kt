@@ -4,12 +4,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -26,6 +26,7 @@ import com.suanran.dreambox.core.util.ChainGroupLogic
 import com.suanran.dreambox.core.util.ChainNodeCatalog
 import com.suanran.dreambox.feature.proxy.presentation.viewmodel.ProxyViewModel
 import com.suanran.dreambox.presentation.component.dialog.AppActionBottomSheet
+import com.suanran.dreambox.presentation.component.dialog.AppConfirmDialog
 import com.suanran.dreambox.presentation.theme.LocalSpacing
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
@@ -53,6 +54,7 @@ internal fun ChainGroupsSheet(
     ) -> String?,
     onDelete: (String) -> Unit,
     onSetEnabled: (String, Boolean) -> Unit,
+    onRebind: (String) -> Unit = {},
     selfChecks: Map<String, ProxyViewModel.ChainSelfCheckState> = emptyMap(),
     onSelfCheck: (ChainGroup) -> Unit = {},
 ) {
@@ -64,31 +66,82 @@ internal fun ChainGroupsSheet(
         scan.candidates.filter { it.name !in chainNames }
     }
 
-    var entryKey by remember { mutableStateOf("") }
-    var exitKey by remember { mutableStateOf("") }
-    var name by remember { mutableStateOf("") }
-    var nameTouched by remember { mutableStateOf(false) }
-    var picking by remember { mutableStateOf<String?>(null) } // "entry" / "exit" / null
-    var createError by remember { mutableStateOf<String?>(null) }
+    // HP-14：创建表单状态随抽屉开关重置，不跨次残留（旧链名/旧选择/nameTouched）。
+    var entryKey by remember(show) { mutableStateOf("") }
+    var exitKey by remember(show) { mutableStateOf("") }
+    var name by remember(show) { mutableStateOf("") }
+    var nameTouched by remember(show) { mutableStateOf(false) }
+    var picking by remember(show) { mutableStateOf<String?>(null) } // "entry" / "exit" / null
+    var createError by remember(show) { mutableStateOf<String?>(null) }
+    // HP-15：删除先确认，不再一点即删。
+    var pendingDelete by remember(show) { mutableStateOf<ChainGroup?>(null) }
+    // HP-24：自检结果只认本次打开后亲自触发的，带时间；链定义变更后失效。
+    var pendingSelfChecks by remember(show) { mutableStateOf<Set<String>>(emptySet()) }
+    var selfCheckShownAt by remember(show) { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var selfCheckFingerprint by remember(show) { mutableStateOf<Map<String, String>>(emptyMap()) }
 
     val entry = candidates.firstOrNull { it.key == entryKey }
     val exit = candidates.firstOrNull { it.key == exitKey }
 
+    fun resetCreateForm() {
+        entryKey = ""
+        exitKey = ""
+        name = ""
+        nameTouched = false
+        picking = null
+        createError = null
+    }
+
     LaunchedEffect(show) {
         if (show) onRefresh()
     }
+    // HP-14：candidates 刷新只补失效的那一侧，不关 picking、不清错误、
+    // 不整对重预选覆盖用户已选好的另一侧。
     LaunchedEffect(show, candidates) {
         if (!show) return@LaunchedEffect
-        createError = null
-        picking = null
         val keys = candidates.map { it.key }.toSet()
-        if (entryKey !in keys || exitKey !in keys) {
-            val preselect = ChainGroupLogic.smartPreselect(candidates)
-            if (preselect != null) {
-                entryKey = preselect.first.key
-                exitKey = preselect.second.key
-                if (!nameTouched) {
-                    name = ChainGroupLogic.defaultName(preselect.first.name, preselect.second.name)
+        val entryValid = entryKey in keys
+        val exitValid = exitKey in keys
+        if (entryValid && exitValid) return@LaunchedEffect
+        val preselect = ChainGroupLogic.smartPreselect(candidates) ?: return@LaunchedEffect
+        if (!entryValid) {
+            entryKey =
+                if (exitValid && preselect.first.key == exitKey) {
+                    preselect.second.key
+                } else {
+                    preselect.first.key
+                }
+        }
+        if (!exitValid) {
+            exitKey =
+                if (entryKey.isNotBlank() && preselect.second.key == entryKey) {
+                    preselect.first.key
+                } else {
+                    preselect.second.key
+                }
+        }
+        if (!nameTouched) {
+            val e = candidates.firstOrNull { it.key == entryKey }
+            val x = candidates.firstOrNull { it.key == exitKey }
+            if (e != null && x != null) {
+                name = ChainGroupLogic.defaultName(e.name, x.name)
+            }
+        }
+    }
+    // HP-24：本次触发的自检跑完才盖时间戳并绑定当时的链定义指纹。
+    LaunchedEffect(show, selfChecks) {
+        if (!show) return@LaunchedEffect
+        selfChecks.forEach { (id, state) ->
+            if (
+                id in pendingSelfChecks && !state.running &&
+                (state.conclusion != null || state.segments.isNotEmpty()) &&
+                id !in selfCheckShownAt
+            ) {
+                val chain = chains.firstOrNull { it.id == id }
+                selfCheckShownAt = selfCheckShownAt + (id to System.currentTimeMillis())
+                if (chain != null) {
+                    selfCheckFingerprint =
+                        selfCheckFingerprint + (id to chainFingerprint(chain))
                 }
             }
         }
@@ -110,25 +163,47 @@ internal fun ChainGroupsSheet(
 
     val udpWarning = ChainGroupLogic.udpExitWarning(exit?.type.orEmpty())
     val familyWarning = ChainGroupLogic.addressFamilyWarning(entry, exit)
-    val liveError = remember(name, entry, exit, chains) {
+    val liveError = remember(name, entry, exit, chains, takenNames) {
         if (entry == null && exit == null) {
             null
-        } else {
+        } else if (name.isBlank()) {
+            // 空名不走 uniqueName 的兜底名，照常报「名字不能为空」。
             ChainGroupLogic.validate(name, entry, exit, chains)
+        } else {
+            // C-12 接线：实时校验传 externalNames=takenNames，但先按
+            // createChainGroup 同一口径 uniqueName 定名再 validate，
+            // 撞现存组/节点名时界面不报错、创建时自动改名（体验不变），
+            // 成员名/保留名冲突仍能实时拦下。
+            val taken = takenNames + chains.flatMap {
+                listOf(it.name, it.chainProxyName, it.entryDirectName, it.exitDirectName)
+            }
+            val prospectiveName = ChainGroupLogic.uniqueName(name, taken)
+            ChainGroupLogic.validate(
+                prospectiveName, entry, exit, chains,
+                externalNames = takenNames,
+            )
         }
     }
 
+    // HP-16：单层 LazyColumn 滚动（不再外层 verticalScroll 套内层 LazyColumn），
+    // 内容高度封顶、创建按钮固定在底部，横屏/小屏也恒可见。
+    val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp
     AppActionBottomSheet(
         show = show,
         title = "链式组",
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            resetCreateForm()
+            onDismiss()
+        },
     ) {
         Column(
             modifier =
                 Modifier.fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .heightIn(max = sheetMaxHeight)
                     .padding(horizontal = spacing.space16, vertical = spacing.space8),
         ) {
+          LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
+            item(key = "intro") {
             Text(
                 text = "手机先连入口节点，再经入口拨号到出口节点出网（港进美出）。" +
                     "入口和出口可以来自不同配置。组内手动选择、断了显示断，不会自动切到别的节点。",
@@ -136,9 +211,10 @@ internal fun ChainGroupsSheet(
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 modifier = Modifier.padding(bottom = spacing.space12),
             )
+            }
 
             // 已有链式组
-            chains.forEach { chain ->
+            items(chains, key = { it.id }) { chain ->
                 top.yukonga.miuix.kmp.basic.Card(
                     modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space12),
                 ) {
@@ -196,6 +272,36 @@ internal fun ChainGroupsSheet(
                             },
                             modifier = Modifier.padding(top = spacing.space8),
                         )
+                        // A-34：空 profileUuid 是旧定义，按节点名在所有配置匹配，
+                        // 可能串到同名节点且 invalidReason 不报——明示+重新绑定入口。
+                        if (chain.entryProfileUuid.isBlank() || chain.exitProfileUuid.isBlank()) {
+                            val blankSides = buildList {
+                                if (chain.entryProfileUuid.isBlank()) add("入口")
+                                if (chain.exitProfileUuid.isBlank()) add("出口")
+                            }.joinToString("、")
+                            Text(
+                                text = "来源未绑定（${blankSides}无来源配置，旧定义）：当前按节点名在" +
+                                    "所有配置里匹配，可能串到同名节点。点「重新绑定来源」按唯一" +
+                                    "同名节点补上来源；不唯一时请删除后按来源配置重新创建。",
+                                style = MiuixTheme.textStyles.footnote1,
+                                color = MiuixTheme.colorScheme.error,
+                                modifier = Modifier.padding(top = spacing.space8),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable { onRebind(chain.id) }
+                                    .padding(vertical = spacing.space12),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(
+                                    text = "重新绑定来源",
+                                    style = MiuixTheme.textStyles.body2,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                            }
+                        }
                         val entryCandidate = scan.candidates.firstOrNull {
                             it.key == chain.entryKey
                         }
@@ -214,21 +320,56 @@ internal fun ChainGroupsSheet(
                             )
                         }
                         val selfCheck = selfChecks[chain.id]
+                        // HP-24：只展示本次打开后触发的结果；定义变了就标过期不展示旧结论。
+                        val selfCheckFresh =
+                            chain.id in pendingSelfChecks &&
+                                selfCheckFingerprint[chain.id] == chainFingerprint(chain)
+                        val selfCheckStale =
+                            chain.id in selfCheckShownAt && !selfCheckFresh &&
+                                selfCheck?.running != true
                         if (chain.enabled) {
-                            Text(
-                                text = if (selfCheck?.running == true) {
-                                    "自检中…（依次测入口直连/出口直连/链路，不改当前选择）"
-                                } else {
-                                    "一键自检（入口/出口/链路三段）"
-                                },
-                                style = MiuixTheme.textStyles.body2,
-                                color = MiuixTheme.colorScheme.primary,
+                            // HP-15：padding 入 clickable，热区 ≥48dp。
+                            Box(
                                 modifier = Modifier
-                                    .padding(top = spacing.space12)
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
                                     .clickable(enabled = selfCheck?.running != true) {
+                                        pendingSelfChecks = pendingSelfChecks + chain.id
+                                        selfCheckShownAt = selfCheckShownAt - chain.id
+                                        selfCheckFingerprint =
+                                            selfCheckFingerprint - chain.id
                                         onSelfCheck(chain)
+                                    }
+                                    .padding(vertical = spacing.space12),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(
+                                    text = if (selfCheck?.running == true) {
+                                        "自检中…（依次测入口直连/出口直连/链路，不改当前选择）"
+                                    } else {
+                                        "一键自检（入口/出口/链路三段）"
                                     },
-                            )
+                                    style = MiuixTheme.textStyles.body2,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                            }
+                            if (selfCheckStale) {
+                                Text(
+                                    text = "上次自检结果已过期（链式组已变更），重新自检再看。",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    modifier = Modifier.padding(top = spacing.space4),
+                                )
+                            }
+                            if (selfCheckFresh) {
+                            selfCheckShownAt[chain.id]?.let { shownAt ->
+                                Text(
+                                    text = "自检于 ${formatCheckTime(shownAt)}",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    modifier = Modifier.padding(top = spacing.space4),
+                                )
+                            }
                             selfCheck?.segments?.forEach { segment ->
                                 Text(
                                     text = segment.display +
@@ -256,20 +397,29 @@ internal fun ChainGroupsSheet(
                                     modifier = Modifier.padding(top = spacing.space8),
                                 )
                             }
+                            }
                         }
-                        Text(
-                            text = "删除链式组",
-                            style = MiuixTheme.textStyles.body2,
-                            color = MiuixTheme.colorScheme.error,
+                        // HP-15：删除先确认；padding 入 clickable，热区 ≥48dp。
+                        Box(
                             modifier = Modifier
-                                .padding(top = spacing.space12)
-                                .clickable { onDelete(chain.id) },
-                        )
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable { pendingDelete = chain }
+                                .padding(vertical = spacing.space12),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            Text(
+                                text = "删除链式组",
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.error,
+                            )
+                        }
                     }
                 }
             }
 
             // 一键创建
+            item(key = "create") {
             top.yukonga.miuix.kmp.basic.Card(
                 modifier = Modifier.fillMaxWidth().padding(bottom = spacing.space12),
             ) {
@@ -332,41 +482,68 @@ internal fun ChainGroupsSheet(
                                 modifier = Modifier.padding(top = spacing.space8),
                             )
                         }
-                        val errorText = createError ?: liveError
-                        if (errorText != null) {
-                            Text(
-                                text = errorText,
-                                style = MiuixTheme.textStyles.footnote1,
-                                color = MiuixTheme.colorScheme.error,
-                                modifier = Modifier.padding(top = spacing.space8),
-                            )
-                        }
-                        top.yukonga.miuix.kmp.basic.Button(
-                            onClick = {
-                                val e = entry
-                                val x = exit
-                                val error = if (e == null || x == null) {
-                                    "先选入口节点和出口节点"
-                                } else {
-                                    onCreate(name, e, x, takenNames)
-                                }
-                                if (error != null) {
-                                    createError = error
-                                } else {
-                                    nameTouched = false
-                                    onDismiss()
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth().padding(top = spacing.space12),
-                        ) {
-                            Text(text = "创建链式组")
-                        }
                     }
+                }
+            }
+            }
+          }
+            // HP-16：错误与创建按钮固定在底部，不随列表滚走；HP-14 成功后清表单。
+            if (candidates.size >= 2) {
+                val errorText = createError ?: liveError
+                if (errorText != null) {
+                    Text(
+                        text = errorText,
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = spacing.space8),
+                    )
+                }
+                top.yukonga.miuix.kmp.basic.Button(
+                    onClick = {
+                        val e = entry
+                        val x = exit
+                        val error = if (e == null || x == null) {
+                            "先选入口节点和出口节点"
+                        } else {
+                            onCreate(name, e, x, takenNames)
+                        }
+                        if (error != null) {
+                            createError = error
+                        } else {
+                            resetCreateForm()
+                            onDismiss()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().padding(top = spacing.space12),
+                ) {
+                    Text(text = "创建链式组")
                 }
             }
         }
     }
+    AppConfirmDialog(
+        show = pendingDelete != null,
+        title = "删除链式组",
+        message = "删除「${pendingDelete?.name.orEmpty()}」后注入会被移除并触发重载，" +
+            "绑定它的应用隔离/规则可能断网。确定删除？",
+        confirmText = "删除",
+        onDismissRequest = { pendingDelete = null },
+        onConfirm = {
+            pendingDelete?.let { onDelete(it.id) }
+            pendingDelete = null
+        },
+    )
 }
+
+private fun chainFingerprint(chain: ChainGroup): String =
+    listOf(
+        chain.name, chain.enabled.toString(), chain.entryKey, chain.exitKey,
+        chain.entryName, chain.exitName,
+    ).joinToString("|")
+
+private fun formatCheckTime(epochMs: Long): String =
+    java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+        .format(java.util.Date(epochMs))
 
 private fun sideLabel(profileName: String, nodeName: String): String =
     if (profileName.isBlank()) nodeName else "$profileName · $nodeName"
@@ -381,6 +558,7 @@ private fun NodePickRow(
     val spacing = LocalSpacing.current
     Row(
         modifier = Modifier.fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clickable { onClick() }
             .padding(vertical = spacing.space8),
         verticalAlignment = Alignment.CenterVertically,
@@ -418,9 +596,10 @@ private fun NodePickList(
     val grouped = remember(candidates) {
         candidates.groupBy { it.profileName.ifBlank { "当前配置" } }
     }
-    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+    // HP-16：不再内嵌 LazyColumn 与外层同向嵌套滚动，行直接进外层单列表。
+    Column(modifier = Modifier.fillMaxWidth()) {
         grouped.forEach { (profileName, nodes) ->
-            item(key = "header-$profileName") {
+            run {
                 Text(
                     text = profileName,
                     style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.Bold),
@@ -431,9 +610,10 @@ private fun NodePickList(
                     ),
                 )
             }
-            items(nodes, key = { it.key }) { candidate ->
+            nodes.forEach { candidate ->
                 Row(
                     modifier = Modifier.fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .clickable { onPick(candidate) }
                         .padding(vertical = spacing.space8, horizontal = spacing.space8),
                     verticalAlignment = Alignment.CenterVertically,

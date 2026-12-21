@@ -39,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -62,6 +63,11 @@ private sealed interface ApplyUi {
     data object Loading : ApplyUi
 
     data class Ready(val profiles: List<ProfileSnapshot>, val selected: Set<String>) : ApplyUi
+
+    // ED-01: snapshot load failed. Confirm must stay disabled in this state:
+    // treating the failure as "nothing selected" would unbind the override
+    // from every profile when the user taps confirm.
+    data class Failed(val message: String) : ApplyUi
 }
 
 internal data class ProfileSnapshot(val uuid: String, val name: String)
@@ -78,6 +84,9 @@ internal fun OverrideApplyToProfilesSheet(
 
     var ui by remember { mutableStateOf<ApplyUi>(ApplyUi.Loading) }
     var isSaving by remember { mutableStateOf(false) }
+    // ED-17: track the latest target so a save callback for a previous
+    // override cannot dismiss/toast over a sheet now showing another one.
+    val currentTarget by rememberUpdatedState(target)
 
     LaunchedEffect(target?.id) {
         val config = target ?: return@LaunchedEffect
@@ -90,31 +99,41 @@ internal fun OverrideApplyToProfilesSheet(
             )
         }
         .onFailure { error ->
-            context.toast(
-                FlyTxt.Override.ApplySheet.Failed.format(
-                    error.message ?: "Unknown error"
-                )
-            )
-            ui = ApplyUi.Ready(emptyList(), emptySet())
+            val message = error.message ?: FlyTxt.Util.Error.UnknownError
+            context.toast(FlyTxt.Override.ApplySheet.Failed.format(message))
+            // Keep the existing bindings untouched: no Ready state, so the
+            // confirm action stays disabled and saveSelection() is a no-op.
+            ui = ApplyUi.Failed(message)
         }
     }
 
     val saveSelection = {
         val config = target
-        val selection = (ui as? ApplyUi.Ready)?.selected
-        if (!isSaving && config != null && selection != null) {
+        val ready = ui as? ApplyUi.Ready
+        if (!isSaving && config != null && ready != null) {
+            val savedForId = config.id
             scope.launch {
                 isSaving = true
-                viewModel.applyOverrideToProfiles(config.id, selection).onSuccess {
-                    context.toast(FlyTxt.Override.ApplySheet.Success)
-                    onDismiss()
+                // ED-17: pass the snapshot's profile ids so profiles added
+                // while the sheet was open are not treated as unselected.
+                viewModel.applyOverrideToProfiles(
+                    savedForId,
+                    ready.selected,
+                    knownProfileIds = ready.profiles.map { it.uuid }.toSet(),
+                ).onSuccess {
+                    if (currentTarget?.id == savedForId) {
+                        context.toast(FlyTxt.Override.ApplySheet.Success)
+                        onDismiss()
+                    }
                 }
                 .onFailure { error ->
-                    context.toast(
-                        FlyTxt.Override.ApplySheet.Failed.format(
-                            error.message ?: "Unknown error"
+                    if (currentTarget?.id == savedForId) {
+                        context.toast(
+                            FlyTxt.Override.ApplySheet.Failed.format(
+                                error.message ?: FlyTxt.Util.Error.UnknownError
+                            )
                         )
-                    )
+                    }
                 }
                 isSaving = false
             }
@@ -126,6 +145,8 @@ internal fun OverrideApplyToProfilesSheet(
         title = FlyTxt.Override.ApplySheet.Title,
         startAction = {
             AppBottomSheetCloseAction(
+                // ED-17: cannot close (and open another sheet) mid-save.
+                enabled = !isSaving,
                 onClick = onDismiss,
                 contentDescription = FlyTxt.Override.ApplySheet.Button.Cancel,
             )
@@ -137,13 +158,20 @@ internal fun OverrideApplyToProfilesSheet(
                 contentDescription = FlyTxt.Override.ApplySheet.Button.Confirm,
             )
         },
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSaving) onDismiss() },
         insideMargin = DpSize(UiDp.dp12, UiDp.dp16),
         enableNestedScroll = true,
     ) {
         Column(modifier = Modifier.fillMaxWidth().wrapContentHeight().padding(bottom = UiDp.dp16), verticalArrangement = Arrangement.spacedBy(UiDp.dp16)) {
             when (val state = ui) {
                 ApplyUi.Loading -> { Spacer(modifier = Modifier.height(UiDp.dp24)) }
+
+                is ApplyUi.Failed -> {
+                    Text(
+                        text = FlyTxt.Override.ApplySheet.Failed.format(state.message),
+                        color = colorScheme.onSurfaceVariantSummary,
+                    )
+                }
 
                 is ApplyUi.Ready -> {
                     if (state.profiles.isEmpty()) { Text(text = FlyTxt.Override.ApplySheet.Empty, color = colorScheme.onSurfaceVariantSummary) } else {
@@ -155,6 +183,7 @@ internal fun OverrideApplyToProfilesSheet(
                                         title = profile.name,
                                         checked = isSelected,
                                         onCheckedChange = { checked ->
+                                            if (isSaving) return@SwitchPreference
                                             val current = ui as? ApplyUi.Ready ?: return@SwitchPreference
                                             ui = current.copy(
                                                 selected = if (checked) {

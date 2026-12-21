@@ -32,6 +32,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import com.suanran.dreambox.presentation.component.misc.CustomIcons
 import com.suanran.dreambox.presentation.util.toast
@@ -51,6 +52,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -60,6 +63,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.gestures.animateScrollBy
@@ -90,6 +94,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.suanran.dreambox.core.model.proxy.DelayTestMode
 import com.suanran.dreambox.core.model.proxy.Proxy
@@ -162,7 +167,11 @@ private val BocchiGreen = Color(0xFF66BB6A)
 // animateScrollToItem races across arbitrary distances at full speed, so locating a far-away
 // node reads as a blink. Cap the animated stretch at roughly one viewport: snap silently to
 // just outside it, then glide the remainder in with a fixed-duration decelerating tween.
-internal suspend fun LazyListState.animateLocateToItem(targetIndex: Int) {
+internal suspend fun LazyListState.animateLocateToItem(rawTargetIndex: Int) {
+    // HP-2：目标索引先钳到列表实际范围，搜索过滤后索引对不上时也不越界抛异常。
+    val totalItems = layoutInfo.totalItemsCount
+    if (totalItems <= 0) return
+    val targetIndex = rawTargetIndex.coerceIn(0, totalItems - 1)
     if (layoutInfo.visibleItemsInfo.isEmpty()) {
         scrollToItem(targetIndex)
         return
@@ -194,6 +203,47 @@ internal suspend fun LazyListState.animateLocateToItem(targetIndex: Int) {
     }
 }
 
+/**
+ * HP-1：消费 [ProxyViewModel.effect] 一次性提示。此前 showMessage/showError 只写
+ * uiState/effect 而无人收集，选节点/测速/绑定等成功与失败全部静默。
+ * 用系统 Toast 而非 context.toast（那是需手动关闭的模态弹窗队列，
+ * 每次切节点都弹会刷屏）；相同文案 1.5 秒内只报一次。
+ * 只在 RESUMED 时上屏：快捷设置抽屉（独立 Activity）盖在主界面上时
+ * 主界面已 PAUSED，不会与抽屉的收集重复报，退到后台的旧提示直接丢弃不补报。
+ */
+@Composable
+internal fun ProxyEffectToastHost(proxyViewModel: ProxyViewModel) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(proxyViewModel, lifecycleOwner) {
+        var lastText: String? = null
+        var lastAtMs = 0L
+        proxyViewModel.effect.collect { effect ->
+            if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                return@collect
+            }
+            val (text, duration) =
+                when (effect) {
+                    is ProxyViewModel.ProxyUiEffect.ShowMessage ->
+                        effect.message to Toast.LENGTH_SHORT
+                    is ProxyViewModel.ProxyUiEffect.ShowError ->
+                        effect.message to Toast.LENGTH_LONG
+                }
+            val nowMs = System.currentTimeMillis()
+            if (text.isNotBlank() && !(text == lastText && nowMs - lastAtMs < 1_500L)) {
+                Toast.makeText(context, text, duration).show()
+                lastText = text
+                lastAtMs = nowMs
+            }
+            // effect 已上屏，清掉 uiState 里的同名状态，避免日后有人收集 uiState 时重报旧提示。
+            when (effect) {
+                is ProxyViewModel.ProxyUiEffect.ShowMessage -> proxyViewModel.clearMessage()
+                is ProxyViewModel.ProxyUiEffect.ShowError -> proxyViewModel.clearError()
+            }
+        }
+    }
+}
+
 @Composable
 fun ProxyPager(
     mainInnerPadding: PaddingValues,
@@ -201,6 +251,7 @@ fun ProxyPager(
     isActive: Boolean,
 ) {
     val proxyViewModel = koinViewModel<ProxyViewModel>()
+    ProxyEffectToastHost(proxyViewModel)
     val proxyControl = koinInject<com.suanran.dreambox.runtime.api.contract.ProxyControlContract>()
     val networkSettings = koinInject<com.suanran.dreambox.core.contract.NetworkSettingsReader>()
     val isProxyRunning by proxyControl.isRunning.collectAsStateWithLifecycle()
@@ -231,8 +282,12 @@ fun ProxyPager(
     // 面板模式：ProxyDisplayMode.PANEL，纯展示切换；切回时恢复切入面板前的经典模式。
     val panelMode = displayMode == ProxyDisplayMode.PANEL
     var lastClassicModeName by rememberSaveable { mutableStateOf(ProxyDisplayMode.DOUBLE_DETAILED.name) }
+    val pagerContext = LocalContext.current
     val onTogglePanelMode: () -> Unit = {
-        if (panelMode) {
+        // HP-31：无节点组时面板切换是死入口，给明确反馈而不是静默改状态。
+        if (proxyGroups.isEmpty()) {
+            Toast.makeText(pagerContext, "暂无节点组，请先在配置页面加载配置文件", Toast.LENGTH_SHORT).show()
+        } else if (panelMode) {
             val restored = runCatching { ProxyDisplayMode.valueOf(lastClassicModeName) }
                 .getOrDefault(ProxyDisplayMode.DOUBLE_DETAILED)
             proxyViewModel.setDisplayMode(restored.normalized())
@@ -249,10 +304,13 @@ fun ProxyPager(
     }
     val speedHistory = remember { mutableStateListOf<TrafficData>() }
     LaunchedEffect(panelMode, isActive, isProxyRunning) {
-        if (!panelMode || !isActive || !isProxyRunning) {
+        // HP-31：切 Tab/切回列表只暂停采样不清历史，回来不用从零攒 24 秒；
+        // 只有停运行才清，避免旧速率冒充当前状态。暂停期间的间隔在图上会被压缩，属取舍。
+        if (!isProxyRunning) {
             speedHistory.clear()
             return@LaunchedEffect
         }
+        if (!panelMode || !isActive) return@LaunchedEffect
         while (true) {
             val sample = TrafficData.from(proxyControl.trafficNow.value)
             speedHistory.add(sample)
@@ -316,8 +374,10 @@ fun ProxyPager(
     }
     val statusBarContent: @Composable () -> Unit = {
         val nodeName = remember(primaryNode, proxyGroups) {
+            // HP-21：当前节点为空（自动组未选出）时如实显示未选择，不假报直连；
+            // 真选了 DIRECT 时 now 非空，照常显示。
             (primaryNode?.name ?: proxyGroups.firstOrNull()?.now.orEmpty()).trim()
-                .ifBlank { FlyTxt.Proxy.Mode.Direct }
+                .ifBlank { "未选择" }
         }
         ProxyStatusBar(
             isRunning = isProxyRunning,
@@ -329,43 +389,56 @@ fun ProxyPager(
     val nodeListState = rememberSaveable(selectedGroupName, saver = LazyListState.Saver) { LazyListState() }
     var nodeSearchQuery by rememberSaveable(selectedGroupName) { mutableStateOf("") }
     var nodeSearchVisible by rememberSaveable(selectedGroupName) { mutableStateOf(false) }
-    val requestSelectedGroupDelayTest = remember(coroutineScope, nodeListState, selectedGroupName, proxyViewModel) {
+    // HP-19：测速不再把列表拽回顶部（下拉刷新自身的指示器行为保留），阅读位置不被夺走。
+    val requestSelectedGroupDelayTest = remember(selectedGroupName, proxyViewModel) {
         {
             val groupName = selectedGroupName ?: return@remember
-            coroutineScope.launch {
-                if (nodeListState.isScrolledFromTop()) {
-                    nodeListState.scrollToItem(0)
-                }
-                proxyViewModel.testDelay(groupName)
-            }
+            proxyViewModel.testDelay(groupName)
         }
     }
-    val locateCurrentProxy = remember(coroutineScope, displayGroup, nodeListState, selectedGroupName, displayMode) {
+    val locateCurrentProxy = remember(
+        coroutineScope,
+        displayGroup,
+        nodeListState,
+        selectedGroupName,
+        nodeSearchQuery,
+        pagerContext,
+    ) {
         if (selectedGroupName == null) {
             null
         } else {
             displayGroup?.takeIf { group -> group.name == selectedGroupName }?.let { group ->
                 fun() {
+                    // HP-2：NodeListPage 恒以 nodeListRows 单列渲染（一行一节点），
+                    // 索引必须按实际渲染的过滤后列表算，不能按 displayMode 双列除 2，
+                    // 也不能用未过滤的 group.proxies（搜索时对不上、还可能越界）。
+                    val visibleProxies = group.filterNodes(nodeSearchQuery)
                     val proxyIndex =
-                        group.proxies.indexOfFirst { proxy -> proxy.name == group.now }
-                    if (proxyIndex < 0) return
-                    // 搜索栏固定在滚动列表外，列表无头部偏移。
-                    // 在双栏模式中，每行容纳 2 个代理，因此除以 2。
-                    val listItemIndex =
-                        if (displayMode.isSingleColumn) proxyIndex
-                        else proxyIndex / 2
+                        visibleProxies.indexOfFirst { proxy -> proxy.name == group.now }
+                    if (proxyIndex < 0) {
+                        val message = if (nodeSearchQuery.isNotBlank()) {
+                            "当前节点不在搜索结果中"
+                        } else {
+                            "当前组还没有选定节点"
+                        }
+                        Toast.makeText(pagerContext, message, Toast.LENGTH_SHORT).show()
+                        return
+                    }
                     coroutineScope.launch {
-                        nodeListState.animateLocateToItem(listItemIndex)
+                        nodeListState.animateLocateToItem(proxyIndex)
                     }
                 }
             }
         }
     }
-    BackHandler(enabled = nodeSearchVisible) {
+    // HP-3：代理页作为相邻页预加载常驻组合，非当前页时不能拦截系统返回。
+    BackHandler(enabled = isActive && nodeSearchVisible) {
         nodeSearchVisible = false
         nodeSearchQuery = ""
     }
-    BackHandler(enabled = selectedGroupName != null && !inSplitShell) { groupSelection.clearSelection() }
+    BackHandler(enabled = isActive && selectedGroupName != null && !inSplitShell) {
+        groupSelection.clearSelection()
+    }
     // Tablet: auto-select the first group so the right pane is never empty.
     LaunchedEffect(inSplitShell, proxyGroups, selectedGroupName) {
         if (!inSplitShell || proxyGroups.isEmpty()) return@LaunchedEffect
@@ -385,14 +458,21 @@ fun ProxyPager(
         if (inSplitShell || selectedGroupName != null) return@LaunchedEffect
         val leaf = singleLeafNodeName ?: return@LaunchedEffect
         if (autoEnteredLeaf == leaf) return@LaunchedEffect
-        val mainGroup = proxyGroups.firstOrNull { it.type in Proxy.Type.manuallySelectable }
+        val mainGroup = proxyGroups.firstOrNull { Proxy.Type.isManuallySelectableType(it.type) }
             ?: proxyGroups.firstOrNull() ?: return@LaunchedEffect
         autoEnteredLeaf = leaf
         groupSelection.selectGroup(mainGroup)
     }
 
     LaunchedEffect(isActive) { proxyViewModel.ensureCoreLoaded(isActive, source = "proxy_page") }
-    LaunchedEffect(isActive, inSplitShell) { if (!isActive && !inSplitShell) nodeSearchQuery = "" }
+    // HP-8：离开代理页时搜索词与搜索框一起收起，切回来两者一致，
+    // 不会出现空搜索框自动聚焦弹键盘（工具栏挂载即 requestFocus）。
+    LaunchedEffect(isActive, inSplitShell) {
+        if (!isActive && !inSplitShell) {
+            nodeSearchQuery = ""
+            nodeSearchVisible = false
+        }
+    }
 
     // 应用在长时间后台运行后返回前台时强制刷新，因为WhileSubscribed(5000)会停止上游收集，且同步循环可能已被限流或阻塞在旧互斥锁后面。
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -412,13 +492,37 @@ fun ProxyPager(
             PagerTopBar(
                 scrollBehavior = groupScrollBehavior,
                 onNavigateToProviders = if (inSplitShell) null else onNavigateToProviders,
-                onTestAllDelay = { proxyViewModel.testDelay() },
+                // HP-31：无节点组时测速/排序是死入口，点击给明确反馈。
+                onTestAllDelay = {
+                    if (proxyGroups.isEmpty()) {
+                        Toast.makeText(pagerContext, "暂无节点组，请先在配置页面加载配置文件", Toast.LENGTH_SHORT).show()
+                    } else {
+                        proxyViewModel.testDelay()
+                    }
+                },
                 locateCurrentProxy = if (inSplitShell) null else locateCurrentProxy,
                 showSortPopup = showSortPopup,
-                onShowSortPopupChange = { showSortPopup = it },
+                onShowSortPopupChange = { show ->
+                    if (show && proxyGroups.isEmpty()) {
+                        Toast.makeText(pagerContext, "暂无节点组，请先在配置页面加载配置文件", Toast.LENGTH_SHORT).show()
+                    } else {
+                        showSortPopup = show
+                    }
+                },
                 displayMode = displayMode,
                 panelMode = panelMode,
-                onTogglePanelMode = onTogglePanelMode,
+                onTogglePanelMode = {
+                    // HP-20：面板形态只体现在策略组列表；节点页点击照常切换，
+                    // 但要告诉用户去哪看，否则除图标变色外毫无变化像坏了。
+                    if (!inSplitShell && selectedGroupName != null && proxyGroups.isNotEmpty()) {
+                        Toast.makeText(
+                            pagerContext,
+                            if (panelMode) "已切回列表样式，返回策略组列表查看" else "面板已开启，返回策略组列表查看",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    onTogglePanelMode()
+                },
                 sortMode = sortMode,
                 onDisplayModeSelected = proxyViewModel::setDisplayMode,
                 onSortSelected = proxyViewModel::setSortMode,
@@ -428,6 +532,8 @@ fun ProxyPager(
                 singleGroup = proxyGroups.size == 1,
                 onBackToGroups = groupSelection.clearSelection,
                 searchVisible = nodeSearchVisible,
+                // HP-8：搜索框滚动收起后过滤仍生效，顶栏图标保持激活态让用户看得见、点得回。
+                searchActive = nodeSearchQuery.isNotBlank(),
                 // 搜索只挂在节点列表页：组列表/双栏左栏不放搜索入口。
                 onSearchToggle = if (inSplitShell || selectedGroupName == null) {
                     null
@@ -484,11 +590,22 @@ fun ProxyPager(
             if (inSplitShell) {
                 // Tablet: only show group list; node detail is in the right pane.
                 if (proxyGroups.isEmpty()) {
-                    CenteredText(
-                        firstLine = FlyTxt.Proxy.Empty.NoNodes,
-                        secondLine = FlyTxt.Proxy.Empty.Hint,
-                        showEmptyResourceIllustration = true,
-                    )
+                    // HP-31：空组时保留含连接开关的状态条，不让用户去首页找开关。
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = it.calculateTopPadding()),
+                    ) {
+                        Box(modifier = Modifier.padding(horizontal = UiDp.dp12, vertical = UiDp.dp8)) {
+                            statusBarContent()
+                        }
+                        CenteredText(
+                            firstLine = FlyTxt.Proxy.Empty.NoNodes,
+                            secondLine = FlyTxt.Proxy.Empty.Hint,
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            showEmptyResourceIllustration = true,
+                        )
+                    }
                 } else {
                     ProxyContent(
                         proxyGroups = proxyGroups,
@@ -539,11 +656,22 @@ fun ProxyPager(
                 ) { targetGroupName ->
                     if (targetGroupName == null) {
                         if (proxyGroups.isEmpty()) {
-                            CenteredText(
-                                firstLine = FlyTxt.Proxy.Empty.NoNodes,
-                                secondLine = FlyTxt.Proxy.Empty.Hint,
-                                showEmptyResourceIllustration = true,
-                            )
+                            // HP-31：空组时保留含连接开关的状态条，不让用户去首页找开关。
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(top = it.calculateTopPadding()),
+                            ) {
+                                Box(modifier = Modifier.padding(horizontal = UiDp.dp12, vertical = UiDp.dp8)) {
+                                    statusBarContent()
+                                }
+                                CenteredText(
+                                    firstLine = FlyTxt.Proxy.Empty.NoNodes,
+                                    secondLine = FlyTxt.Proxy.Empty.Hint,
+                                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                                    showEmptyResourceIllustration = true,
+                                )
+                            }
                         } else {
                             ProxyContent(
                                 proxyGroups = proxyGroups,
@@ -611,6 +739,9 @@ fun ProxyPager(
                             onSetBindingEnabled = proxyViewModel::setBindingEnabled,
                             onConfirmBindingEnvironment =
                                 proxyViewModel::confirmBindingEnvironment,
+                            onRegenerateBindingBaseline =
+                                proxyViewModel::regenerateBindingBaseline,
+                            onRebindChainGroup = proxyViewModel::rebindChainGroup,
                             bindingBypassWarning = proxyViewModel::bindingBypassWarning,
                             appBindingForceStopOnTrip = appBindingForceStopOnTrip,
                             onSetAppBindingForceStopOnTrip =
@@ -745,6 +876,7 @@ private fun PagerTopBar(
     onBackToGroups: () -> Unit,
     onTitleScrollTop: () -> Unit,
     searchVisible: Boolean = false,
+    searchActive: Boolean = false,
     onSearchToggle: (() -> Unit)? = null,
 ) {
     ProxyTopBar(
@@ -775,6 +907,7 @@ private fun PagerTopBar(
         delayTestMode = delayTestMode,
         onDelayTestModeSelected = onDelayTestModeSelected,
         searchVisible = searchVisible,
+        searchActive = searchActive,
         onSearchToggle = onSearchToggle,
     )
 }
@@ -804,6 +937,8 @@ internal fun ProxyTopBar(
     delayTestMode: DelayTestMode = DelayTestMode.PANEL,
     onDelayTestModeSelected: (DelayTestMode) -> Unit = {},
     searchVisible: Boolean = false,
+    /** HP-8：搜索词非空（过滤生效中），搜索框收起后图标仍保持激活态。 */
+    searchActive: Boolean = false,
     onSearchToggle: (() -> Unit)? = null,
 ) {
     val titleContent: (@Composable () -> Unit)? = if (onTitleRootClick == null) {
@@ -857,6 +992,13 @@ internal fun ProxyTopBar(
                         Icon(
                             imageVector = FlyCat.Search,
                             contentDescription = FlyTxt.Component.Editor.Action.Search,
+                            // HP-8：过滤生效中（含搜索框已滚动收起）图标变主色，
+                            // 用户能看出列表被过滤，点它可回到搜索框清除。
+                            tint = if (searchVisible || searchActive) {
+                                MiuixTheme.colorScheme.primary
+                            } else {
+                                MiuixTheme.colorScheme.onSurface
+                            },
                         )
                     }
                 }
@@ -885,7 +1027,8 @@ internal fun ProxyTopBar(
     )
 }
 
-private fun ProxyGroupInfo.filterNodes(query: String): List<Proxy> {
+/** 节点搜索过滤口径，定位当前节点（HP-2）与列表渲染共用同一份，避免索引脱节。 */
+internal fun ProxyGroupInfo.filterNodes(query: String): List<Proxy> {
     val normalizedQuery = query.trim()
     if (normalizedQuery.isEmpty()) return proxies
     return proxies.filter { proxy ->
@@ -943,6 +1086,8 @@ internal fun NodeListPage(
     onUnbindApp: (String) -> Unit = {},
     onSetBindingEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onConfirmBindingEnvironment: (String) -> Unit = {},
+    onRegenerateBindingBaseline: (String) -> Unit = {},
+    onRebindChainGroup: (String) -> Unit = {},
     bindingBypassWarning: (String) -> String? = { null },
     appBindingForceStopOnTrip: Boolean = false,
     onSetAppBindingForceStopOnTrip: (Boolean) -> Unit = {},
@@ -967,17 +1112,32 @@ internal fun NodeListPage(
     val spacing = LocalSpacing.current
     val isTesting = testingGroupNames.contains(group.name)
     val listItemKeys = remember(group.proxies) { group.proxies.map { it.name } }
-    // 延迟历史落盘：每次测速结果变化时记一笔（供节点行走势线用）。
+    // HP-13 延迟历史落盘：首次见到某节点只建基线不落盘（存量延迟不是新测速，
+    // 进组/重启后进组不再把旧值当新采样点写进历史）；之后真正变化的新结果才记。
+    // 变化先入队，静默 800ms 后批量落盘，避免测速期间逐节点同步全量写盘+逐个触发重组。
+    // 代价：入队后 800ms 内离开页面，最后一批可能没落盘（走势少一个点，可接受）。
     val delayRecordContext = LocalContext.current
     val lastRecordedDelays = remember { mutableStateMapOf<String, Int>() }
+    val pendingDelayRecords = remember { mutableStateListOf<Pair<String, Int>>() }
     LaunchedEffect(group.proxies) {
         group.proxies.forEach { proxy ->
             val d = proxy.delay ?: 0
-            if (d > 0 && lastRecordedDelays[proxy.name] != d) {
+            val baseline = lastRecordedDelays[proxy.name]
+            if (baseline == null) {
                 lastRecordedDelays[proxy.name] = d
-                DelayHistory.record(delayRecordContext, proxy.name, d)
+            } else if (d > 0 && baseline != d) {
+                lastRecordedDelays[proxy.name] = d
+                pendingDelayRecords.add(proxy.name to d)
             }
         }
+    }
+    LaunchedEffect(pendingDelayRecords.size) {
+        if (pendingDelayRecords.isEmpty()) return@LaunchedEffect
+        delay(800L)
+        val batch = pendingDelayRecords.toList()
+        pendingDelayRecords.clear()
+        // HP-13：整批一次写盘（recordAll），不再逐节点全量序列化+逐个 version++。
+        DelayHistory.recordAll(delayRecordContext, batch)
     }
     var detailProxy by remember { mutableStateOf<Proxy?>(null) }
     var pendingDeleteProxy by remember { mutableStateOf<Proxy?>(null) }
@@ -1006,9 +1166,9 @@ internal fun NodeListPage(
         }
     }
     fun performNodePrimaryAction(proxyName: String) {
-        if (group.type == Proxy.Type.Selector) {
+        if (Proxy.Type.canonicalGroupType(group.type) == Proxy.Type.Selector) {
             onSelectProxy(group.name, proxyName)
-        } else if (group.type == Proxy.Type.URLTest || group.type == Proxy.Type.Fallback) {
+        } else if (Proxy.Type.canonicalGroupType(group.type) in setOf(Proxy.Type.URLTest, Proxy.Type.Fallback)) {
             val target = if (proxyName == group.fixed) "" else proxyName
             onForceSelectProxy(group.name, target)
         } else {
@@ -1034,11 +1194,8 @@ internal fun NodeListPage(
         scrollToTopOnEnabled = true,
     )
 
-    LaunchedEffect(isTesting) {
-        if (isTesting && listState.isScrolledFromTop()) {
-            listState.animateScrollToItem(0)
-        }
-    }
+    // HP-19：isTesting 变 true 不再 animateScrollToItem(0) 拽回顶部
+    // （顶栏测全部/别处触发整组测速时同样不夺走阅读位置）。
 
     Column(
         modifier = Modifier
@@ -1064,11 +1221,12 @@ internal fun NodeListPage(
                 ),
             )
         }
+        // HP-17：以下三行 padding 在 clickable 内，整行（含上下留白）都是热区。
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = UiDp.dp12, vertical = UiDp.dp6)
-                .clickable { bindingsSheetVisible = true },
+                .clickable { bindingsSheetVisible = true }
+                .padding(horizontal = UiDp.dp12, vertical = UiDp.dp10),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -1086,8 +1244,8 @@ internal fun NodeListPage(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = UiDp.dp12, vertical = UiDp.dp6)
-                .clickable { chainGroupsSheetVisible = true },
+                .clickable { chainGroupsSheetVisible = true }
+                .padding(horizontal = UiDp.dp12, vertical = UiDp.dp10),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -1106,8 +1264,8 @@ internal fun NodeListPage(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = UiDp.dp12, vertical = UiDp.dp6)
-                    .clickable { hiddenSheetVisible = true },
+                    .clickable { hiddenSheetVisible = true }
+                    .padding(horizontal = UiDp.dp12, vertical = UiDp.dp10),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -1144,6 +1302,38 @@ internal fun NodeListPage(
                         bottom = mainInnerPadding.calculateBottomPadding() + spacing.space12,
                     ),
             ) {
+                if (visibleProxies.isEmpty()) {
+                    // HP-8：过滤无结果/组内无节点时给空态与清除入口，
+                    // 不再只剩管理行 + 整页空白像加载失败。
+                    item(key = "node_list_empty", contentType = "NodeListEmpty") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = UiDp.dp48, bottom = UiDp.dp24),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = if (searchQuery.isNotBlank()) {
+                                    "没有匹配「${searchQuery.trim()}」的节点"
+                                } else {
+                                    "该组暂无节点"
+                                },
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                            if (searchQuery.isNotBlank()) {
+                                top.yukonga.miuix.kmp.basic.TextButton(
+                                    text = "清除搜索",
+                                    onClick = {
+                                        onSearchQueryChange("")
+                                        onSearchVisibleChange(false)
+                                    },
+                                    modifier = Modifier.padding(top = UiDp.dp8),
+                                )
+                            }
+                        }
+                    }
+                }
                 nodeListRows(
                     proxies = visibleProxies,
                     selectedProxyName = group.now,
@@ -1163,7 +1353,11 @@ internal fun NodeListPage(
         }
     }
     NodeDetailSheet(
-        proxy = detailProxy,
+        // HP-9：按 name 从新鲜 group 取最新 Proxy，抽屉内单独测速后大字延迟随之刷新；
+        // 节点已不在组里时回退打开时快照，避免刷新瞬间抽屉消失。
+        proxy = detailProxy?.let { opened ->
+            group.proxies.firstOrNull { it.name == opened.name } ?: opened
+        },
         group = group,
         onDismiss = { detailProxy = null },
         onPrimaryAction = { name -> performNodePrimaryAction(name) },
@@ -1216,6 +1410,7 @@ internal fun NodeListPage(
         onCreate = onCreateChainGroup,
         onDelete = onDeleteChainGroup,
         onSetEnabled = onSetChainGroupEnabled,
+        onRebind = onRebindChainGroup,
         selfChecks = chainSelfChecks,
         onSelfCheck = onChainSelfCheck,
     )
@@ -1232,6 +1427,7 @@ internal fun NodeListPage(
         onUnbindApp = onUnbindApp,
         onSetBindingEnabled = onSetBindingEnabled,
         onConfirmEnvironment = onConfirmBindingEnvironment,
+        onRegenerateBaseline = onRegenerateBindingBaseline,
         forceStopOnTrip = appBindingForceStopOnTrip,
         onSetForceStopOnTrip = onSetAppBindingForceStopOnTrip,
         freezeOnTrip = appBindingFreezeOnTrip,
@@ -1279,7 +1475,8 @@ private fun ProxyStatusBar(
 ) {
     val shape = RoundedCornerShape(AppTheme.radii.radius12)
     // 深色跟随主题卡面（旧版恒白卡配主题浅字，深色下状态文案看不清，1.77 改）
-    val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+    // HP-32：与首页/组卡统一按 background 判定深色，自定义主题下两页明暗一致。
+    val dark = MiuixTheme.colorScheme.background.luminance() < 0.5f
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -1413,6 +1610,15 @@ private fun NodeDetailSheet(
         Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space8),
         ) {
+            // HP-29：抽屉标题长名会被截断且无查看全文途径；长名时在内容区完整换行展示一遍。
+            if (proxy.name.length > 16) {
+                Text(
+                    text = proxy.name,
+                    style = MiuixTheme.textStyles.title4,
+                    color = MiuixTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(bottom = spacing.space8),
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 com.suanran.dreambox.feature.proxy.presentation.util.NodeFlagBadge(
                     nodeName = proxy.name,
@@ -1425,20 +1631,17 @@ private fun NodeDetailSheet(
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.primary,
                     )
+                    // HP-29：副标题允许换行看全文，不再单行省略截断。
                     Text(
                         text = "所属策略组：${group.name}",
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                     if (proxy.subtitle.isNotBlank()) {
                         Text(
                             text = proxy.subtitle,
                             style = MiuixTheme.textStyles.footnote1,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1484,12 +1687,12 @@ private fun NodeDetailSheet(
                 horizontalArrangement = Arrangement.spacedBy(spacing.space10),
             ) {
                 val primaryLabel = when {
-                    group.type == Proxy.Type.Selector -> if (proxy.name == group.now) "当前已选" else "选择此节点"
-                    group.type == Proxy.Type.URLTest || group.type == Proxy.Type.Fallback ->
+                    Proxy.Type.canonicalGroupType(group.type) == Proxy.Type.Selector -> if (proxy.name == group.now) "当前已选" else "选择此节点"
+                    Proxy.Type.canonicalGroupType(group.type) in setOf(Proxy.Type.URLTest, Proxy.Type.Fallback) ->
                         if (proxy.name == group.fixed) "取消固定" else "固定到此节点"
                     else -> "测速整组"
                 }
-                val primaryEnabled = !(group.type == Proxy.Type.Selector && proxy.name == group.now)
+                val primaryEnabled = !(Proxy.Type.canonicalGroupType(group.type) == Proxy.Type.Selector && proxy.name == group.now)
                 top.yukonga.miuix.kmp.basic.Button(
                     onClick = { onPrimaryAction(proxy.name) },
                     enabled = primaryEnabled,
@@ -1595,8 +1798,13 @@ private fun HiddenNodesSheet(
         title = "已隐藏节点",
         onDismissRequest = onDismiss,
     ) {
+        // HP-16：已隐藏节点多时抽屉内容可滚动，靠后的节点也够得着恢复按钮。
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = spacing.space16, vertical = spacing.space8),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 420.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = spacing.space16, vertical = spacing.space8),
         ) {
             if (hiddenNodes.isEmpty()) {
                 Text(
@@ -1611,12 +1819,11 @@ private fun HiddenNodesSheet(
                     modifier = Modifier.fillMaxWidth().padding(vertical = spacing.space6),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    // HP-29：隐藏节点名允许换行看全文（抽屉已可滚动）。
                     Text(
                         text = name,
                         style = MiuixTheme.textStyles.body2,
                         color = MiuixTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     top.yukonga.miuix.kmp.basic.TextButton(
