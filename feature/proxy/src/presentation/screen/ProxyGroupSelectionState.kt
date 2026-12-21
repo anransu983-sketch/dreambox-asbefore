@@ -82,7 +82,7 @@ fun rememberProxyGroupSelectionState(
         // HP-10：快照只在与当前选中组同名时才可回退展示，
         // 避免切组/配置切换后把上一个组的快照顶到新组名下。
         selectedGroup ?: selectedGroupSnapshotState.value.takeIf {
-            retainLastKnownGroup && it.name == selectedGroupName
+            retainLastKnownGroup && it?.name == selectedGroupName
         }
     }
 
