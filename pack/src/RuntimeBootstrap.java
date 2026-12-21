@@ -3,52 +3,45 @@ package dev.flycat.loader;
 import android.content.pm.ApplicationInfo;
 
 final class RuntimeBootstrap {
-    private static final int BOUND_APPLICATION_PRESENT = 1;
-    private static final int BOUND_APPLICATION_ABSENT = 2;
-    private static final int BOUND_APPLICATION_ASSUMED = 3;
-    /** "0 表示尚未解决；否则为 {@code BOUND_APPLICATION_*} 状态之一。" */
-    private static volatile int boundApplicationState;
+    /** 只缓存「确认是应用进程」这一结论，见 {@link #hasBoundApplication()}。 */
+    private static volatile boolean boundApplicationConfirmed;
 
     private RuntimeBootstrap() {}
 
     /**
-     ```
-     * 此进程是否为应用进程，即{@code ActivityThread} {@code mBoundApplication}是否已设置。
-     * 仅为其他应用托管类的进程（Shizuku 使用{@code ActivityThread.systemMain()}启动其UserService）没有该设置，且不能在此处安装载荷。
+     * 此进程是否为应用进程，即 {@code ActivityThread} 的
+     * {@code mBoundApplication} 是否已设置。仅为其他应用托管类的进程
+     * （Shizuku 使用 {@code ActivityThread.systemMain()} 启动其 UserService）
+     * 没有该设置，且不能在此处安装载荷。
      *
-     * <p>每个进程解析一次。无法读取的状态将保持应用假设，因此反射失败永远不会禁用载荷安装。
-     ```
+     * <p>C-26 fail-closed：反射失败或状态读不到时不假设为应用进程，直接
+     * 返回 {@code false} 不装载荷（root 进程另有 uid==0 的显式入口）。
+     * 只缓存确认结果：absent/未知不缓存，避免在 bind 完成前的一次早期
+     * 调用把应用进程永久误判为非应用进程；后续调用会重新判定。
      */
     static boolean hasBoundApplication() {
-        int resolved = boundApplicationState;
-        if (resolved == 0) {
-            resolved = classifyBoundApplication();
-            if (resolved == 0) {
-                // 反射报告为"未知"；回退到应用假定。
-                resolved = BOUND_APPLICATION_ASSUMED;
-            }
-            boundApplicationState = resolved;
+        if (boundApplicationConfirmed) {
+            return true;
         }
-        // 只有显式的"absent"才会禁用负载安装。
-        return resolved != BOUND_APPLICATION_ABSENT;
+        if (classifyBoundApplication()) {
+            boundApplicationConfirmed = true;
+            return true;
+        }
+        return false;
     }
 
-    /**
-     * @return {@link #BOUND_APPLICATION_PRESENT} 或 {@link #BOUND_APPLICATION_ABSENT}，或者 {@code 0} 当状态无法被读取时。
-     */
-    private static int classifyBoundApplication() {
+    /** @return 仅当明确读到 {@code mBoundApplication} 非空时为 {@code true}。 */
+    private static boolean classifyBoundApplication() {
         try {
             ReflectionAccess.exemptHiddenApis();
             Class<?> activityThread = Class.forName("android.app.ActivityThread");
             Object thread = ReflectionAccess.invokeStatic(activityThread, "currentActivityThread", new Class<?>[0]);
             if (thread == null) {
-                return 0;
+                return false;
             }
-            return ReflectionAccess.get(thread, "mBoundApplication") != null
-                    ? BOUND_APPLICATION_PRESENT
-                    : BOUND_APPLICATION_ABSENT;
+            return ReflectionAccess.get(thread, "mBoundApplication") != null;
         } catch (Throwable error) {
-            return 0;
+            return false;
         }
     }
 

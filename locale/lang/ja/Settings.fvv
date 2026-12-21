@@ -30,6 +30,98 @@ Settings = {
         AboutSummary = "バージョンとライセンス"
     }
 
+    MoreSection = {
+        AllHidden = "設定項目がすべて非表示です"
+        RestoreEntry = "項目を復元"
+        ToolsEntriesNote = "オフにしたモジュールは「その他」ページから非表示になります。オーバーライド、Meta機能、ラボはツールページにあり、ここのスイッチでは制御されません。"
+    }
+
+    AppBindingCorrupt = {
+        Title = "アプリ隔離の紐付けデータが破損しています"
+        Summary = "紐付けファイルを読み取れないため、隔離は安全な状態になっています。元のファイルはバックアップ済みです。確認後、破損ファイルを破棄して紐付けを空に戻せます。"
+        Action = "破損した紐付けを処理"
+        ConfirmTitle = "破損した紐付けファイルを破棄しますか？"
+        ConfirmMessage = "元のファイルは先にバックアップされ、その後紐付けは空に戻ります。アプリの再紐付けが必要です。この操作は元に戻せません。"
+        Discarded = "破損ファイルを破棄し、紐付けを空に戻しました"
+        DiscardFailed = "処理に失敗しました。破損ファイルは削除されていません"
+    }
+
+    OverrideMetadataCorrupt = {
+        Title = "オーバーライドのメタデータが破損しています"
+        Summary = "overrides/metadata.yaml を読み取れませんでした（元のファイルは metadata.yaml.corrupt.bak にバックアップ済み）。オーバーライドの紐付けが効かない可能性があり、上書き防止のため編集は拒否されます。正常なバックアップを復元するかファイルを修復して再確認してください。"
+        Action = "オーバーライドを開く"
+        Recheck = "再確認"
+        StillCorrupt = "まだ破損しています：正常なバックアップを復元するか metadata.yaml を修復して再確認してください"
+        Recovered = "オーバーライドのメタデータは修復されたようです"
+        Rebuild = "インデックスを再構築"
+        RebuildConfirmTitle = "オーバーライドのインデックスを再構築しますか？"
+        RebuildConfirmMessage = "破損ファイルは先にバックアップされ、ディスク上のオーバーライドファイルからインデックスが再構築されます。プロファイルの紐付けは可能な限り破損ファイルから救済されます。救済できない場合は消去され、再び紐付けが必要です。"
+    }
+
+    NodeFilterCorrupt = {
+        Title = "非表示/削除済みノードのデータが破損しています"
+        Summary = "プロファイルのノード表示ファイルを読めませんでした。非表示/削除済みノードが復活しないよう、対処するまでプロキシは設定のコンパイルを拒否します。元のファイルはバックアップ済みです。破棄すると非表示/削除済みノードは空にリセットされ、再び表示されます。"
+        Action = "破損したノードフィルターを処理"
+        ConfirmTitle = "破損したノードフィルターファイルを破棄しますか？"
+        ConfirmMessage = "元のファイルは先にバックアップされ、非表示/削除済みノードは空にリセットされてプロキシ一覧に再び表示されます。この操作は取り消せません。"
+        Discarded = "破損ファイルを破棄しました。非表示/削除済みノードは空になりました"
+        DiscardFailed = "処理に失敗しました。破損ファイルは削除されていません"
+    }
+
+    ChainGroupCorrupt = {
+        Title = "チェーングループのデータが破損しています"
+        Summary = "チェーングループファイルを読めないため、チェーングループは使えず、プロキシが起動を拒否する場合があります。元のファイルはバックアップ済みです。破棄するとチェーングループは空にリセットされ、作り直しが必要です。"
+        Action = "破損したチェーングループを処理"
+        ConfirmTitle = "破損したチェーングループファイルを破棄しますか？"
+        ConfirmMessage = "元のファイルは先にバックアップされ、チェーングループは空にリセットされます。作り直しが必要です。この操作は取り消せません。"
+        Discarded = "破損ファイルを破棄しました。チェーングループは空になりました"
+        DiscardFailed = "処理に失敗しました。破損ファイルは削除されていません"
+    }
+
+    ToolsPage = {
+        SectionOutbound = "アウトバウンドとルール"
+        SectionModules = "モジュール"
+        SectionDiagnostics = "診断"
+        SearchHint = "ツールや診断機能を検索"
+        NoResults = "「%s」に一致するツールがありません"
+        Override = "上書き"
+        OverrideSummary = "設定内のルール、プロキシグループ、DNS などを二次編集"
+        Providers = "Providers"
+        ProvidersSummary = "ルールセット / ノード Provider のソースと更新状態"
+        TempRules = "一時ルール"
+        TempRulesSummary = "ドメイン/IP/アプリを一時的に直結・プロキシ・拒否。期限切れで自動失効、再起動で消去"
+        Modules = "モジュール"
+        ModulesSummary = "上書きモジュールの有効化と順序"
+        MetaFeatures = "Meta 機能"
+        MetaFeaturesSummary = "mihomo コアの実験的/拡張機能スイッチ"
+        FeaturePacks = "機能パック"
+        FeaturePacksSummary = "ワンタップノードなどバンドル機能の管理入口"
+        Lab = "ラボ"
+        LabSummary = "プラグイン · モジュール · キー"
+        DynamicResources = "動的リソース管理"
+        DynamicResourcesSummary = "ルールセット、GeoIP/GeoSite、モジュールの更新時刻、サイズ、手動更新とロールバック"
+        NetDiagnostics = "ネットワーク診断"
+        NetDiagnosticsSummary = "DNS、TCP、TLS、初回バイト、出口 IP と ASN、IPv6、STUN と NAT タイプ、ルール命中をワンタップ実行"
+        DnsTools = "DNS ツール"
+        DnsToolsSummary = "実際の名前解決、上流、Fake-IP マッピングを確認。DNS/Fake-IP キャッシュをワンタップ消去"
+        RouteTable = "ルートテーブル"
+        RouteTableSummary = "TUN が実際に配布した IPv4/IPv6 ルートと DNS ハイジャック状態を確認"
+        Iperf = "スループット測定"
+        IperfSummary = "現在の出口/DIRECT/指定ノードで複数並行測定、秒ごとの速度、時間とデータ量で上限"
+        TrafficRanking = "トラフィックランキング"
+        TrafficRankingSummary = "本日の出口別・ドメイン別トップ10、コンパクト表示"
+        EventTimeline = "イベントタイムライン"
+        EventTimelineSummary = "起動/停止、ノード・設定切替、隔離トリップ、ネットワーク切替を時系列に記録"
+        KeyVault = "キーボルト + 指紋ロック"
+        KeyVaultSummary = "購読トークン、SSH キー、ノード資格情報を集中保管。入室時に指紋確認"
+        CloudNotify = "クラウド通知"
+        CloudNotifySummary = "ノード障害、隔離トリップ、購読期限を TG ボットや Webhook に通知"
+        ConfigVersions = "設定バージョン履歴"
+        ConfigVersionsSummary = "設定保存ごとにバージョンを保持。diff 表示とロールバック可能"
+        FloatWindow = "リアルタイムオーバーレイ"
+        FloatWindowSummary = "下り/上り/リクエスト数を全アプリ上に表示、毎秒更新、ドラッグ可能、長押しで収納"
+    }
+
     Error = {
         WebviewFailed = "WebView を開けません: %s"
     }

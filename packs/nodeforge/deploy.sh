@@ -29,7 +29,7 @@ SUB_PATH="/sub/"
 SNI="www.microsoft.com"
 NODE_PORT="${NF_NODE_PORT:-443}"
 SSH_PORT="${NF_SSH_PORT:-22}"
-SUB_ID="${NF_SUB_ID:-node1}"
+SUB_ID="${NF_SUB_ID:-}"
 PUBLIC_HOST="${NF_PUBLIC_HOST:-}"
 QUOTA_GB="${NF_QUOTA_GB:-}"
 EXPIRE_DATE="${NF_EXPIRE_DATE:-}"
@@ -44,6 +44,12 @@ if [ -n "$NODE_NAME" ]; then INBOUND_TAG="$NODE_NAME"; else INBOUND_TAG="nf-vles
 
 PROTOCOLS="${NF_PROTOCOLS:-reality}"
 has_proto() { case ",$PROTOCOLS," in *",$1,"*) return 0 ;; *) return 1 ;; esac }
+# 端口先做纯数字校验再进算术展开（C-31：防数组下标式算术求值注入，
+# 手动以污染环境变量跑脚本时也成立）。
+case "$NODE_PORT" in ''|*[!0-9]*) echo "NF_ERROR: 节点端口必须是纯数字" >&2; exit 1;; esac
+case "$SSH_PORT" in ''|*[!0-9]*) echo "NF_ERROR: SSH 端口必须是纯数字" >&2; exit 1;; esac
+[ "${#NODE_PORT}" -le 5 ] && [ "${#SSH_PORT}" -le 5 ] \
+    || { echo "NF_ERROR: 端口位数不合法" >&2; exit 1; }
 HY2_PORT=$((NODE_PORT + 1))
 TUIC_PORT=$((NODE_PORT + 2))
 SS_PORT=$((NODE_PORT + 3))
@@ -62,7 +68,35 @@ fail() { echo "NF_ERROR: $*" >&2; exit 1; }
 
 [ "$(id -u)" = "0" ] || fail "需要 root 执行"
 [ -n "$ADMIN_USER" ] && [ -n "$ADMIN_PASS" ] || fail "缺少管理员用户名或密码"
+# 订阅 ID 即订阅凭据（C-08）：空/默认 node1/太短一律换 128 位随机令牌，
+# 实际值随 NF_RESULT.subId 回传页面；生成失败宁可报错也不用可预测 ID。
+if [ -z "$SUB_ID" ] || [ "$SUB_ID" = "node1" ] || [ "${#SUB_ID}" -lt 12 ]; then
+    SUB_ID="nf$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+fi
 case "$SUB_ID" in *[!A-Za-z0-9_-]*) fail "订阅 ID 只能用字母数字与 -_";; esac
+[ "${#SUB_ID}" -ge 12 ] && [ "${#SUB_ID}" -le 64 ] || fail "订阅 ID 长度不合法（12-64）"
+# 面板部署窗口防护（C-08）：装机前先给面板端口加非回环 DROP，面板在
+# 绑回 127.0.0.1 之前也不公网裸奔；规则保留（管理走 SSH 隧道=回环）。
+# 云厂商安全组不在本机控制内，仍建议用户不要放行面板端口。
+block_panel_port() {
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -C INPUT -p tcp --dport "$PANEL_PORT" ! -i lo -j DROP 2>/dev/null || \
+            iptables -I INPUT -p tcp --dport "$PANEL_PORT" ! -i lo -j DROP 2>/dev/null || true
+    fi
+    if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -C INPUT -p tcp --dport "$PANEL_PORT" ! -i lo -j DROP 2>/dev/null || \
+            ip6tables -I INPUT -p tcp --dport "$PANEL_PORT" ! -i lo -j DROP 2>/dev/null || true
+    fi
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'status: active'; then
+        ufw deny "$PANEL_PORT"/tcp >/dev/null 2>&1 || true
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source not address=127.0.0.0/8 port port=$PANEL_PORT protocol=tcp drop" >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-rich-rule="rule family=ipv6 source not address=::1/128 port port=$PANEL_PORT protocol=tcp drop" >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+}
+block_panel_port
 
 # ── 0. 基础工具（curl / openssl / python3 / uuidgen） ──────
 need_pkgs=""
@@ -93,25 +127,34 @@ gen_uuid() {
 }
 
 # ── 1. 安装 s-ui（已装则跳过装机，只校准设置） ────────────
+# 本轮随机工作目录（C-14）：下载/表单/cookie 都放这里，不用可预测 /tmp 路径；
+# 退出时校验路径形态后才 rm -rf。
+NF_WORK="$(mktemp -d)" || fail "创建临时目录失败"
+chmod 700 "$NF_WORK"
+trap 'case "$NF_WORK" in /tmp/tmp.*) [ ! -L "$NF_WORK" ] && rm -rf "$NF_WORK" ;; esac' EXIT
+
 if [ -x /usr/local/s-ui/sui ]; then
     log "检测到已安装 s-ui，跳过装机（将按新给的管理员账号校准）"
 else
     log "下载 s-ui $SUI_VER 安装脚本"
-    curl -fLs --max-time 120 -o /tmp/nf-sui-install.sh \
+    # 固定版本 tag（C-12）：下载失败直接报错，不回退 latest/main。
+    # 上游未提供可离线核实的 sha256，哈希未钉（见报告），靠 HTTPS+固定 tag。
+    curl -fLs --proto '=https' --tlsv1.2 --max-time 120 --max-filesize 1048576 \
+        -o "$NF_WORK/sui-install.sh" \
         "https://raw.githubusercontent.com/alireza0/s-ui/$SUI_VER/install.sh" \
         || fail "安装脚本下载失败（机器需能访问 GitHub）"
-    bash -n /tmp/nf-sui-install.sh || fail "安装脚本语法校验失败"
+    bash -n "$NF_WORK/sui-install.sh" || fail "安装脚本语法校验失败"
     log "安装 s-ui（向导全自动应答）"
     # 提问顺序（v1.6.7 config_after_install 源码核实）：
     # 确认 / 面板端口 / 面板路径 / 订阅端口 / 订阅路径 / 改账号确认 / 用户名 / 密码
+    # 密码走 stdin，不进 argv（C-17）。
     printf '%s\n' 'y' "$PANEL_PORT" "$PANEL_PATH" "$SUB_PORT" "$SUB_PATH" 'y' "$ADMIN_USER" "$ADMIN_PASS" \
-        | bash /tmp/nf-sui-install.sh "$SUI_VER" || fail "s-ui 安装失败"
-    rm -f /tmp/nf-sui-install.sh
+        | bash "$NF_WORK/sui-install.sh" "$SUI_VER" || fail "s-ui 安装失败"
+    rm -f "$NF_WORK/sui-install.sh"
 fi
-# 双保险：CLI 直接写库（与向导等价，装后/已装都跑一遍）
+# CLI 校准端口/路径（无秘密）；管理员账号先试登录、登不上才用 CLI 重置
+# （sui admin 的 -password 在 argv 里，C-17：能不走就不走）。
 /usr/local/s-ui/sui setting -port "$PANEL_PORT" -path "$PANEL_PATH" -subPort "$SUB_PORT" -subPath "$SUB_PATH" >/dev/null 2>&1
-/usr/local/s-ui/sui admin -username "$ADMIN_USER" -password "$ADMIN_PASS" >/dev/null 2>&1 \
-    || fail "设置管理员失败"
 systemctl enable s-ui --now >/dev/null 2>&1 || true
 
 log "等待面板就绪"
@@ -123,15 +166,42 @@ done
 [ "$ok" = "1" ] || fail "面板 30 秒内未就绪"
 
 API="http://127.0.0.1:${PANEL_PORT}${PANEL_PATH}api"
-CJ="$(mktemp)"
-trap 'rm -f "$CJ"' EXIT
+CJ="$NF_WORK/cookies.txt"
 HDR='X-Requested-With: XMLHttpRequest'
 
 api_post_ok() {
-    # $1=action 其余为 curl 参数；回包 success 不为 true 即失败并打印 msg
+    # $1=action 其余为 --data-urlencode k=v 参数；回包 success 不为 true 即失败。
+    # 表单体（含密钥的 data JSON）经 stdin 管道组装进 600 临时文件再
+    # --data-binary @file 发送，秘密不进 curl argv（C-17，ps 看不到）。
     local action="$1"; shift
-    local resp
-    resp="$(curl -s --max-time 25 -b "$CJ" -H "$HDR" "$@" "$API/$action")" || fail "调用 $action 网络失败"
+    local body resp
+    body="$(mktemp "$NF_WORK/form.XXXXXX")" || fail "创建临时文件失败"
+    chmod 600 "$body"
+    if ! printf '%s\0' "$@" | python3 -c '
+import sys, urllib.parse
+raw = sys.stdin.buffer.read().split(b"\0")
+args = [a.decode("utf-8", "surrogateescape") for a in raw if a]
+pairs = []
+i = 0
+while i < len(args):
+    if args[i] == "--data-urlencode" and i + 1 < len(args):
+        kv = args[i + 1]
+        k, _, v = kv.partition("=")
+        pairs.append((k, v))
+        i += 2
+    else:
+        i += 1
+sys.stdout.write(urllib.parse.urlencode(pairs))
+' > "$body"; then
+        rm -f "$body"
+        fail "组装 $action 请求失败"
+    fi
+    resp="$(curl -s --max-time 25 -b "$CJ" -H "$HDR" \
+        -H 'Content-Type: application/x-www-form-urlencoded' \
+        --data-binary "@$body" "$API/$action")"
+    local curl_rc=$?
+    rm -f "$body"
+    [ "$curl_rc" = "0" ] || fail "调用 $action 网络失败"
     if ! printf '%s' "$resp" | grep -q '"success": *true'; then
         echo "NF_ERROR: $action 返回失败：$(printf '%s' "$resp" | head -c 300)" >&2
         exit 1
@@ -139,11 +209,63 @@ api_post_ok() {
     printf '%s' "$resp"
 }
 
+panel_login() {
+    # 登录表单 URL 编码 + 密码不进 argv（C-17）：凭据经环境变量给 python
+    # 组装进 600 文件，curl --data-binary @file。特殊字符密码不再被截断。
+    local body
+    body="$(mktemp "$NF_WORK/login.XXXXXX")" || return 1
+    chmod 600 "$body"
+    NF_LOGIN_USER="$ADMIN_USER" NF_LOGIN_PASS="$ADMIN_PASS" python3 -c '
+import os, sys, urllib.parse
+sys.stdout.write(urllib.parse.urlencode(
+    [("user", os.environ["NF_LOGIN_USER"]), ("pass", os.environ["NF_LOGIN_PASS"])]))
+' > "$body" || { rm -f "$body"; return 1; }
+    login_resp="$(curl -s --max-time 25 -c "$CJ" -H "$HDR" \
+        -H 'Content-Type: application/x-www-form-urlencoded' \
+        --data-binary "@$body" "$API/login")"
+    rm -f "$body"
+    printf '%s' "$login_resp" | grep -q '"success": *true'
+}
+
+wait_panel() {
+    local i
+    for i in $(seq 1 30); do
+        if /usr/local/s-ui/sui healthcheck >/dev/null 2>&1 || curl -s -o /dev/null --max-time 3 "http://127.0.0.1:${PANEL_PORT}${PANEL_PATH}"; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 # ── 2. 登录 ────────────────────────────────────────────────
 log "登录面板 API"
-login_resp="$(curl -s --max-time 25 -c "$CJ" -H "$HDR" -d "user=$ADMIN_USER" -d "pass=$ADMIN_PASS" "$API/login")"
-printf '%s' "$login_resp" | grep -q '"success": *true' \
-    || fail "面板登录失败（已装 s-ui 且密码与现管理员不一致时也会这样）：$(printf '%s' "$login_resp" | head -c 200)"
+if ! panel_login; then
+    # 已装 s-ui 且管理员与表单不一致：CLI 重置（-password 进 argv 是 sui CLI
+    # 的唯一入口，仅此兜底路径短暂暴露，见报告），重启后重新登录。
+    log "现有管理员登不上，按表单重置管理员账号"
+    /usr/local/s-ui/sui admin -username "$ADMIN_USER" -password "$ADMIN_PASS" >/dev/null 2>&1 \
+        || fail "设置管理员失败"
+    systemctl restart s-ui >/dev/null 2>&1 || true
+    wait_panel || fail "重置管理员后面板未就绪"
+    panel_login || fail "面板登录失败：$(printf '%s' "$login_resp" | head -c 200)"
+fi
+
+# 面板尽早绑回环（C-08）：不等到第 8 步，登录后立刻收回 127.0.0.1，
+# 缩短公网监听窗口（装机前已有防火墙 DROP 兜底）。失败不中断，第 8 步再断言。
+log "面板收回 127.0.0.1 绑定（提前）"
+if (api_post_ok save --data-urlencode object=settings \
+        --data-urlencode data='{"webListen":"127.0.0.1"}' >/dev/null); then
+    curl -s --max-time 25 -b "$CJ" -H "$HDR" -X POST "$API/restartApp" >/dev/null 2>&1 || true
+    sleep 2
+    if ! wait_panel; then
+        systemctl restart s-ui >/dev/null 2>&1 || true
+        wait_panel || fail "面板绑回环后未恢复（可手动 systemctl restart s-ui）"
+    fi
+    panel_login || fail "面板绑回环后重新登录失败"
+else
+    log "提前绑回环失败，将在第 8 步重试（防火墙已拦截面板端口）"
+fi
 
 # ── 3. TLS 记录：已有同名则整套复用（含密钥），重跑幂等 ──
 # s-ui 列表接口的 obj 形态不稳（数组/对象/JSON 字符串都见过），解析统一归一化：
@@ -203,8 +325,10 @@ if has_proto tuic && [ -z "$TUIC_UUID" ]; then TUIC_UUID="$(gen_uuid)"; fi
 if has_proto tuic && [ -z "$TUIC_PASS" ]; then TUIC_PASS="$(openssl rand -hex 12)"; fi
 if has_proto ss || has_proto hy2 || has_proto tuic; then
     umask 077
-    { echo "SS_PSK=$SS_PSK"; echo "SS_USER_PSK=$SS_USER_PSK"; echo "HY2_PASS=$HY2_PASS"; echo "TUIC_UUID=$TUIC_UUID"; echo "TUIC_PASS=$TUIC_PASS"; } > "$SECRETS_FILE"
-    chmod 600 "$SECRETS_FILE" 2>/dev/null || true
+    SECRETS_TMP="$(mktemp "$(dirname "$SECRETS_FILE")/.nf-secrets.XXXXXX")"
+    { echo "SS_PSK=$SS_PSK"; echo "SS_USER_PSK=$SS_USER_PSK"; echo "HY2_PASS=$HY2_PASS"; echo "TUIC_UUID=$TUIC_UUID"; echo "TUIC_PASS=$TUIC_PASS"; } > "$SECRETS_TMP"
+    chmod 600 "$SECRETS_TMP" 2>/dev/null || true
+    mv -f "$SECRETS_TMP" "$SECRETS_FILE"
     log "多协议密钥已就绪（重跑复用同一套）"
 fi
 
@@ -1064,12 +1188,24 @@ if has_proto hy2; then
     log "部署 Hysteria2（端口 $HY2_PORT/udp）"
     HY2_BIN=/usr/local/bin/hysteria
     if [ ! -x "$HY2_BIN" ]; then
-        curl -fLs --max-time 180 -o /tmp/hy2.bin \
-            "https://github.com/apernet/hysteria/releases/download/app/v2.6.4/hysteria-linux-amd64" \
-            || curl -fLs --max-time 180 -o /tmp/hy2.bin \
-            "https://download.hysteria.network/app/latest/hysteria-linux-amd64" || true
-        if [ -s /tmp/hy2.bin ]; then install -m 755 /tmp/hy2.bin "$HY2_BIN" || true; fi
-        rm -f /tmp/hy2.bin
+        # 固定版本 v2.6.4（C-12）：失败就跳过 Hy2，绝不回退 latest。
+        # 上游未提供可离线核实的 sha256，哈希未钉（见报告）。
+        case "$(uname -m)" in
+            x86_64|amd64)
+                if curl -fLs --proto '=https' --tlsv1.2 --max-time 180 \
+                        -o "$NF_WORK/hy2.bin" \
+                        "https://github.com/apernet/hysteria/releases/download/app/v2.6.4/hysteria-linux-amd64" \
+                    && [ -s "$NF_WORK/hy2.bin" ]; then
+                    install -m 755 "$NF_WORK/hy2.bin" "$HY2_BIN" || true
+                else
+                    log "Hysteria2 固定版本下载失败，跳过（不回退 latest，主节点不受影响）"
+                fi
+                rm -f "$NF_WORK/hy2.bin"
+                ;;
+            *)
+                log "Hysteria2 固定版本只有 amd64 资产，本机架构 $(uname -m) 跳过（主节点不受影响）"
+                ;;
+        esac
     fi
     if [ -x "$HY2_BIN" ]; then
         mkdir -p /etc/hysteria
@@ -1172,13 +1308,35 @@ for _ in $(seq 1 20); do
 done
 VERIFY="fail"
 SB_DIR="/opt/nodeforge"; SB_BIN="$SB_DIR/sing-box"
-mkdir -p "$SB_DIR" 2>/dev/null || true
-if [ ! -x "$SB_BIN" ]; then
+# 验证配置含节点密钥：目录拒符号链接 + 700。
+if [ -L "$SB_DIR" ]; then
+    log "警告：$SB_DIR 是符号链接，跳过实测验证"
+    SB_BIN="$NF_WORK/no-such-sing-box"
+else
+    mkdir -p "$SB_DIR" 2>/dev/null || true
+    chmod 700 "$SB_DIR" 2>/dev/null || true
+fi
+if [ ! -x "$SB_BIN" ] && [ ! -L "$SB_DIR" ]; then
     log "下载实测工具（sing-box）"
-    if curl -sL --max-time 180 -o "$SB_DIR/sb.tgz" "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz" && tar -xzf "$SB_DIR/sb.tgz" -C "$SB_DIR"; then
-        cp "$SB_DIR/sing-box-1.14.4-linux-amd64/sing-box" "$SB_BIN" 2>/dev/null || true
-        chmod +x "$SB_BIN" 2>/dev/null || true
-    fi
+    # 固定版本 v1.14.4（C-12），下载/解压都在随机工作目录，失败跳过验证；
+    # 上游未提供可离线核实的 sha256，哈希未钉（见报告）。
+    case "$(uname -m)" in
+        x86_64|amd64)
+            if curl -fLs --proto '=https' --tlsv1.2 --max-time 180 \
+                    -o "$NF_WORK/sb.tgz" \
+                    "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz" \
+                && tar -xzf "$NF_WORK/sb.tgz" -C "$NF_WORK" \
+                && [ -f "$NF_WORK/sing-box-1.14.4-linux-amd64/sing-box" ] \
+                && [ ! -L "$NF_WORK/sing-box-1.14.4-linux-amd64/sing-box" ]; then
+                install -m 755 "$NF_WORK/sing-box-1.14.4-linux-amd64/sing-box" "$SB_BIN" 2>/dev/null || true
+            else
+                log "实测工具下载失败，跳过验证（部署本身已完成）"
+            fi
+            ;;
+        *)
+            log "实测工具固定版本只有 amd64 资产，本机架构 $(uname -m) 跳过验证"
+            ;;
+    esac
 fi
 if [ -x "$SB_BIN" ]; then
     VPORT="$(pick_free_port)"

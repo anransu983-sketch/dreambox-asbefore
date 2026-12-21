@@ -13,8 +13,11 @@ import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -37,7 +40,14 @@ public class UnlockPackEntry implements PackBridgeDispatcher {
     private static final Pattern NETFLIX_REGION =
             Pattern.compile("netflix\\.com/([a-z]{2}(?:-[a-z]{2})?)/title", Pattern.CASE_INSENSITIVE);
 
-    private final ExecutorService io = Executors.newCachedThreadPool();
+    // 有界线程池（C-24）：probe 可被页面脚本刷，cached 池会无界开线程。
+    private final ExecutorService io = new ThreadPoolExecutor(
+            2, 4, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(16),
+            r -> {
+                Thread t = new Thread(r, "unlock-io");
+                t.setDaemon(true);
+                return t;
+            });
 
     @Override
     public void init(Context context, Function3<? super String, ? super String, ? super String, Unit> emit) {
@@ -60,10 +70,14 @@ public class UnlockPackEntry implements PackBridgeDispatcher {
             callback.onResult(false, null, "参数解析失败");
             return true;
         }
-        io.execute(() -> {
-            JSONObject out = probe(platform);
-            callback.onResult(true, out.toString(), null);
-        });
+        try {
+            io.execute(() -> {
+                JSONObject out = probe(platform);
+                callback.onResult(true, out.toString(), null);
+            });
+        } catch (RejectedExecutionException e) {
+            callback.onResult(false, null, "请求太频繁，请稍后再试");
+        }
         return true;
     }
 

@@ -96,6 +96,11 @@
       });
     });
   }
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
   function setStatus(id, text, kind) {
     var el = $(id);
     el.textContent = text || '';
@@ -139,6 +144,7 @@
   $('btn-save').addEventListener('click', function () {
     var form = currentForm();
     if (!form.url || !form.account) { setStatus('status-config', '地址和账号不能为空。', 'err'); return; }
+    if (!/^https:\/\//i.test(form.url)) { setStatus('status-config', '地址必须用 https（明文 http 会泄露账号密码与备份，已拒绝）。', 'err'); return; }
     setBusy(true);
     callNative('WebDav', 'saveConfig', form).then(function () {
       $('f-password').value = '';
@@ -182,7 +188,11 @@
     }).then(function () {
       setStatus('status-backup', '恢复完成，请重启梦盒使全部设置生效。', 'ok');
     }).catch(function (e) { setStatus('status-backup', '恢复失败：' + e.message, 'err'); })
-      .finally(function () { setBusy(false); });
+      .finally(function () {
+        // 全量备份明文 zip 用后即删（成功/失败都删）。
+        callNative('WebDav', 'cleanupBackup').catch(function () {});
+        setBusy(false);
+      });
   });
 
   function refreshList() {
@@ -192,8 +202,9 @@
       if (!files.length) {
         $('file-list').innerHTML = '<div class="hint">云端还没有备份文件。</div>';
       } else {
+        // 文件名来自远端服务器，必须转义后再进 innerHTML（防文件名 XSS）。
         $('file-list').innerHTML = files.map(function (f) {
-          return '<div class="item"><span>' + f.name + '</span><span class="t">' + fmtTime(f.lastModified) + '</span></div>';
+          return '<div class="item"><span>' + escapeHtml(f.name) + '</span><span class="t">' + escapeHtml(fmtTime(f.lastModified)) + '</span></div>';
         }).join('');
       }
       setStatus('status-list', '', '');

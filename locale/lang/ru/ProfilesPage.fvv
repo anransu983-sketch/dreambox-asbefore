@@ -6,6 +6,9 @@ ProfilesPage = {
         UpdateAll = "Обновить все"
         AddProfile = "Добавить профиль"
         PasteFromClipboard = "Вставить из буфера обмена"
+        UpdateAllInProgress = "Обновление всех выполняется"
+        Updating = "Обновление…"
+        UpdateAllShort = "Обновить все"
     }
 
     Empty = {
@@ -48,6 +51,8 @@ ProfilesPage = {
         RecognizeSuccess = "Распознавание успешно"
         RecognizeFailed = "Не удалось распознать QR-код"
         RecognizeError = "Ошибка распознавания: %s"
+        Unavailable = "Сканер недоступен; камера может быть занята"
+        Retry = "Повторить"
     }
 
     Message = {
@@ -55,6 +60,19 @@ ProfilesPage = {
         NodesAdded = "Добавлено узлов: %d"
         NodesAddedWithFailed = "Добавлено узлов: %d, не удалось разобрать строк: %d"
         ClipboardEmpty = "Буфер обмена пуст"
+        ProfileGone = "Этот профиль больше не существует"
+        MoreActions = "Другие действия: %s"
+        AutoUpdateEveryMinutes = "Автообновление каждые %d мин"
+        AutoUpdateEverySeconds = "Автообновление каждые %d с"
+        Expired = "Срок истёк"
+        ExpiresInHours = "Осталось %d ч"
+        ExpiresInDays = "Осталось %d дн"
+        ExpiredOn = "Срок истёк (%s)"
+        ExpiresOn = "Истекает %s"
+        OverrideBindingLoading = "Загрузка привязок переопределений…"
+        OverrideBindingLoadingWait = "Привязки переопределений ещё загружаются; подождите перед сохранением"
+        ProfileNameEmpty = "Имя профиля не может быть пустым"
+        SubscriptionUrlEmpty = "Ссылка подписки не может быть пустой"
     }
 
     Validation = {
@@ -63,6 +81,7 @@ ProfilesPage = {
         YamlOnly = "Поддерживаются только форматы .yaml или .yml"
         EnterLinks = "Введите ссылки узлов"
         NoValidNode = "Действительных ссылок узлов не найдено"
+        ConfigFileOnly = "Поддерживаются только файлы конфигурации .yaml, .yml или .json"
     }
 
     Progress = {
@@ -144,5 +163,13 @@ ProfilesPage = {
         GeneratedSecretKey = "Секретный ключ Age сгенерирован: %s"
         CopiedSecretKey = "Секретный ключ Age скопирован: %s"
         GenerateFailed = "Генерация не удалась"
+        DerivedPublicKey = "Публичный ключ age выведен"
+        PublicKeyEmptyDeriveFirst = "Публичный ключ пуст; сначала выведите его"
+        SecretKeyEmpty = "Секретный ключ пуст"
+        PublicKeyEmptyNotCopied = "Публичный ключ пуст; ничего не скопировано"
+        CopiedPublicKeyPlain = "Публичный ключ age скопирован"
+        GeneratedSecretKeyNotCopied = "Секретный ключ age создан (без автокопирования)"
+        SecretKeyEmptyNotCopied = "Секретный ключ пуст; ничего не скопировано"
+        CopiedSecretKeyPlain = "Секретный ключ age скопирован"
     }
 }

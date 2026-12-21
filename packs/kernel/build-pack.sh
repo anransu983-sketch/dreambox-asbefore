@@ -13,7 +13,8 @@ set -euo pipefail
 PACK_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$PACK_DIR/.build"
 TOOLS_DIR="$PACK_DIR/.tools"
-PACK_VER="$(sed -n 's/.*"version":"\([0-9]*\)".*/\1/p' "$PACK_DIR/pack.json" | head -1)"
+PACK_VER="$(sed -n 's/.*"version": *"\([0-9]*\)".*/\1/p' "$PACK_DIR/pack.json" | head -1)"
+case "$PACK_VER" in ''|*[!0-9]*) echo "ERROR: pack.json version 提取失败" >&2; exit 1;; esac
 ZIP_NAME="kernel-pack-v${PACK_VER}.zip"
 KOTLIN_VERSION="2.0.21"
 
@@ -33,11 +34,21 @@ mkdir -p "$TOOLS_DIR" "$BUILD_DIR"
 fetch() {
     if [ ! -f "$2" ]; then
         echo ">> 下载 $1"
-        curl -fLs -o "$2" "$1"
+        curl -fLs -o "$2.tmp" "$1" && mv "$2.tmp" "$2"
     fi
 }
 KOTLIN_JAR="$TOOLS_DIR/kotlin-stdlib-$KOTLIN_VERSION.jar"
+# C-21：构建依赖钉 sha256（与 sshtty 同版本已钉值一致），缓存 jar 也复验，
+# 不符拒绝打包。
+verify_sha() {
+    actual="$(sha256sum "$1" | awk '{print $1}')"
+    if [ "$actual" != "$2" ]; then
+        echo "ERROR: $1 sha256 不符，拒绝继续（期望 $2，实际 $actual）" >&2
+        exit 1
+    fi
+}
 fetch "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/$KOTLIN_VERSION/kotlin-stdlib-$KOTLIN_VERSION.jar" "$KOTLIN_JAR"
+verify_sha "$KOTLIN_JAR" "f31cc53f105a7e48c093683bbd5437561d1233920513774b470805641bedbc09"
 
 echo ">> 编译 stubs"
 rm -rf "$BUILD_DIR/stub-classes" "$BUILD_DIR/pack-classes" "$BUILD_DIR/dex"
@@ -76,9 +87,29 @@ mkdir -p "$ASSEMBLE_DIR"
 cp -r "$PACK_DIR/web/." "$ASSEMBLE_DIR/"
 cp "$PACK_DIR/native-bridge.js" "$ASSEMBLE_DIR/native-bridge.js"
 cp "$PACK_DIR/pack.json" "$ASSEMBLE_DIR/pack.json"
+# C-21：d8 产出 multidex 时拒绝打包，不静默丢 classes2.dex。
+if [ -f "$BUILD_DIR/dex/classes2.dex" ]; then
+    echo "ERROR: 出现 classes2.dex（multidex），宿主只加载 plugins.dex，拒绝打包" >&2
+    exit 1
+fi
 cp "$BUILD_DIR/dex/classes.dex" "$ASSEMBLE_DIR/plugins.dex"
+# C-02：dexSha256 对实算 dex 生成并注入组装后的 pack.json，禁手填；
+# 宿主加载时缺失/不符一律拒绝。源 pack.json 不写哈希。
+DEX_SHA256="$(sha256sum "$ASSEMBLE_DIR/plugins.dex" | awk '{print $1}')"
+python3 - "$ASSEMBLE_DIR/pack.json" "$DEX_SHA256" <<'PYEOF'
+import json, sys
+path, dex_sha = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    data = json.load(fh)
+data["dexSha256"] = dex_sha
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    fh.write("\n")
+PYEOF
+echo ">> plugins.dex sha256=$DEX_SHA256"
 OUT_ZIP="${OUT_ZIP:-$PACK_DIR/$ZIP_NAME}"
 rm -f "$OUT_ZIP"
-(cd "$ASSEMBLE_DIR" && zip -r -q "$OUT_ZIP" .)
+find "$ASSEMBLE_DIR" -exec touch -t 202001010000 {} +
+(cd "$ASSEMBLE_DIR" && zip -r -q -X "$OUT_ZIP" .)
 ls -lh "$OUT_ZIP"
-sha256sum "$OUT_ZIP" || true
+sha256sum "$OUT_ZIP" | tee "$OUT_ZIP.sha256"

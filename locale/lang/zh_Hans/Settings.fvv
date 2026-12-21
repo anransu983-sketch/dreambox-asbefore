@@ -30,6 +30,98 @@ Settings = {
         AboutSummary = "版本与许可"
     }
 
+    MoreSection = {
+        AllHidden = "设置入口已全部隐藏"
+        RestoreEntry = "恢复入口"
+        ToolsEntriesNote = "关掉的模块会从「更多」页隐藏；覆写、Meta 功能、实验室在工具页，不受这里的开关控制。"
+    }
+
+    AppBindingCorrupt = {
+        Title = "应用隔离绑定数据损坏"
+        Summary = "绑定文件无法读取，隔离已进入安全状态。原文件已备份，确认后可放弃损坏文件并恢复为空绑定。"
+        Action = "处理损坏绑定"
+        ConfirmTitle = "放弃损坏的绑定文件？"
+        ConfirmMessage = "原文件会先备份，之后绑定将恢复为空，需要重新绑定应用。此操作不可撤销。"
+        Discarded = "已放弃损坏文件，绑定恢复为空"
+        DiscardFailed = "处理失败，损坏文件未删除"
+    }
+
+    OverrideMetadataCorrupt = {
+        Title = "覆写元数据损坏"
+        Summary = "overrides/metadata.yaml 无法读取（原文件已备份为 metadata.yaml.corrupt.bak）。覆写绑定可能不生效，且为避免覆盖原数据，覆写编辑会被拒绝。请恢复完好的备份或修复该文件后重新检测。"
+        Action = "打开覆写"
+        Recheck = "重新检测"
+        StillCorrupt = "仍损坏：请恢复完好的备份或修复 metadata.yaml 后重新检测"
+        Recovered = "覆写元数据看起来已修复"
+        Rebuild = "一键重建索引"
+        RebuildConfirmTitle = "重建覆写索引？"
+        RebuildConfirmMessage = "会先备份损坏文件，再按磁盘上的覆写文件重建索引。配置绑定链会尽量从损坏文件抢救；抢救不了将被清空，需要重新绑定覆写。"
+    }
+
+    NodeFilterCorrupt = {
+        Title = "隐藏/已删除节点数据损坏"
+        Summary = "某个配置的节点可见性文件无法读取。为避免隐藏或已删除节点复活，处理前代理会拒绝编译配置。原文件已备份；放弃后隐藏/已删除节点将恢复为空，这些节点会重新出现。"
+        Action = "处理损坏的节点过滤"
+        ConfirmTitle = "放弃损坏的节点过滤文件？"
+        ConfirmMessage = "原文件会先备份，之后隐藏/已删除节点恢复为空并重新出现在代理列表。此操作不可撤销。"
+        Discarded = "已放弃损坏文件，隐藏/已删除节点恢复为空"
+        DiscardFailed = "处理失败，损坏文件未删除"
+    }
+
+    ChainGroupCorrupt = {
+        Title = "链式组数据损坏"
+        Summary = "链式组文件无法读取，链式组不可用，代理可能拒绝启动。原文件已备份；放弃后链式组将恢复为空，需要重新建立。"
+        Action = "处理损坏的链式组"
+        ConfirmTitle = "放弃损坏的链式组文件？"
+        ConfirmMessage = "原文件会先备份，之后链式组恢复为空，需要重新建立。此操作不可撤销。"
+        Discarded = "已放弃损坏文件，链式组恢复为空"
+        DiscardFailed = "处理失败，损坏文件未删除"
+    }
+
+    ToolsPage = {
+        SectionOutbound = "出站与规则"
+        SectionModules = "模块"
+        SectionDiagnostics = "诊断"
+        SearchHint = "搜索工具或诊断功能"
+        NoResults = "未找到匹配「%s」的工具"
+        Override = "覆写"
+        OverrideSummary = "对配置里的规则、代理组、DNS 等做二次编辑"
+        Providers = "Providers"
+        ProvidersSummary = "规则集 / 节点 Provider 的来源与更新状态"
+        TempRules = "临时规则"
+        TempRulesSummary = "域名/IP/应用临时直连、代理或拒绝，过期自动失效，重启清掉"
+        Modules = "模块"
+        ModulesSummary = "覆写模块的启停与顺序"
+        MetaFeatures = "Meta 功能"
+        MetaFeaturesSummary = "mihomo 内核的实验性/扩展特性开关"
+        FeaturePacks = "功能包"
+        FeaturePacksSummary = "一键节点等打包功能的管理入口"
+        Lab = "实验室"
+        LabSummary = "插件 · 模块 · 密钥"
+        DynamicResources = "动态资源管理"
+        DynamicResourcesSummary = "规则集、GeoIP/GeoSite、模块的更新时间、大小、手动刷新与回滚"
+        NetDiagnostics = "网络诊断包"
+        NetDiagnosticsSummary = "一键跑 DNS、TCP、TLS、首字节、出口 IP 与 ASN、IPv6、STUN 与 NAT 类型、规则命中"
+        DnsTools = "DNS 工具"
+        DnsToolsSummary = "查域名实际解析、上游与 Fake-IP 映射，一键清 DNS/Fake-IP 缓存"
+        RouteTable = "路由表查看"
+        RouteTableSummary = "看 TUN 实际下发的 IPv4/IPv6 路由与 DNS 劫持状态，验漏不漏"
+        Iperf = "吞吐量测速"
+        IperfSummary = "选当前出口/DIRECT/指定节点多并发测速，逐秒出速度，10 秒与数据量双封顶"
+        TrafficRanking = "流量排行"
+        TrafficRankingSummary = "今日按出口与按域名各取前 10 名，紧凑版排行"
+        EventTimeline = "事件时间线"
+        EventTimelineSummary = "启停、切节点、切配置、隔离熔断、网络切换按时间记成线"
+        KeyVault = "密钥库 + 指纹锁"
+        KeyVaultSummary = "订阅令牌、SSH 密钥、节点凭据集中保管，进梦盒先验指纹"
+        CloudNotify = "云通知"
+        CloudNotifySummary = "节点挂了、隔离熔断、订阅到期推到 TG 机器人或 Webhook"
+        ConfigVersions = "配置版本记录"
+        ConfigVersionsSummary = "每次保存配置自动留一版，能看 diff、能回滚"
+        FloatWindow = "实时浮窗"
+        FloatWindowSummary = "下行 / 上行 / 请求数悬在所有应用上面，每秒刷新，可拖动、长按收起"
+    }
+
     Error = {
         WebviewFailed = "无法打开 WebView：%s"
     }

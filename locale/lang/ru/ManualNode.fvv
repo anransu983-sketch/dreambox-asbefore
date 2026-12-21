@@ -34,5 +34,7 @@ ManualNode = {
         PasswordRequired = "Введите пароль"
         PrivateKeyRequired = "Введите приватный ключ"
         PublicKeyRequired = "Введите публичный ключ"
+        AlterIdInvalid = "Неверный AlterId (введите число)"
+        MtuInvalid = "Неверный MTU (введите положительное целое число)"
     }
 }

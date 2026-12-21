@@ -16,7 +16,8 @@ set -euo pipefail
 PACK_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$PACK_DIR/.build"
 TOOLS_DIR="$PACK_DIR/.tools"
-PACK_VER="$(sed -n 's/.*"version":"\([0-9]*\)".*/\1/p' "$PACK_DIR/pack.json" | head -1)"
+PACK_VER="$(sed -n 's/.*"version": *"\([0-9]*\)".*/\1/p' "$PACK_DIR/pack.json" | head -1)"
+case "$PACK_VER" in ''|*[!0-9]*) echo "ERROR: pack.json version 提取失败" >&2; exit 1;; esac
 ZIP_NAME="sshtty-pack-v${PACK_VER}.zip"
 JSCH_VERSION="0.2.23"
 KOTLIN_VERSION="2.0.21"
@@ -37,7 +38,7 @@ mkdir -p "$TOOLS_DIR" "$BUILD_DIR"
 fetch() { # $1=url $2=dest
     if [ ! -f "$2" ]; then
         echo ">> 下载 $1"
-        curl -fLs -o "$2" "$1"
+        curl -fLs -o "$2.tmp" "$1" && mv "$2.tmp" "$2"
     fi
 }
 JSCH_JAR="$TOOLS_DIR/jsch-$JSCH_VERSION.jar"
@@ -95,9 +96,29 @@ mkdir -p "$ASSEMBLE_DIR"
 cp -r "$PACK_DIR/web/." "$ASSEMBLE_DIR/"
 cp "$PACK_DIR/native-bridge.js" "$ASSEMBLE_DIR/native-bridge.js"
 cp "$PACK_DIR/pack.json" "$ASSEMBLE_DIR/pack.json"
+# C-21：d8 产出 multidex 时拒绝打包，不静默丢 classes2.dex。
+if [ -f "$BUILD_DIR/dex/classes2.dex" ]; then
+    echo "ERROR: 出现 classes2.dex（multidex），宿主只加载 plugins.dex，拒绝打包" >&2
+    exit 1
+fi
 cp "$BUILD_DIR/dex/classes.dex" "$ASSEMBLE_DIR/plugins.dex"
+# C-02：dexSha256 对实算 dex 生成并注入组装后的 pack.json，禁手填；
+# 宿主加载时缺失/不符一律拒绝。源 pack.json 不写哈希。
+DEX_SHA256="$(sha256sum "$ASSEMBLE_DIR/plugins.dex" | awk '{print $1}')"
+python3 - "$ASSEMBLE_DIR/pack.json" "$DEX_SHA256" <<'PYEOF'
+import json, sys
+path, dex_sha = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    data = json.load(fh)
+data["dexSha256"] = dex_sha
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    fh.write("\n")
+PYEOF
+echo ">> plugins.dex sha256=$DEX_SHA256"
 OUT_ZIP="${OUT_ZIP:-$PACK_DIR/$ZIP_NAME}"
 rm -f "$OUT_ZIP"
-(cd "$ASSEMBLE_DIR" && zip -r -q "$OUT_ZIP" .)
+find "$ASSEMBLE_DIR" -exec touch -t 202001010000 {} +
+(cd "$ASSEMBLE_DIR" && zip -r -q -X "$OUT_ZIP" .)
 ls -lh "$OUT_ZIP"
-sha256sum "$OUT_ZIP" || true
+sha256sum "$OUT_ZIP" | tee "$OUT_ZIP.sha256"

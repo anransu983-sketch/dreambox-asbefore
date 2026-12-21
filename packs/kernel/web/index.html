@@ -60,6 +60,12 @@
     else { errEl.style.display = 'none'; }
   }
 
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
   function label(k) {
     var s = k.version || '';
     if (k.commit) s += (s ? ' · ' : '') + String(k.commit).slice(0, 6);
@@ -71,13 +77,14 @@
       listEl.innerHTML = '<div class="rowp"><div class="nm"><div class="t">暂无内核</div><div class="s">点「检查更新」拉取最新内核列表</div></div></div>';
       return;
     }
+    // 内核名/id/版本来自远端索引，必须转义后再进 innerHTML（防索引污染 XSS）。
     listEl.innerHTML = state.kernels.map(function (k) {
       var chip;
       if (k.active) chip = '<span class="chip on">使用中</span>';
-      else if (k.installed) chip = '<button class="chip act" data-act="activate" data-id="' + k.id + '">切换</button>';
-      else chip = '<button class="chip act" data-act="install" data-id="' + k.id + '">下载</button>';
+      else if (k.installed) chip = '<button class="chip act" data-act="activate" data-id="' + escapeHtml(k.id) + '">切换</button>';
+      else chip = '<button class="chip act" data-act="install" data-id="' + escapeHtml(k.id) + '">下载</button>';
       return '<div class="rowp"><div class="ic">' + (k.builtin ? '🧠' : '📦') + '</div>' +
-        '<div class="nm"><div class="t">' + k.name + '</div><div class="s">' + label(k) + '</div></div>' +
+        '<div class="nm"><div class="t">' + escapeHtml(k.name) + '</div><div class="s">' + escapeHtml(label(k)) + '</div></div>' +
         chip + '</div>';
     }).join('');
     listEl.querySelectorAll('button[data-act]').forEach(function (b) {

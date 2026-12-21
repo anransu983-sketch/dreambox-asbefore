@@ -10,4 +10,23 @@ Editor = {
         MissingValue = "缺少值"
         DuplicateKey = "重复的键"
     }
+    Diagnostic = {
+        YamlSyntaxError = "YAML 语法错误"
+        YamlEmpty = "YAML 内容为空"
+        InvalidYaml = "YAML 无效"
+        InvalidYamlAt = "第 %d 行第 %d 列的 YAML 无效"
+        JavaScriptSyntaxCheck = "JavaScript 语法检查"
+        JavaScriptEmpty = "JavaScript 内容为空"
+        JavaScriptProblemAt = "%s，位于第 %d 行第 %d 列（仅检查括号/引号配平，非完整解析）"
+        JsonEmpty = "JSON 内容为空"
+        InvalidJson = "JSON 无效"
+        UnexpectedToken = "意外的标记"
+        AtLineColumn = "%s（第 %d 行，第 %d 列）"
+        UnterminatedString = "字符串未终止"
+        UnterminatedRegex = "正则表达式未终止"
+        UnterminatedTemplate = "模板字符串未终止"
+        UnterminatedBlockComment = "块注释未终止"
+        Unclosed = "未闭合的 '%s'"
+        Unmatched = "不匹配的 '%s'"
+    }
 }

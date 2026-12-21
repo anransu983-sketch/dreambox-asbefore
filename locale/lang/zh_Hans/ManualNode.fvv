@@ -34,5 +34,7 @@ ManualNode = {
         PasswordRequired = "请填写密码"
         PrivateKeyRequired = "请填写私钥"
         PublicKeyRequired = "请填写公钥"
+        AlterIdInvalid = "AlterId 无效（请输入数字）"
+        MtuInvalid = "MTU 无效（请输入正整数）"
     }
 }

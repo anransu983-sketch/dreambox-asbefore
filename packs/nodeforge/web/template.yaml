@@ -69,7 +69,7 @@ proxies:
   flow: xtls-rprx-vision
   reality-opts:
     public-key: {{PUBLIC_KEY}}
-    short-id: "{{SHORT_ID}}"
+    short-id: {{SHORT_ID}}
 proxy-groups:
 - name: Proxy
   type: select

@@ -65,10 +65,17 @@ Override = {
         HttpError = "HTTP 請求失敗：%d"
         UnsupportedType = "僅支援 YAML 或 JS"
         EmptyJavaScript = "JS 檔案為空"
+        HttpsOnly = "覆寫匯入僅支援 HTTPS 連結"
+        TooLarge = "匯入的覆寫大於 %d MB"
     }
 
     Error = {
         SaveFailed = "儲存覆寫失敗"
+        ReorderFailed = "覆寫排序失敗"
+        CopyFailed = "複製覆寫失敗"
+        CreateFailed = "建立覆寫失敗"
+        DeleteFailed = "刪除覆寫失敗"
+        ReapplyFailed = "重新套用目前設定失敗"
     }
 
     Export = {

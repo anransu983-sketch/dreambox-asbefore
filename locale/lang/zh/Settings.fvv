@@ -30,6 +30,98 @@ Settings = {
         AboutSummary = "版本與授權"
     }
 
+    MoreSection = {
+        AllHidden = "設定入口已全部隱藏"
+        RestoreEntry = "恢復入口"
+        ToolsEntriesNote = "關掉的模組會從「更多」頁隱藏；覆寫、Meta 功能、實驗室在工具頁，不受這裡的開關控制。"
+    }
+
+    AppBindingCorrupt = {
+        Title = "應用隔離綁定資料損壞"
+        Summary = "綁定檔案無法讀取，隔離已進入安全狀態。原檔案已備份，確認後可放棄損壞檔案並恢復為空綁定。"
+        Action = "處理損壞綁定"
+        ConfirmTitle = "放棄損壞的綁定檔案？"
+        ConfirmMessage = "原檔案會先備份，之後綁定將恢復為空，需要重新綁定應用。此操作不可撤銷。"
+        Discarded = "已放棄損壞檔案，綁定恢復為空"
+        DiscardFailed = "處理失敗，損壞檔案未刪除"
+    }
+
+    OverrideMetadataCorrupt = {
+        Title = "覆寫元資料損壞"
+        Summary = "overrides/metadata.yaml 無法讀取（原檔案已備份為 metadata.yaml.corrupt.bak）。覆寫綁定可能不生效，且為避免覆寫原資料，覆寫編輯會被拒絕。請還原完好的備份或修復該檔案後重新檢測。"
+        Action = "開啟覆寫"
+        Recheck = "重新檢測"
+        StillCorrupt = "仍損壞：請還原完好的備份或修復 metadata.yaml 後重新檢測"
+        Recovered = "覆寫元資料看起來已修復"
+        Rebuild = "一鍵重建索引"
+        RebuildConfirmTitle = "重建覆寫索引？"
+        RebuildConfirmMessage = "會先備份損壞檔案，再依磁碟上的覆寫檔案重建索引。設定綁定鏈會盡量從損壞檔案搶救；搶救不了將被清空，需要重新綁定覆寫。"
+    }
+
+    NodeFilterCorrupt = {
+        Title = "隱藏/已刪除節點資料損壞"
+        Summary = "某個設定的節點可見性檔案無法讀取。為避免隱藏或已刪除節點復活，處理前代理會拒絕編譯設定。原檔案已備份；放棄後隱藏/已刪除節點將恢復為空，這些節點會重新出現。"
+        Action = "處理損壞的節點過濾"
+        ConfirmTitle = "放棄損壞的節點過濾檔案？"
+        ConfirmMessage = "原檔案會先備份，之後隱藏/已刪除節點恢復為空並重新出現在代理列表。此操作不可復原。"
+        Discarded = "已放棄損壞檔案，隱藏/已刪除節點恢復為空"
+        DiscardFailed = "處理失敗，損壞檔案未刪除"
+    }
+
+    ChainGroupCorrupt = {
+        Title = "鏈式組資料損壞"
+        Summary = "鏈式組檔案無法讀取，鏈式組不可用，代理可能拒絕啟動。原檔案已備份；放棄後鏈式組將恢復為空，需要重新建立。"
+        Action = "處理損壞的鏈式組"
+        ConfirmTitle = "放棄損壞的鏈式組檔案？"
+        ConfirmMessage = "原檔案會先備份，之後鏈式組恢復為空，需要重新建立。此操作不可復原。"
+        Discarded = "已放棄損壞檔案，鏈式組恢復為空"
+        DiscardFailed = "處理失敗，損壞檔案未刪除"
+    }
+
+    ToolsPage = {
+        SectionOutbound = "出站與規則"
+        SectionModules = "模組"
+        SectionDiagnostics = "診斷"
+        SearchHint = "搜尋工具或診斷功能"
+        NoResults = "未找到符合「%s」的工具"
+        Override = "覆寫"
+        OverrideSummary = "對設定檔裡的規則、代理群組、DNS 等做二次編輯"
+        Providers = "Providers"
+        ProvidersSummary = "規則集 / 節點 Provider 的來源與更新狀態"
+        TempRules = "臨時規則"
+        TempRulesSummary = "網域/IP/應用臨時直連、代理或拒絕，過期自動失效，重啟清掉"
+        Modules = "模組"
+        ModulesSummary = "覆寫模組的啟停與順序"
+        MetaFeatures = "Meta 功能"
+        MetaFeaturesSummary = "mihomo 核心的實驗性/擴充特性開關"
+        FeaturePacks = "功能包"
+        FeaturePacksSummary = "一鍵節點等打包功能的管理入口"
+        Lab = "實驗室"
+        LabSummary = "插件 · 模組 · 金鑰"
+        DynamicResources = "動態資源管理"
+        DynamicResourcesSummary = "規則集、GeoIP/GeoSite、模組的更新時間、大小、手動重新整理與回復"
+        NetDiagnostics = "網路診斷包"
+        NetDiagnosticsSummary = "一鍵跑 DNS、TCP、TLS、首位元組、出口 IP 與 ASN、IPv6、STUN 與 NAT 類型、規則命中"
+        DnsTools = "DNS 工具"
+        DnsToolsSummary = "查網域實際解析、上游與 Fake-IP 對應，一鍵清 DNS/Fake-IP 快取"
+        RouteTable = "路由表檢視"
+        RouteTableSummary = "看 TUN 實際下發的 IPv4/IPv6 路由與 DNS 劫持狀態，驗漏不漏"
+        Iperf = "吞吐量測速"
+        IperfSummary = "選目前出口/DIRECT/指定節點多並發測速，逐秒出速度，10 秒與資料量雙封頂"
+        TrafficRanking = "流量排行"
+        TrafficRankingSummary = "今日按出口與按網域各取前 10 名，緊湊版排行"
+        EventTimeline = "事件時間軸"
+        EventTimelineSummary = "啟停、切節點、切設定檔、隔離熔斷、網路切換按時間記成線"
+        KeyVault = "金鑰庫 + 指紋鎖"
+        KeyVaultSummary = "訂閱權杖、SSH 金鑰、節點憑證集中保管，進夢盒先驗指紋"
+        CloudNotify = "雲端通知"
+        CloudNotifySummary = "節點掛了、隔離熔斷、訂閱到期推到 TG 機器人或 Webhook"
+        ConfigVersions = "設定檔版本記錄"
+        ConfigVersionsSummary = "每次儲存設定檔自動留一版，能看 diff、能回復"
+        FloatWindow = "即時浮窗"
+        FloatWindowSummary = "下行 / 上行 / 請求數懸在所有應用上面，每秒重新整理，可拖動、長按收起"
+    }
+
     Error = {
         WebviewFailed = "無法開啟 WebView：%s"
     }

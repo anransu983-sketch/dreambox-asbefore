@@ -174,7 +174,7 @@
       <button class="seg-btn" id="mig-tab-import">导入</button>
     </div>
     <div id="mig-pane-export">
-      <label>设置备份口令（至少 8 位）</label>
+      <label>设置备份口令（至少 12 位）</label>
       <input id="mig-pass1" type="password" placeholder="备份口令" autocomplete="off">
       <label>再输一遍</label>
       <input id="mig-pass2" type="password" placeholder="重复备份口令" autocomplete="off">
@@ -674,6 +674,7 @@
     $('f-key').placeholder = s && s.hasKey ? '已保存私钥，留空不改；粘贴新私钥即替换' : '-----BEGIN OPENSSH PRIVATE KEY-----';
     $('f-keypass').value = '';
     clearKeyFlag = false;
+    generatedKeyId = '';
     $('pub-box').classList.add('hidden');
     $('pub-text').textContent = '';
     syncAuthBox();
@@ -693,6 +694,8 @@
       password: $('f-pass').value,
       authMode: $('f-auth').value,
       privateKey: $('f-key').value.trim(),
+      // 生成的私钥不回传页面：凭 generatedKeyId 让 native 直接挂上。
+      generatedKeyId: $('f-key').value.trim() ? '' : generatedKeyId,
       keyPassphrase: $('f-keypass').value,
       clearKey: clearKeyFlag
     };
@@ -709,6 +712,7 @@
 
   // ── 私钥 ─────────────────────────────────────
   var clearKeyFlag = false;
+  var generatedKeyId = '';
   function syncAuthBox() {
     $('key-box').classList.toggle('hidden', $('f-auth').value !== 'key');
   }
@@ -717,17 +721,24 @@
     $('btn-genkey').disabled = true;
     callNative('genKeyPair', {}).then(function (r) {
       $('btn-genkey').disabled = false;
-      $('f-key').value = r.privateKey || '';
+      // 私钥保存在本机加密区、不回显到页面；点保存时自动挂到这台服务器。
+      generatedKeyId = r.generatedKeyId || '';
+      $('f-key').value = '';
+      $('f-key').placeholder = '已生成新私钥（加密保存、不回显），点保存生效；粘贴其它私钥则以粘贴的为准';
       clearKeyFlag = false;
       $('pub-text').textContent = r.publicKey || '';
       $('pub-box').classList.remove('hidden');
-      $('form-err').textContent = '新密钥已生成：私钥已填入上面的框，点保存生效；公钥先复制好，保存后贴到服务器。';
+      $('form-err').textContent = '新密钥已生成：私钥已加密保存（不回显），点保存生效；公钥先复制好，保存后贴到服务器。';
     }).catch(function (e) {
       $('btn-genkey').disabled = false;
       $('form-err').textContent = e.message;
     });
   };
   $('btn-showpub').onclick = function () {
+    if (generatedKeyId && !$('f-key').value.trim()) {
+      $('pub-box').classList.remove('hidden');
+      return;
+    }
     var req = $('f-key').value.trim()
       ? { privateKey: $('f-key').value.trim(), keyPassphrase: $('f-keypass').value }
       : { id: editingId };
@@ -739,6 +750,7 @@
   $('btn-clearkey').onclick = function () {
     if (!confirm('清除这台服务器保存的私钥？（点保存后生效）')) return;
     clearKeyFlag = true;
+    generatedKeyId = '';
     $('f-key').value = '';
     $('pub-box').classList.add('hidden');
     $('form-err').textContent = '已标记清除私钥，点保存生效。';
@@ -1065,12 +1077,14 @@
     term.onResize(function (size) {
       callNative('termResize', { cols: size.cols, rows: size.rows }).catch(function () {});
     });
-    function doConnect(acceptNew) {
-      callNative('connect', { id: s.id, cols: term.cols, rows: term.rows, acceptNewHostKey: !!acceptNew }).then(function () {
+    function doConnect(acceptFp) {
+      callNative('connect', { id: s.id, cols: term.cols, rows: term.rows,
+        acceptNewHostKey: !!acceptFp, acceptHostKeyFp: acceptFp || '' }).then(function () {
         $('term-state').textContent = '已连接';
       }).catch(function (e) {
-        if (!acceptNew && e.message && e.message.indexOf('主机指纹与上次记录不一致') >= 0) {
-          if (confirm(e.message + '\n\n若服务器确实换过密钥，点「确定」信任新指纹并重新连接。')) { doConnect(true); return; }
+        if (!acceptFp && e.message && e.message.indexOf('主机指纹与上次记录不一致') >= 0) {
+          var m = /现在：(SHA256:[A-Za-z0-9+/=]+)/.exec(e.message);
+          if (m && confirm(e.message + '\n\n若服务器确实换过密钥，点「确定」信任新指纹并重新连接。')) { doConnect(m[1]); return; }
         }
         $('term-state').textContent = '连接失败';
         $('term-state').className = 'off';
@@ -1166,7 +1180,7 @@
   $('btn-mig-export').onclick = function () {
     var p1 = $('mig-pass1').value, p2 = $('mig-pass2').value;
     $('mig-ok').textContent = ''; $('mig-err').textContent = '';
-    if (p1.length < 8) { $('mig-err').textContent = '备份口令至少 8 位'; return; }
+    if (p1.length < 12) { $('mig-err').textContent = '备份口令至少 12 位'; return; }
     if (p1 !== p2) { $('mig-err').textContent = '两次输入的口令不一致'; return; }
     this.disabled = true;
     var btn = this;

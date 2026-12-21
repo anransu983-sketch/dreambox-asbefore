@@ -70,6 +70,8 @@ NetworkSettings = {
         AllowAll = "允許全部"
         AllowSelected = "允許所選"
         RejectSelected = "拒絕所選"
+        RejectAll = "拒絕全部"
+        RejectAllLegacyNotice = "偵測到舊版「拒絕全部」存取控制模式。執行時仍會遵守（只有隔離綁定應用進 TUN），但此畫面尚無法表示它，上方顯示的是最接近的值。在此變更模式將會覆寫它。"
         ManageAccessControlTitle = "管理存取控制清單"
     }
 

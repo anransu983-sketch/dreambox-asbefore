@@ -22,6 +22,7 @@
 package com.suanran.dreambox.runtime.api.contract
 
 import android.content.Context
+import android.util.Log
 import com.suanran.dreambox.runtime.api.contract.RuntimeTargetMode
 import com.suanran.dreambox.runtime.api.root.RootAccessSupportContract
 import com.suanran.dreambox.runtime.api.root.RootPackageQueryContract
@@ -38,8 +39,19 @@ enum class LocalRuntimePhase {
     Running,
     Stopping,
     Failed;
+
+    /**
+     * B-53: same semantics as [RuntimePhase.isActive] — a Failed session is
+     * not active. (Previously this included Failed, so the two phase types
+     * disagreed on liveness; no caller used this property.) Use [isNotIdle]
+     * for the old "anything but Idle" meaning.
+     */
     val isActive: Boolean
+        get() = this == Starting || this == Running || this == Stopping
+    val isNotIdle: Boolean
         get() = this != Idle
+    val running: Boolean
+        get() = this == Running
 }
 
 interface LocalRuntimeServiceContract {
@@ -84,12 +96,31 @@ data class RegisteredContracts(
 )
 
 object RuntimeServiceContractRegistry {
+    private const val TAG = "RuntimeContractRegistry"
     private val snapshot = AtomicReference<RegisteredContracts?>(null)
 
-    /** Register all contracts atomically. Must be called exactly once from `StatusProvider.onCreate()`. */
-    fun register(contracts: RegisteredContracts) {
-        snapshot.set(contracts)
+    /**
+     * Register all contracts atomically; called from `StatusProvider.onCreate()`.
+     *
+     * B-52: first registration wins. Consumers cache contracts (some via
+     * `lazy`), so silently overwriting the snapshot would split the process
+     * between old and new contract instances. A repeat registration (e.g.
+     * provider recreation) is logged and ignored; use [unregister] with the
+     * exact instance first if replacement is ever intended.
+     *
+     * @return true if [contracts] became the registered snapshot.
+     */
+    fun register(contracts: RegisteredContracts): Boolean {
+        if (snapshot.compareAndSet(null, contracts)) return true
+        if (snapshot.get() !== contracts) {
+            Log.w(TAG, "Ignoring duplicate contract registration; keeping first snapshot")
+        }
+        return snapshot.get() === contracts
     }
+
+    /** Clear the registry only if [contracts] is still the registered instance. */
+    fun unregister(contracts: RegisteredContracts): Boolean =
+        snapshot.compareAndSet(contracts, null)
 
     /** Current snapshot, or `null` if [register] has not been called yet. */
     val contracts: RegisteredContracts?

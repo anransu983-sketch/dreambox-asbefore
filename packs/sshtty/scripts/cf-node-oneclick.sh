@@ -10,7 +10,7 @@
 # 节点说明：CF 只代理 80/443，直连回国又烂，所以节点只能走 VLESS+WS 经 CF；
 #   电话 -> CF 边缘 -> 香港机 nginx 443（node-hk 的 /vless 去本机 Xray）。
 #   UUID 与订阅令牌首次生成后落盘保存，重跑脚本不会换，梦盒里已导入的订阅不用重导。
-#   朋友 UUID/令牌同样落盘保存（/var/www/node-sub/.friend-uuid / .friend-token）。
+#   朋友 UUID/令牌同样落盘保存（/var/lib/node-sub-private/，不在 web 根内）。
 #   限额靠 Xray 自带 stats API 按用户（email）计数，看守脚本每 5 分钟累计一次，
 #   Xray 重启会清零计数，所以累计数存在本机 /var/lib/xray-friend-quota/state.json。
 # 前提：本机 /root/.cf.ini 已放好 Cloudflare API token（600 权限），格式：
@@ -39,6 +39,8 @@ SUB_USED_SNAPSHOT=21378199715
 # 朋友节点限额：每月 20 GiB（上下行合计），1 号清零
 FRIEND_LIMIT_BYTES=21474836480
 FRIEND_SUB_DIR="/var/www/node-sub-friend"
+# 令牌/UUID 等私密文件放 web 根之外（C-29），nginx 静态目录里只留订阅 YAML。
+PRIV_DIR="/var/lib/node-sub-private"
 QUOTA_DIR="/var/lib/xray-friend-quota"
 QUOTA_STATE="$QUOTA_DIR/state.json"
 
@@ -55,12 +57,18 @@ if [ -z "$CF_TOKEN" ]; then
   echo "$CF_INI 里没有 dns_cloudflare_api_token，请先补上再跑。"
   exit 1
 fi
-export CF_TOKEN
-
-cf_get()  { curl -s -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: application/json" "$CF_API$1"; }
-cf_post() { curl -s -X POST -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: application/json" -d "$2" "$CF_API$1"; }
-cf_put()  { curl -s -X PUT -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: application/json" -d "$2" "$CF_API$1"; }
-cf_patch(){ curl -s -X PATCH -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: application/json" -d "$2" "$CF_API$1"; }
+# token 不 export（C-13）：子进程（尤其远端拉取的安装脚本）继承不到；
+# curl 凭据走 --config stdin，不进 argv（ps 看不到）。
+cf_curl() {
+  local esc_token
+  esc_token=$(printf '%s' "$CF_TOKEN" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  printf 'header = "Authorization: Bearer %s"\n' "$esc_token" \
+    | curl -s -K - -H "Content-Type: application/json" "$@"
+}
+cf_get()  { cf_curl "$CF_API$1"; }
+cf_post() { cf_curl -X POST -d "$2" "$CF_API$1"; }
+cf_put()  { cf_curl -X PUT -d "$2" "$CF_API$1"; }
+cf_patch(){ cf_curl -X PATCH -d "$2" "$CF_API$1"; }
 cf_ok() { echo "$1" | python3 -c 'import sys,json; sys.exit(0 if json.load(sys.stdin).get("success") else 1)' 2>/dev/null; }
 
 # CF DNS A 记录 upsert：$1=子域名全名，橙云指向本机 IP（已存在就更新）
@@ -134,23 +142,34 @@ certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CF_INI" \
 
 echo ">>> [6/6] 节点：Xray VLESS+WS 走 CF，443"
 # UUID 与订阅令牌：已存在就复用，重跑脚本不换（已导入的订阅不用重导）
-mkdir -p /var/www/node-sub "$FRIEND_SUB_DIR" "$QUOTA_DIR"
+mkdir -p /var/www/node-sub "$FRIEND_SUB_DIR" "$QUOTA_DIR" "$PRIV_DIR"
+chmod 700 "$PRIV_DIR"
+# 旧版私密文件在 web 根里：迁到 PRIV_DIR 并删旧位置（C-29）。
+for priv_f in .owner-uuid .vps-ipv6 .token .friend-uuid .friend-token; do
+  if [ -f "/var/www/node-sub/$priv_f" ]; then
+    if [ ! -f "$PRIV_DIR/$priv_f" ]; then
+      mv "/var/www/node-sub/$priv_f" "$PRIV_DIR/$priv_f"
+    else
+      rm -f "/var/www/node-sub/$priv_f"
+    fi
+  fi
+done
 NODE_UUID=""
 if [ -f /usr/local/etc/xray/config.json ]; then
   NODE_UUID=$(python3 -c 'import json; print(json.load(open("/usr/local/etc/xray/config.json"))["inbounds"][0]["settings"]["clients"][0]["id"])' 2>/dev/null || echo "")
 fi
 [ -z "$NODE_UUID" ] && NODE_UUID=$(cat /proc/sys/kernel/random/uuid)
-echo "$NODE_UUID" > /var/www/node-sub/.owner-uuid
-chmod 600 /var/www/node-sub/.owner-uuid
+echo "$NODE_UUID" > "$PRIV_DIR/.owner-uuid"
+chmod 600 "$PRIV_DIR/.owner-uuid"
 # 本机 IPv6 落盘，供看守脚本 1 号恢复朋友节点时渲染直连节点用
-printf '%s' "$VPS_IPv6" > /var/www/node-sub/.vps-ipv6
-chmod 600 /var/www/node-sub/.vps-ipv6
-if [ -f /var/www/node-sub/.token ]; then
-  SUB_TOKEN=$(cat /var/www/node-sub/.token)
+printf '%s' "$VPS_IPv6" > "$PRIV_DIR/.vps-ipv6"
+chmod 600 "$PRIV_DIR/.vps-ipv6"
+if [ -f "$PRIV_DIR/.token" ]; then
+  SUB_TOKEN=$(cat "$PRIV_DIR/.token")
 else
   SUB_TOKEN=$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')
-  echo "$SUB_TOKEN" > /var/www/node-sub/.token
-  chmod 600 /var/www/node-sub/.token
+  echo "$SUB_TOKEN" > "$PRIV_DIR/.token"
+  chmod 600 "$PRIV_DIR/.token"
 fi
 NODE_SUB_URL="https://${NODE_DOMAIN}/sub/${SUB_TOKEN}.yaml"
 NODE_VLESS="vless://${NODE_UUID}@${NODE_DOMAIN}:443?encryption=none&security=tls&sni=${NODE_DOMAIN}&type=ws&path=%2Fvless#HK-CF-VLESS"
@@ -158,12 +177,25 @@ NODE_VLESS="vless://${NODE_UUID}@${NODE_DOMAIN}:443?encryption=none&security=tls
 # 删掉落盘的朋友 UUID/令牌与限额状态，下面的 apply --no-friend 会把已有的
 # 朋友用户从 Xray 配置摘除，朋友订阅随之失效
 FRIEND_ENABLED=0
-rm -f /var/www/node-sub/.friend-uuid /var/www/node-sub/.friend-token
-rm -rf "$QUOTA_DIR"
+rm -f "$PRIV_DIR/.friend-uuid" "$PRIV_DIR/.friend-token" \
+  /var/www/node-sub/.friend-uuid /var/www/node-sub/.friend-token
+# rm -rf 前校验固定路径且非符号链接（C-14）。
+if [ "$QUOTA_DIR" = "/var/lib/xray-friend-quota" ] && [ ! -L "$QUOTA_DIR" ]; then
+  rm -rf "$QUOTA_DIR"
+fi
 
 # 装 Xray（官方安装脚本，systemd 服务 xray）
+# C-12 残留：安装脚本仍取上游 main（无可离线核实的固定 tag/sha256，见报告）；
+# 下载到 mktemp 随机目录、bash -n 校验、且不带 CF_TOKEN 环境执行（C-13）。
 if ! command -v /usr/local/bin/xray >/dev/null 2>&1; then
-  bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" install
+  XRAY_WORK="$(mktemp -d)"
+  chmod 700 "$XRAY_WORK"
+  curl --proto '=https' --tlsv1.2 -fLs --max-time 120 --max-filesize 1048576 \
+    -o "$XRAY_WORK/install-release.sh" \
+    https://github.com/XTLS/Xray-install/raw/main/install-release.sh
+  bash -n "$XRAY_WORK/install-release.sh"
+  env -u CF_TOKEN bash "$XRAY_WORK/install-release.sh" install
+  case "$XRAY_WORK" in /tmp/tmp.*) [ ! -L "$XRAY_WORK" ] && rm -rf "$XRAY_WORK" ;; esac
 fi
 mkdir -p /usr/local/etc/xray
 
@@ -190,8 +222,8 @@ import sys
 
 CFG = "/usr/local/etc/xray/config.json"
 XRAY = "/usr/local/bin/xray"
-OWNER_UUID_FILE = "/var/www/node-sub/.owner-uuid"
-FRIEND_UUID_FILE = "/var/www/node-sub/.friend-uuid"
+OWNER_UUID_FILE = "/var/lib/node-sub-private/.owner-uuid"
+FRIEND_UUID_FILE = "/var/lib/node-sub-private/.friend-uuid"
 
 
 def read_uuid(path):
@@ -345,9 +377,9 @@ SNIPPET_MIN_DELTA = 100 * 1024 * 1024
 XRAY = "/usr/local/bin/xray"
 APPLY = "/usr/local/bin/xray-apply-clients.py"
 STATE = "/var/lib/xray-friend-quota/state.json"
-FRIEND_UUID_FILE = "/var/www/node-sub/.friend-uuid"
-FRIEND_TOKEN_FILE = "/var/www/node-sub/.friend-token"
-VPS_IPV6_FILE = "/var/www/node-sub/.vps-ipv6"
+FRIEND_UUID_FILE = "/var/lib/node-sub-private/.friend-uuid"
+FRIEND_TOKEN_FILE = "/var/lib/node-sub-private/.friend-token"
+VPS_IPV6_FILE = "/var/lib/node-sub-private/.vps-ipv6"
 RENDER = "/usr/local/bin/render-friend-sub.py"
 FRIEND_SUB_DIR = "/var/www/node-sub-friend"
 SNIPPET = "/etc/nginx/snippets/friend-userinfo.conf"
@@ -908,10 +940,16 @@ server {
         proxy_send_timeout 3600s;
     }
 
-    location /sub/ {
-        alias /var/www/node-sub/;
+    # 只出令牌命名的订阅 YAML；点文件（.token 等旧残留）与其它路径一律 404，
+    # 私密文件本身已移出 web 根（/var/lib/node-sub-private）。
+    location ~ ^/sub/([A-Za-z0-9_-]+\.yaml)$ {
+        alias /var/www/node-sub/\$1;
         default_type text/plain;
         add_header subscription-userinfo "upload=0; download=${SUB_DOWNLOAD}; total=${SUB_TOTAL_BYTES}; expire=${SUB_EXPIRE}";
+    }
+
+    location /sub/ {
+        return 404;
     }
 
     location / {

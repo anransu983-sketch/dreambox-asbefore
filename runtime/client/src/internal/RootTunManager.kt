@@ -8,27 +8,36 @@ import com.suanran.dreambox.runtime.api.root.RootAccessStatus
 import com.suanran.dreambox.runtime.api.root.RootTunStatus
 import com.suanran.dreambox.runtime.client.RuntimeContractResolver
 import com.suanran.dreambox.runtime.client.root.RootTunController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import timber.log.Timber
 
 class RootTunManager(private val context: Context) {
     private companion object {
-        const val ROOT_TUN_BOOTSTRAP_ATTEMPTS = 15
+        // B-41: a slow root cold start can take well over the old ~8s budget
+        // (10x300ms + 5x1000ms); allow roughly 23s of polling before giving
+        // up, and even then do not markIdle while the session still looks
+        // active (see scheduleRootTunBootstrap).
+        const val ROOT_TUN_BOOTSTRAP_ATTEMPTS = 30
         const val ROOT_TUN_BOOTSTRAP_FAST_DELAY_MS = 300L
         const val ROOT_TUN_BOOTSTRAP_SLOW_DELAY_MS = 1000L
         const val ROOT_TUN_BOOTSTRAP_FAST_PHASE = 10
     }
     private val appContext: Context = context.appContextOrSelf
-    private val rootTunStateStore by lazy { RuntimeContractResolver.rootTunStateStore(appContext) }
-    private val rootTunBootstrapMutex = Mutex()
+    // B-33/B-41: do not lazy-cache the store; if contracts were unregistered
+    // on first access the NoOp store would be poisoned for this manager's
+    // lifetime. The factory create is a cheap wrapper construction.
+    private val rootTunStateStore
+        get() = RuntimeContractResolver.rootTunStateStore(appContext)
+    private val rootTunBootstrapLock = Any()
     private var rootTunBootstrapJob: Job? = null
     private val _rootTunStatus = MutableStateFlow(RootTunStatus())
     val rootTunStatus: StateFlow<RootTunStatus> = _rootTunStatus.asStateFlow()
@@ -59,6 +68,8 @@ class RootTunManager(private val context: Context) {
         return runCatching { RootTunController.queryStatus(appContext) }
             .onSuccess { status -> rootTunStateStore.updateStatus(status) }
             .getOrElse { error ->
+                // B-41: do not swallow cancellation.
+                if (error is CancellationException) throw error
                 Timber.d(error, "RootTun live status unavailable during runtime reconcile")
                 rootTunStateStore.snapshot()
             }
@@ -73,7 +84,10 @@ class RootTunManager(private val context: Context) {
     }
     suspend fun currentRootTunStatus(): RootTunStatus {
         return runCatching { RootTunController.queryStatus(appContext) }
-            .getOrElse { rootTunStateStore.snapshot() }
+            .getOrElse { error ->
+                if (error is CancellationException) throw error
+                rootTunStateStore.snapshot()
+            }
     }
     fun ensureRootTunServiceAttached(status: RootTunStatus = rootTunStateStore.snapshot()) {
         if (!shouldAttachRootTunForegroundService(status)) {
@@ -89,51 +103,105 @@ class RootTunManager(private val context: Context) {
         onStartTrafficPolling: () -> Unit,
         onRefreshAll: suspend () -> Unit,
     ) {
-        scope.launch {
-            rootTunBootstrapMutex.withLock {
-                if (rootTunBootstrapJob?.isActive == true) return@withLock
-                rootTunBootstrapJob?.cancel()
-                rootTunBootstrapJob = scope.launch {
-                    repeat(ROOT_TUN_BOOTSTRAP_ATTEMPTS) { attempt ->
-                        val persistedStatus = rootTunStateStore.snapshot()
-                        if (!shouldAttachRootTunForegroundService(persistedStatus)) {
+        // B-41: register the job before launching it. The old code launched
+        // first and registered inside a mutex, so stopRootTunBootstrap()
+        // could run before registration, cancel nothing, and the queued
+        // bootstrap would resurrect a stopped session. A LAZY job is
+        // registered under the lock first; cancelling it before start()
+        // prevents execution entirely.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                repeat(ROOT_TUN_BOOTSTRAP_ATTEMPTS) { attempt ->
+                    val persistedStatus = rootTunStateStore.snapshot()
+                    if (!shouldAttachRootTunForegroundService(persistedStatus)) {
+                        return@launch
+                    }
+                    val status = try {
+                        ensureRootTunServiceAttached(persistedStatus)
+                        RootTunController.queryStatus(appContext)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        Timber.d(error, "RootTun bootstrap status query failed (attempt=%d)", attempt)
+                        null
+                    }
+                    if (status != null) {
+                        rootTunStateStore.updateStatus(status)
+                        applyRootTunStatus(status)
+                        onStatusResolved(status, snapshotProvider())
+                        if (status.state == RuntimePhase.Running) {
+                            onStartTrafficPolling()
+                            onRefreshAll()
                             return@launch
                         }
-                        val status = runCatching {
-                            ensureRootTunServiceAttached(persistedStatus)
-                            RootTunController.queryStatus(appContext)
-                        }.getOrNull()
-                        if (status != null) {
-                            rootTunStateStore.updateStatus(status)
-                            applyRootTunStatus(status)
-                            onStatusResolved(status, snapshotProvider())
-                            if (status.state == RuntimePhase.Running) {
-                                onStartTrafficPolling()
-                                onRefreshAll()
-                                return@launch
-                            }
-                        }
-                        if (attempt < ROOT_TUN_BOOTSTRAP_ATTEMPTS - 1) {
-                            val delayMs = if (attempt < ROOT_TUN_BOOTSTRAP_FAST_PHASE) {
-                                ROOT_TUN_BOOTSTRAP_FAST_DELAY_MS
-                            } else {
-                                ROOT_TUN_BOOTSTRAP_SLOW_DELAY_MS
-                            }
-                            delay(delayMs)
-                        }
                     }
-                    // All attempts exhausted — report failure so UI can show a meaningful state
+                    if (attempt < ROOT_TUN_BOOTSTRAP_ATTEMPTS - 1) {
+                        val delayMs = if (attempt < ROOT_TUN_BOOTSTRAP_FAST_PHASE) {
+                            ROOT_TUN_BOOTSTRAP_FAST_DELAY_MS
+                        } else {
+                            ROOT_TUN_BOOTSTRAP_SLOW_DELAY_MS
+                        }
+                        delay(delayMs)
+                    }
+                }
+                // B-41: attempts exhausted. A slow start is not a dead
+                // session: if the persisted/live status still looks active
+                // (e.g. Starting), do not markIdle or publish an empty
+                // status; leave the state for reconcile/next bootstrap to
+                // resolve against the live root process.
+                val finalStatus = try {
+                    RootTunController.queryStatus(appContext)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    Timber.d(error, "RootTun bootstrap final status query failed")
+                    rootTunStateStore.snapshot()
+                }
+                if (shouldAttachRootTunForegroundService(finalStatus)) {
+                    Timber.w(
+                        "RootTun bootstrap timed out after %d attempts but session still active (state=%s); not marking idle",
+                        ROOT_TUN_BOOTSTRAP_ATTEMPTS,
+                        finalStatus.state,
+                    )
+                    rootTunStateStore.updateStatus(finalStatus)
+                    applyRootTunStatus(finalStatus)
+                    onStatusResolved(finalStatus, snapshotProvider())
+                } else {
                     Timber.w("RootTun bootstrap failed after %d attempts", ROOT_TUN_BOOTSTRAP_ATTEMPTS)
                     rootTunStateStore.markIdle(error = "RootTun bootstrap timed out after ${ROOT_TUN_BOOTSTRAP_ATTEMPTS} attempts")
                     applyRootTunStatus(RootTunStatus())
                     onStatusResolved(RootTunStatus(), snapshotProvider())
                 }
+            } finally {
+                val self = currentCoroutineContext()[Job]
+                synchronized(rootTunBootstrapLock) {
+                    if (rootTunBootstrapJob === self) {
+                        rootTunBootstrapJob = null
+                    }
+                }
             }
+        }
+        val shouldStart = synchronized(rootTunBootstrapLock) {
+            if (rootTunBootstrapJob?.isActive == true) {
+                false
+            } else {
+                rootTunBootstrapJob = job
+                true
+            }
+        }
+        if (shouldStart) {
+            job.start()
+        } else {
+            job.cancel()
         }
     }
     fun stopRootTunBootstrap() {
-        rootTunBootstrapJob?.cancel()
-        rootTunBootstrapJob = null
+        val job = synchronized(rootTunBootstrapLock) {
+            val current = rootTunBootstrapJob
+            rootTunBootstrapJob = null
+            current
+        }
+        job?.cancel()
     }
     suspend fun reconcileRootTunRuntimeState(
         snapshotProvider: () -> RuntimeSnapshot,
@@ -155,7 +223,11 @@ class RootTunManager(private val context: Context) {
                     onRefreshAll()
                 }
             }
-            .onFailure { error -> Timber.d(error, "RootTun bootstrap reconcile skipped") }
+            .onFailure { error ->
+                // B-41: do not swallow cancellation.
+                if (error is CancellationException) throw error
+                Timber.d(error, "RootTun bootstrap reconcile skipped")
+            }
     }
     fun clearLegacyRuntimeCaches() {
         val rootStatus = rootTunStateStore.snapshot()

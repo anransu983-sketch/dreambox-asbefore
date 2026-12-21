@@ -60,12 +60,17 @@ enum class RuntimePhase {
     Failed;
     val running: Boolean
         get() = this == Running
+
+    /** B-53: canonical liveness — Starting/Running/Stopping, never Failed.
+     *  Same semantics as [LocalRuntimePhase.isActive]. */
     val isActive: Boolean
         get() = this == Starting || this == Running || this == Stopping
     val isNotIdle: Boolean
         get() = this != Idle
+
+    /** Alias of [isActive] kept for existing call sites. */
     val isActiveOrStopping: Boolean
-        get() = this == Starting || this == Running || this == Stopping
+        get() = isActive
     val isRecovering: Boolean
         get() = this == Starting || this == Stopping
 }
@@ -87,10 +92,21 @@ data class RuntimeSnapshot(
     val startedAt: Long? = null,
     val effectiveFingerprint: String? = null,
     val generation: Long = 0L,
+    /**
+     * Derived from [phase] (`phase == Running`). It stays a constructor
+     * property for serialization/`copy(running = …)` compatibility with
+     * existing publish points, so a bare `copy(phase = …)` can desync it;
+     * publishers must pass snapshots through [normalized] (ProxyFacade and
+     * SessionRuntime already normalize at their publish boundaries).
+     */
     val running: Boolean = phase.running,
 ) {
     val payloadReady: Boolean
         get() = profileReady && groupsReady && trafficReady
+
+    /** B-53: re-derive [running] from [phase]; identity if already in sync. */
+    fun normalized(): RuntimeSnapshot =
+        if (running == phase.running) this else copy(running = phase.running)
 }
 
 fun LocalRuntimePhase.toRuntimePhase(): RuntimePhase = when (this) {

@@ -10,9 +10,12 @@ import android.os.Environment;
 import android.provider.MediaStore;
 
 import com.jcraft.jsch.ChannelExec;
+import com.jcraft.jsch.HostKey;
+import com.jcraft.jsch.HostKeyRepository;
 import com.jcraft.jsch.JSch;
 import com.jcraft.jsch.KeyPair;
 import com.jcraft.jsch.Session;
+import com.jcraft.jsch.UserInfo;
 import com.suanran.dreambox.core.pack.PackBridgeDispatcher;
 import com.suanran.dreambox.core.pack.PackCallback;
 
@@ -23,7 +26,11 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
 import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -43,8 +50,11 @@ import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import kotlin.Unit;
 import kotlin.jvm.functions.Function3;
@@ -89,11 +99,45 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
 
     private static Context appContext;
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "nodeforge-io");
-        t.setDaemon(true);
-        return t;
-    });
+    // 有界单线程执行器（C-24）：部署投递串行，队列有上限，刷桥不会堆积无界任务。
+    private final ExecutorService executor = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(16),
+            r -> {
+                Thread t = new Thread(r, "nodeforge-io");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /** state.json 读写统一锁（C-11）：投递线程与轮询线程共用同一把。 */
+    private static final Object STATE_LOCK = new Object();
+
+    /** 指纹不一致的待确认记录：host:port -> "SHA256指纹|时间戳"，两步确认用。 */
+    private static final Map<String, String> PENDING_HOSTKEY = new ConcurrentHashMap<>();
+
+    private void submitIo(Runnable task, PackCallback callback, String errPrefix) {
+        try {
+            executor.execute(task);
+        } catch (RejectedExecutionException e) {
+            callback.onResult(false, null, errPrefix + "请求太频繁，请稍后再试");
+        }
+    }
+
+    private static String randomHex(int bytes) {
+        byte[] b = new byte[bytes];
+        new SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder();
+        for (byte x : b) sb.append(String.format(Locale.US, "%02x", x));
+        return sb.toString();
+    }
+
+    /** s-ui 订阅 ID 即订阅凭据：默认生成 128 位随机令牌，绝不用 node1（C-08）。 */
+    private static String generateSubId() {
+        return "nf" + randomHex(16);
+    }
+
+    private static boolean isStrongSubId(String s) {
+        return s != null && s.matches("[A-Za-z0-9_-]{12,64}") && !"node1".equals(s);
+    }
 
     // ── 落盘状态：唯一状态源 ───────────────────────────────────
 
@@ -108,7 +152,7 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
         boolean closeSshPassword = true;
         String nodeName = "";
         int nodePort = 443;
-        String subId = "node1";
+        String subId = "";
         String adminUser = "sui";
         String adminPass = "";
         String quotaGb = "";
@@ -130,49 +174,127 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
         }
     }
 
-    private St loadState() {
-        St st = new St();
+    // 密码落盘加密（C-11）：state.json 里的 sshPassword/adminPass 用与部署
+    // 钥匙同一把 AndroidKeyStore AES-256-GCM 加密，格式 enc:v1:<iv b64>:<ct b64>；
+    // 旧版明文读到后立即迁移重写。formsJson 里不再存任何密码。
+    private String encryptSecret(String plain) throws Exception {
+        if (plain == null || plain.isEmpty()) return "";
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.ENCRYPT_MODE, nfStoreKey());
+        byte[] ct = c.doFinal(plain.getBytes(StandardCharsets.UTF_8));
+        return "enc:v1:" + Base64.encodeToString(c.getIV(), Base64.NO_WRAP)
+                + ":" + Base64.encodeToString(ct, Base64.NO_WRAP);
+    }
+
+    private String decryptSecret(String stored) {
+        if (stored == null || stored.isEmpty()) return "";
+        if (!stored.startsWith("enc:v1:")) return stored; // 旧版明文，读后迁移
         try {
-            File f = stateFile();
-            if (f == null || !f.isFile()) {
-                return st;
-            }
-            JSONObject o = new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
-            st.phase = o.optString("phase", "idle");
-            st.runId = o.optString("runId", "");
-            st.host = o.optString("host", "");
-            st.sshPort = o.optInt("sshPort", 22);
-            st.sshUser = o.optString("sshUser", "root");
-            st.sshPassword = o.optString("sshPassword", "");
-            st.sshPubKey = o.optString("sshPubKey", "");
-            st.closeSshPassword = o.optBoolean("closeSshPassword", true);
-            st.nodeName = o.optString("nodeName", "");
-            st.nodePort = o.optInt("nodePort", 443);
-            st.subId = o.optString("subId", "node1");
-            st.adminUser = o.optString("adminUser", "sui");
-            st.adminPass = o.optString("adminPass", "");
-            st.quotaGb = o.optString("quotaGb", "");
-            st.expireDate = o.optString("expireDate", "");
-            st.protocols = o.optString("protocols", "reality");
-            st.engine = o.optString("engine", "sui");
-            st.formsJson = o.optString("formsJson", "");
-            st.banner = o.optString("banner", "");
-            st.lastLog = o.optString("lastLog", "");
-            st.error = o.optString("error", "");
-            st.resultJson = o.optString("resultJson", "");
-            st.hostKey = o.optString("hostKey", "");
-            st.hostKeyFp = o.optString("hostKeyFp", "");
-            st.launchedAt = o.optLong("launchedAt", 0);
-        } catch (Exception ignored) {
+            String[] parts = stored.split(":", 4);
+            byte[] iv = Base64.decode(parts[2], Base64.NO_WRAP);
+            byte[] ct = Base64.decode(parts[3], Base64.NO_WRAP);
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, nfStoreKey(), new GCMParameterSpec(128, iv));
+            return new String(c.doFinal(ct), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
         }
-        return st;
+    }
+
+    /** formsJson 落盘/回传前抹掉密码字段（旧版 forms 里存了 adminPass）。 */
+    private static String scrubFormsJson(String formsJson) {
+        if (formsJson == null || formsJson.isEmpty()) return "";
+        try {
+            JSONObject forms = new JSONObject(formsJson);
+            java.util.Iterator<String> keys = forms.keys();
+            while (keys.hasNext()) {
+                JSONObject f = forms.optJSONObject(keys.next());
+                if (f != null) {
+                    f.remove("adminPass");
+                    f.remove("sshPassword");
+                }
+            }
+            return forms.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private St loadState() {
+        synchronized (STATE_LOCK) {
+            St st = new St();
+            try {
+                File f = stateFile();
+                if (f == null || !f.isFile()) {
+                    return st;
+                }
+                if (f.length() > 2L * 1024 * 1024) {
+                    return st;
+                }
+                JSONObject o = new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+                st.phase = o.optString("phase", "idle");
+                st.runId = o.optString("runId", "");
+                st.host = o.optString("host", "");
+                st.sshPort = o.optInt("sshPort", 22);
+                st.sshUser = o.optString("sshUser", "root");
+                String rawSshPw = o.optString("sshPassword", "");
+                st.sshPassword = decryptSecret(rawSshPw);
+                st.sshPubKey = o.optString("sshPubKey", "");
+                st.closeSshPassword = o.optBoolean("closeSshPassword", true);
+                st.nodeName = o.optString("nodeName", "");
+                st.nodePort = o.optInt("nodePort", 443);
+                st.subId = o.optString("subId", "");
+                st.adminUser = o.optString("adminUser", "sui");
+                String rawAdminPw = o.optString("adminPass", "");
+                st.adminPass = decryptSecret(rawAdminPw);
+                st.quotaGb = o.optString("quotaGb", "");
+                st.expireDate = o.optString("expireDate", "");
+                st.protocols = o.optString("protocols", "reality");
+                st.engine = o.optString("engine", "sui");
+                st.formsJson = scrubFormsJson(o.optString("formsJson", ""));
+                st.banner = o.optString("banner", "");
+                st.lastLog = o.optString("lastLog", "");
+                st.error = o.optString("error", "");
+                st.resultJson = o.optString("resultJson", "");
+                st.hostKey = o.optString("hostKey", "");
+                st.hostKeyFp = o.optString("hostKeyFp", "");
+                st.launchedAt = o.optLong("launchedAt", 0);
+                boolean legacyPlain = (!rawSshPw.isEmpty() && !rawSshPw.startsWith("enc:v1:"))
+                        || (!rawAdminPw.isEmpty() && !rawAdminPw.startsWith("enc:v1:"))
+                        || o.optString("formsJson", "").contains("adminPass");
+                if (legacyPlain) {
+                    // 旧版明文密码立即加密迁移，不等下一次部署。
+                    saveStateLocked(st);
+                }
+            } catch (Exception ignored) {
+            }
+            return st;
+        }
     }
 
     private void saveState(St st) {
+        synchronized (STATE_LOCK) {
+            saveStateLocked(st);
+        }
+    }
+
+    /** 调用方须已持 STATE_LOCK。原子写：临时文件 + fsync + rename（C-11）。 */
+    private void saveStateLocked(St st) {
         try {
             File f = stateFile();
             if (f == null) {
                 return;
+            }
+            File parent = f.getParentFile();
+            if (parent != null && !parent.isDirectory()) {
+                //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            }
+            if (st.banner.length() > 64 * 1024) {
+                st.banner = st.banner.substring(st.banner.length() - 64 * 1024);
+            }
+            if (st.lastLog.length() > 256 * 1024) {
+                st.lastLog = st.lastLog.substring(st.lastLog.length() - 256 * 1024);
             }
             JSONObject o = new JSONObject();
             o.put("phase", st.phase);
@@ -180,19 +302,19 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
             o.put("host", st.host);
             o.put("sshPort", st.sshPort);
             o.put("sshUser", st.sshUser);
-            o.put("sshPassword", st.sshPassword);
+            o.put("sshPassword", encryptSecret(st.sshPassword));
             o.put("sshPubKey", st.sshPubKey);
             o.put("closeSshPassword", st.closeSshPassword);
             o.put("nodeName", st.nodeName);
             o.put("nodePort", st.nodePort);
             o.put("subId", st.subId);
             o.put("adminUser", st.adminUser);
-            o.put("adminPass", st.adminPass);
+            o.put("adminPass", encryptSecret(st.adminPass));
             o.put("quotaGb", st.quotaGb);
             o.put("expireDate", st.expireDate);
             o.put("protocols", st.protocols);
             o.put("engine", st.engine);
-            o.put("formsJson", st.formsJson);
+            o.put("formsJson", scrubFormsJson(st.formsJson));
             o.put("banner", st.banner);
             o.put("lastLog", st.lastLog);
             o.put("error", st.error);
@@ -200,7 +322,16 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
             o.put("hostKey", st.hostKey);
             o.put("hostKeyFp", st.hostKeyFp);
             o.put("launchedAt", st.launchedAt);
-            Files.write(f.toPath(), o.toString().getBytes(StandardCharsets.UTF_8));
+            File tmp = new File(parent, f.getName() + ".tmp");
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(o.toString().getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                out.getFD().sync();
+            }
+            if (!tmp.renameTo(f)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
         } catch (Exception ignored) {
         }
     }
@@ -258,32 +389,32 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
                     }
                     return true;
                 case "genDeployKey":
-                    executor.execute(() -> {
+                    submitIo(() -> {
                         try {
                             callback.onResult(true, doGenDeployKey().toString(), null);
                         } catch (Exception e) {
                             callback.onResult(false, null, "生成部署钥匙失败：" + e.getMessage());
                         }
-                    });
+                    }, callback, "生成部署钥匙失败：");
                     return true;
                 case "importDeployKey":
-                    executor.execute(() -> {
+                    submitIo(() -> {
                         try {
                             callback.onResult(true, doImportDeployKey(
                                     new JSONObject(optionsJson == null ? "{}" : optionsJson)).toString(), null);
                         } catch (Exception e) {
                             callback.onResult(false, null, "导入私钥失败：" + e.getMessage());
                         }
-                    });
+                    }, callback, "导入私钥失败：");
                     return true;
                 case "deleteDeployKey":
-                    executor.execute(() -> {
+                    submitIo(() -> {
                         try {
                             callback.onResult(true, doDeleteDeployKey().toString(), null);
                         } catch (Exception e) {
                             callback.onResult(false, null, "删除部署钥匙失败：" + e.getMessage());
                         }
-                    });
+                    }, callback, "删除部署钥匙失败：");
                     return true;
                 default:
                     return false;
@@ -324,8 +455,17 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
     private void importSubscription(JSONObject opts, PackCallback callback) {
         try {
             String url = bracketIpv6Host(opts.getString("url").trim());
-            if (url.isEmpty()) {
-                throw new IllegalArgumentException("订阅链接为空");
+            if (url.isEmpty() || url.length() > 2048
+                    || url.chars().anyMatch(c -> c <= 0x20 || c == 0x7f)) {
+                throw new IllegalArgumentException("订阅链接不合法");
+            }
+            // 只允许 http/https 订阅（s-ui/sub-service 明文 HTTP 是既有设计，
+            // 靠随机令牌路径保密，残留风险见报告）；其它 scheme 一律拒。
+            java.net.URI parsed = new java.net.URI(url);
+            if (!"http".equalsIgnoreCase(parsed.getScheme())
+                    && !"https".equalsIgnoreCase(parsed.getScheme())
+                    || parsed.getHost() == null) {
+                throw new IllegalArgumentException("订阅链接只支持 http/https");
             }
             String clashUrl = url + (url.contains("?") ? "&" : "?") + "format=clash";
             String deep = "clash://install-config?url="
@@ -351,12 +491,19 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
     private void importLocalConfig(JSONObject opts, PackCallback callback) {
         try {
             String uri = opts.getString("uri").trim();
-            if (uri.isEmpty()) {
-                throw new IllegalArgumentException("本地配置文件为空");
+            // 只接受 saveTextFile 返回的 content:// / file://，不让页面拿它
+            // 当任意深链跳板（C-16 包侧加固；用户确认弹窗需宿主组做）。
+            if (uri.isEmpty() || uri.length() > 2048
+                    || !(uri.startsWith("content://") || uri.startsWith("file://"))
+                    || uri.chars().anyMatch(c -> c <= 0x20 || c == 0x7f)) {
+                throw new IllegalArgumentException("本地配置文件不合法");
             }
             String name = opts.optString("name", "node").trim();
             if (name.isEmpty()) {
                 name = "node";
+            }
+            if (name.length() > 128 || name.chars().anyMatch(c -> c < 0x20 || c == 0x7f)) {
+                throw new IllegalArgumentException("配置名不合法");
             }
             String deep = "dreambox://import-file?uri="
                     + URLEncoder.encode(uri, "UTF-8")
@@ -379,11 +526,17 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
 
     private void saveTextFile(JSONObject opts, PackCallback callback) {
         try {
-            String name = opts.optString("name", "nodeforge.yaml");
-            if (name.isBlank() || name.contains("/") || name.contains("..")) {
-                throw new IllegalArgumentException("文件名不合法");
+            String name = opts.optString("name", "nodeforge.yaml").trim();
+            // 扩展名白名单 + 文件名白名单（C-16/C-31）：只许写配置类文本，
+            // 不许往 Download 塞 .apk/.sh 等可执行/诱导安装文件。
+            if (!name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,79}\\.(yaml|yml|txt|json)")
+                    || name.contains("..")) {
+                throw new IllegalArgumentException("文件名不合法（只支持 .yaml/.yml/.txt/.json）");
             }
             byte[] bytes = opts.optString("text", "").getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > 1024 * 1024) {
+                throw new IllegalArgumentException("文件内容过大（上限 1MB）");
+            }
             String where;
             String fileUri = "";
             if (Build.VERSION.SDK_INT >= 29) {
@@ -402,6 +555,12 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
                         throw new IllegalStateException("无法打开下载文件");
                     }
                     out.write(bytes);
+                } catch (Exception e) {
+                    try {
+                        cr.delete(uri, null, null);
+                    } catch (Exception ignored) {
+                    }
+                    throw e;
                 }
                 cv.clear();
                 cv.put(MediaStore.Downloads.IS_PENDING, 0);
@@ -446,11 +605,20 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
             }
             final St st = new St();
             st.phase = "launching";
-            st.runId = Long.toString(System.currentTimeMillis(), 36);
+            // runId 带随机段：远端 /tmp 目录不可预测（C-14）。
+            st.runId = Long.toString(System.currentTimeMillis(), 36) + "-" + randomHex(8);
             st.host = opts.getString("host").trim();
             st.sshPort = opts.optInt("sshPort", 22);
-            st.sshUser = opts.optString("sshUser", "root");
-            st.sshPassword = opts.getString("sshPassword");
+            st.sshUser = opts.optString("sshUser", "root").trim();
+            st.sshPassword = opts.optString("sshPassword", "");
+            if (st.host.isEmpty() || st.host.length() > 255
+                    || st.host.chars().anyMatch(c -> c <= 0x20 || c == 0x7f)
+                    || st.sshPort < 1 || st.sshPort > 65535
+                    || !st.sshUser.matches("[A-Za-z0-9._-]{1,64}")
+                    || st.sshPassword.length() > 512) {
+                callback.onResult(false, null, "服务器地址/SSH 端口/用户不合法");
+                return;
+            }
             String pkRaw = opts.optString("sshPubKey", "").replace("\r", "");
             StringBuilder pkb = new StringBuilder();
             for (String line : pkRaw.split("\n")) {
@@ -464,15 +632,53 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
             }
             st.sshPubKey = pkb.toString();
             st.closeSshPassword = opts.optBoolean("closeSshPw", true);
-            st.nodeName = opts.optString("nodeName", "");
+            st.nodeName = opts.optString("nodeName", "").trim();
             st.nodePort = opts.optInt("nodePort", 443);
-            st.subId = opts.optString("subId", "node1");
-            st.adminUser = opts.optString("adminUser", "sui");
+            st.subId = opts.optString("subId", "").trim();
+            // 订阅 ID 是订阅凭据（C-08）：空/默认 node1/太短一律换随机令牌，
+            // 生成值随 deployState.form.subId 回填页面。
+            if (!isStrongSubId(st.subId)) {
+                st.subId = generateSubId();
+            }
+            st.adminUser = opts.optString("adminUser", "sui").trim();
             st.adminPass = opts.optString("adminPass", "");
-            st.quotaGb = opts.optString("quotaGb", "");
-            st.expireDate = opts.optString("expireDate", "");
-            st.protocols = opts.optString("protocols", "reality");
-            st.engine = opts.optString("engine", "sui");
+            // 面板密码留空且同机已有加密保存的旧密码时沿用（formJson 不回传
+            // 密码，页面留空即沿用）；没有旧密码则下面报错。
+            if (st.adminPass.isEmpty() && cur.host.equals(st.host)
+                    && !cur.adminPass.isEmpty()) {
+                st.adminPass = cur.adminPass;
+            }
+            st.quotaGb = opts.optString("quotaGb", "").trim();
+            st.expireDate = opts.optString("expireDate", "").trim();
+            st.protocols = opts.optString("protocols", "reality").trim();
+            st.engine = opts.optString("engine", "sui").trim();
+            if (st.nodePort < 1 || st.nodePort + 3 > 65535
+                    || st.nodeName.length() > 128
+                    || st.nodeName.chars().anyMatch(c -> c < 0x20 || c == 0x7f)
+                    || !st.adminUser.matches("[A-Za-z0-9._@-]{1,64}")
+                    || st.adminPass.length() > 256
+                    || st.adminPass.chars().anyMatch(c -> c == '\n' || c == '\r')
+                    || (!st.quotaGb.isEmpty() && !st.quotaGb.matches("\\d{1,9}"))
+                    || (!st.expireDate.isEmpty() && !st.expireDate.matches("\\d{4}-\\d{2}-\\d{2}"))
+                    || !("sui".equals(st.engine) || "singbox".equals(st.engine))) {
+                callback.onResult(false, null, "部署参数不合法（端口/节点名/管理员/流量/到期/引擎）");
+                return;
+            }
+            for (String p : st.protocols.split(",")) {
+                if (!p.equals("reality") && !p.equals("hy2")
+                        && !p.equals("tuic") && !p.equals("ss")) {
+                    callback.onResult(false, null, "协议参数不合法");
+                    return;
+                }
+            }
+            if ("sui".equals(st.engine) && st.adminPass.isEmpty()) {
+                callback.onResult(false, null, "面板管理员密码不能为空（留空沿用需同机部署过）");
+                return;
+            }
+            if (st.sshPubKey.length() > 64 * 1024) {
+                callback.onResult(false, null, "SSH 公钥过长");
+                return;
+            }
             if (st.sshPassword.isEmpty()
                     && loadKeyJson().optString("privateKey", "").trim().isEmpty()) {
                 callback.onResult(false, null,
@@ -481,7 +687,29 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
             }
             st.launchedAt = System.currentTimeMillis();
             // 同一台机器沿用已记录的指纹做 TOFU 比对；换机器则重新记录。
-            if (cur.host.equals(st.host) && cur.sshPort == st.sshPort) {
+            // 指纹已变时只有两步确认才清记录：先失败一次（native 记下待确认
+            // 指纹），页面把该指纹原样带回且在 10 分钟内，才接受新指纹；
+            // 单独一个 acceptNewHostKey=true 不生效（C-16 包侧加固，宿主确认
+            // 弹窗仍需宿主组做）。
+            boolean acceptNew = false;
+            if (opts.optBoolean("acceptNewHostKey", false)) {
+                String pending = PENDING_HOSTKEY.get(st.host + ":" + st.sshPort);
+                String wantFp = opts.optString("acceptHostKeyFp", "");
+                if (pending != null && !wantFp.isEmpty()) {
+                    String[] parts = pending.split("\\|", 2);
+                    long ts = 0;
+                    try {
+                        ts = Long.parseLong(parts[1]);
+                    } catch (Exception ignored) {
+                    }
+                    acceptNew = parts[0].equals(wantFp)
+                            && System.currentTimeMillis() - ts < 600_000;
+                }
+                if (acceptNew) {
+                    PENDING_HOSTKEY.remove(st.host + ":" + st.sshPort);
+                }
+            }
+            if (!acceptNew && cur.host.equals(st.host) && cur.sshPort == st.sshPort) {
                 st.hostKey = cur.hostKey;
                 st.hostKeyFp = cur.hostKeyFp;
             }
@@ -499,7 +727,7 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
                 f.put("nodePort", st.nodePort);
                 f.put("subId", st.subId);
                 f.put("adminUser", st.adminUser);
-                f.put("adminPass", st.adminPass);
+                // forms 里不存任何密码（C-11）。
                 f.put("sshPubKey", st.sshPubKey);
                 f.put("closeSshPw", st.closeSshPassword);
                 f.put("quotaGb", st.quotaGb);
@@ -515,7 +743,14 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
             saveState(st);
             callback.onResult(true, "{\"started\":true}", null);
 
-            executor.execute(() -> deliver(st));
+            try {
+                executor.execute(() -> deliver(st));
+            } catch (RejectedExecutionException e) {
+                st.phase = "failed";
+                st.error = "投递队列已满，请稍后再试";
+                scrubPassword(st);
+                saveState(st);
+            }
         } catch (Exception e) {
             callback.onResult(false, null,
                     e.getMessage() != null ? e.getMessage() : e.toString());
@@ -540,7 +775,15 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
                 stage(st, "服务器指纹 " + st.hostKeyFp);
             }
             stage(st, "创建远端目录 " + dir);
-            execOrThrow(session, "mkdir -p " + dir + " && chmod 700 " + dir, null, 15_000);
+            // 拒符号链接（C-14）：/tmp/nodeforge 或本轮目录被预置为链接时停手，
+            // 不跟随链接写文件；本轮目录用 mkdir（非 -p）新建，runId 带随机段。
+            execOrThrow(session,
+                    "umask 077; [ ! -L " + BASE_DIR + " ] && mkdir -p " + BASE_DIR
+                            + " && [ ! -L " + BASE_DIR + " ] && chmod 700 " + BASE_DIR
+                            + " && [ \"$(stat -c %u " + BASE_DIR + " 2>/dev/null)\" = \"$(id -u)\" ]"
+                            + " && [ ! -e " + dir + " ] && [ ! -L " + dir + " ]"
+                            + " && mkdir " + dir + " && chmod 700 " + dir,
+                    null, 15_000);
 
             String params = "NF_ADMIN_USER=" + shq(st.adminUser) + "\n"
                     + "NF_ADMIN_PASS=" + shq(st.adminPass) + "\n"
@@ -609,7 +852,7 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
 
     // ── deployState：按落盘阶段取状态 ──────────────────────────
 
-    private synchronized JSONObject pollState() throws Exception {
+    private JSONObject pollState() throws Exception {
         St st = loadState();
         JSONObject o = new JSONObject();
         o.put("form", formJson(st));
@@ -692,17 +935,39 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
         f.put("host", st.host);
         f.put("sshPort", st.sshPort);
         f.put("sshUser", st.sshUser);
-        f.put("sshPassword", st.sshPassword);
+        // 密码不回传 JS（C-11）：只告诉页面是否已保存，留空沿用/重填。
+        f.put("hasSshPassword", !st.sshPassword.isEmpty());
+        f.put("sshPubKey", st.sshPubKey);
+        f.put("closeSshPw", st.closeSshPassword);
         f.put("nodeName", st.nodeName);
         f.put("nodePort", st.nodePort);
-        f.put("subId", st.subId);
+        // 旧状态里的默认/弱 subId 不回填给页面继续用，换随机令牌（C-08）；
+        // 部署进行中则保持原值，避免与服务器上已建客户端不一致。
+        String subId = st.subId;
+        if (!isStrongSubId(subId)
+                && !"launching".equals(st.phase) && !"running".equals(st.phase)) {
+            subId = generateSubId();
+        }
+        f.put("subId", subId);
         f.put("adminUser", st.adminUser);
-        f.put("adminPass", st.adminPass);
+        f.put("hasAdminPass", !st.adminPass.isEmpty());
+        f.put("quotaGb", st.quotaGb);
+        f.put("expireDate", st.expireDate);
         f.put("protocols", st.protocols);
         f.put("engine", st.engine);
-        if (!st.formsJson.isEmpty()) {
+        String forms = scrubFormsJson(st.formsJson);
+        if (!forms.isEmpty()) {
             try {
-                f.put("forms", new JSONObject(st.formsJson));
+                JSONObject formsObj = new JSONObject(forms);
+                // forms 里的弱 subId 同样换随机，避免切引擎带回 node1。
+                java.util.Iterator<String> keys = formsObj.keys();
+                while (keys.hasNext()) {
+                    JSONObject one = formsObj.optJSONObject(keys.next());
+                    if (one != null && !isStrongSubId(one.optString("subId", ""))) {
+                        one.put("subId", generateSubId());
+                    }
+                }
+                f.put("forms", formsObj);
             } catch (Exception ignored) {
             }
         }
@@ -715,8 +980,9 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
         try {
             session = openSessionChecked(st);
             String dir = st.dir();
+            // 日志限读尾部 256KB（C-24）：NF_RESULT 在末尾，tail 不丢结果行。
             String snap = execOrThrow(session,
-                    "echo ---LOG---; cat " + dir + "/run.log 2>/dev/null; "
+                    "echo ---LOG---; tail -c 262144 " + dir + "/run.log 2>/dev/null; "
                             + "echo ---DONE---; cat " + dir + "/done 2>/dev/null; "
                             + "echo ---RUN---; pgrep -f '[n]odeforge/" + st.runId + "/run.sh' > /dev/null && echo yes || echo no",
                     null, 15_000);
@@ -833,7 +1099,7 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
     private synchronized JSONObject loadKeyJson() {
         try {
             File f = keyStoreFile();
-            if (!f.isFile()) {
+            if (!f.isFile() || f.length() > 256 * 1024) {
                 return new JSONObject();
             }
             byte[] all;
@@ -841,7 +1107,10 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
                 byte[] buf = new byte[8192];
                 int n;
-                while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+                while ((n = in.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                    if (bos.size() > 256 * 1024) return new JSONObject();
+                }
                 all = bos.toByteArray();
             }
             JSONObject env = new JSONObject(new String(all, StandardCharsets.UTF_8));
@@ -862,8 +1131,17 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
         JSONObject env = new JSONObject()
                 .put("iv", Base64.encodeToString(c.getIV(), Base64.NO_WRAP))
                 .put("ct", Base64.encodeToString(ct, Base64.NO_WRAP));
-        try (OutputStream out = new FileOutputStream(keyStoreFile())) {
+        File target = keyStoreFile();
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(env.toString().getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            out.getFD().sync();
+        }
+        if (!tmp.renameTo(target)) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw new Exception("保存部署钥匙失败（rename）");
         }
     }
 
@@ -929,6 +1207,9 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
         if (pem.isEmpty()) {
             throw new Exception("先粘贴私钥文本");
         }
+        if (pem.length() > 64 * 1024 || pass.length() > 512) {
+            throw new Exception("私钥文本过长");
+        }
         // 先验证能解析（口令不对当场报），再落盘。
         publicKeyOf(pem, pass);
         saveKeyJson(new JSONObject().put("privateKey", pem).put("keyPassphrase", pass));
@@ -955,32 +1236,112 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
         }
     }
 
-    /** 连接并做 TOFU 指纹比对：state 里有记录且不一致则停手；首次则记录（由调用方落盘时机决定）。 */
+    private static String sha256Fp(byte[] keyBlob) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(keyBlob);
+        return "SHA256:" + Base64.encodeToString(digest, Base64.NO_WRAP).replace("=", "");
+    }
+
+    /**
+     * TOFU 主机密钥校验（C-05，学 sshtty）：JSch 在密钥交换后、发认证包之前
+     * 调 check()。有记录时比对完整公钥 blob，不一致返回 CHANGED，JSch 立即
+     * 断开，root 密码/部署钥匙根本不会发给冒充服务器。首次连接记录完整公钥
+     * + SHA256 指纹并落盘，落盘失败同样 fail-closed。
+     */
+    private final class NfTofu implements HostKeyRepository {
+        private final St st;
+        volatile String mismatchKnown;
+        volatile String mismatchActual;
+        volatile String storeError;
+
+        NfTofu(St st) {
+            this.st = st;
+        }
+
+        @Override
+        public int check(String host, byte[] key) {
+            try {
+                String actualKey = Base64.encodeToString(key, Base64.NO_WRAP);
+                String actualFp = sha256Fp(key);
+                if (st.hostKey == null || st.hostKey.isEmpty()) {
+                    st.hostKey = actualKey;
+                    st.hostKeyFp = actualFp;
+                    saveState(st);
+                    // 回读确认真的落盘了，否则下次又是「首次」静默放行。
+                    St back = loadState();
+                    if (!actualKey.equals(back.hostKey)) {
+                        storeError = "主机指纹记录落盘失败，已停手";
+                        return CHANGED;
+                    }
+                    return OK;
+                }
+                if (st.hostKey.equals(actualKey)) {
+                    st.hostKeyFp = actualFp;
+                    return OK;
+                }
+                mismatchKnown = st.hostKeyFp;
+                mismatchActual = actualFp;
+                PENDING_HOSTKEY.put(st.host + ":" + st.sshPort,
+                        actualFp + "|" + System.currentTimeMillis());
+                return CHANGED;
+            } catch (Exception e) {
+                storeError = "主机指纹校验失败：" + e.getMessage();
+                return CHANGED;
+            }
+        }
+
+        @Override
+        public void add(HostKey hostkey, UserInfo ui) {
+            // check() 里已记录并落盘，这里不再重复。
+        }
+
+        @Override
+        public void remove(String host, String type) {
+        }
+
+        @Override
+        public void remove(String host, String type, byte[] key) {
+        }
+
+        @Override
+        public String getKnownHostsRepositoryID() {
+            return "nodeforge-tofu";
+        }
+
+        @Override
+        public HostKey[] getHostKey() {
+            return new HostKey[0];
+        }
+
+        @Override
+        public HostKey[] getHostKey(String host, String type) {
+            return new HostKey[0];
+        }
+    }
+
+    /** 连接并在认证前做 TOFU 指纹比对（C-05）。 */
     private Session openSessionChecked(St st) throws Exception {
         JSch jsch = new JSch();
         Session session = jsch.getSession(st.sshUser, st.host, st.sshPort);
         applyAuth(jsch, session, st);
         session.setConfig("StrictHostKeyChecking", "no");
+        NfTofu tofu = new NfTofu(st);
+        session.setHostKeyRepository(tofu);
         session.setTimeout(20_000);
         session.setServerAliveInterval(10_000);
         session.setServerAliveCountMax(3);
-        session.connect(15_000);
         try {
-            if (session.getHostKey() != null) {
-                String key = session.getHostKey().getKey();
-                String fp = session.getHostKey().getFingerPrint(jsch);
-                if (!st.hostKey.isEmpty() && !st.hostKey.equals(key)) {
-                    throw new IllegalStateException(
-                            "服务器主机指纹与首次记录不一致（记录 " + st.hostKeyFp
-                                    + "，当前 " + fp + "），已停手：确认服务器没被重装/替换后再重新部署");
-                }
-                if (st.hostKey.isEmpty()) {
-                    st.hostKey = key;
-                    st.hostKeyFp = fp;
-                }
-            }
+            session.connect(15_000);
         } catch (Exception e) {
             disconnectQuietly(session);
+            if (tofu.mismatchActual != null) {
+                throw new IllegalStateException(
+                        "服务器主机指纹与首次记录不一致，已在认证前断开（密码未发送）。记录 "
+                                + tofu.mismatchKnown + "，当前 " + tofu.mismatchActual
+                                + "。确认服务器确实重装/换过密钥后，在页面确认信任新指纹再部署");
+            }
+            if (tofu.storeError != null) {
+                throw new IllegalStateException(tofu.storeError);
+            }
             throw e;
         }
         return session;
@@ -1004,7 +1365,23 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
         channel.setCommand(command);
         channel.setInputStream(new ByteArrayInputStream(
                 stdinBytes == null ? new byte[0] : stdinBytes));
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        // 输出上限 1MB（C-24）：远端高速输出不把内存撑爆，超限部分丢弃。
+        ByteArrayOutputStream out = new ByteArrayOutputStream() {
+            @Override
+            public synchronized void write(byte[] b, int off, int len) {
+                int room = 1024 * 1024 - size();
+                if (room > 0) {
+                    super.write(b, off, Math.min(len, room));
+                }
+            }
+
+            @Override
+            public synchronized void write(int b) {
+                if (size() < 1024 * 1024) {
+                    super.write(b);
+                }
+            }
+        };
         channel.setOutputStream(out);
         channel.setErrStream(out);
         channel.connect(10_000);

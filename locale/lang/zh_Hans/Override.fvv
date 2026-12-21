@@ -65,10 +65,17 @@ Override = {
         HttpError = "HTTP 请求失败：%d"
         UnsupportedType = "仅支持 YAML 或 JS"
         EmptyJavaScript = "JS 文件为空"
+        HttpsOnly = "覆写导入仅支持 HTTPS 链接"
+        TooLarge = "导入的覆写大于 %d MB"
     }
 
     Error = {
         SaveFailed = "保存覆写失败"
+        ReorderFailed = "覆写排序失败"
+        CopyFailed = "复制覆写失败"
+        CreateFailed = "创建覆写失败"
+        DeleteFailed = "删除覆写失败"
+        ReapplyFailed = "重新应用活动配置失败"
     }
 
     Export = {

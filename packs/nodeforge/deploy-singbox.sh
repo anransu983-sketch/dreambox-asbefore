@@ -15,15 +15,23 @@
 set -u
 export DEBIAN_FRONTEND=noninteractive
 
-SB_FALLBACK_VER="1.12.0"
+# 固定版本（C-12）：不再查 latest，下载失败直接报错；
+# 上游未提供可离线核实的 sha256，哈希未钉（见报告）。
+SB_VER="1.14.4"
 SNI="www.microsoft.com"
 NODE_PORT="${NF_NODE_PORT:-443}"
 SSH_PORT="${NF_SSH_PORT:-22}"
-SUB_ID="${NF_SUB_ID:-node1}"
+SUB_ID="${NF_SUB_ID:-nf-node}"
 PUBLIC_HOST="${NF_PUBLIC_HOST:-}"
 NODE_NAME="${NF_NODE_NAME:-}"
 PROTOCOLS="${NF_PROTOCOLS:-reality}"
 has_proto() { case ",$PROTOCOLS," in *",$1,"*) return 0 ;; *) return 1 ;; esac }
+# 端口先纯数字校验再进算术展开（C-31 同款）。
+case "$NODE_PORT" in ''|*[!0-9]*) echo "NF_ERROR: 节点端口必须是纯数字" >&2; exit 1;; esac
+case "$SSH_PORT" in ''|*[!0-9]*) echo "NF_ERROR: SSH 端口必须是纯数字" >&2; exit 1;; esac
+[ "${#NODE_PORT}" -le 5 ] && [ "${#SSH_PORT}" -le 5 ] \
+    || { echo "NF_ERROR: 端口位数不合法" >&2; exit 1; }
+case "$SUB_ID" in *[!A-Za-z0-9_-]*) echo "NF_ERROR: 订阅 ID 只能用字母数字与 -_" >&2; exit 1;; esac
 HY2_PORT=$((NODE_PORT + 1))
 TUIC_PORT=$((NODE_PORT + 2))
 SS_PORT=$((NODE_PORT + 3))
@@ -75,21 +83,21 @@ else
         aarch64|arm64) SB_ARCH="arm64" ;;
         *) fail "不支持的 CPU 架构：$(uname -m)" ;;
     esac
-    SB_VER="$(curl -fsSL --max-time 20 https://api.github.com/repos/SagerNet/sing-box/releases/latest 2>/dev/null \
-        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name","").lstrip("v"))' 2>/dev/null || true)"
-    if [ -z "$SB_VER" ]; then
-        SB_VER="$SB_FALLBACK_VER"
-        log "取最新版本失败，改用固定版本 v$SB_VER"
-    fi
-    log "下载 sing-box v$SB_VER（$SB_ARCH）"
-    SB_TGZ="/tmp/sing-box-$SB_VER-linux-$SB_ARCH.tar.gz"
-    curl -fLs --max-time 300 -o "$SB_TGZ" \
+    log "下载 sing-box v$SB_VER（$SB_ARCH，固定版本）"
+    # 下载/解压都在 mktemp 随机目录（C-14），不用可预测 /tmp 路径、不 rm -rf 固定路径。
+    SB_WORK="$(mktemp -d)" || fail "创建临时目录失败"
+    chmod 700 "$SB_WORK"
+    curl -fLs --proto '=https' --tlsv1.2 --max-time 300 -o "$SB_WORK/sb.tgz" \
         "https://github.com/SagerNet/sing-box/releases/download/v$SB_VER/sing-box-$SB_VER-linux-$SB_ARCH.tar.gz" \
-        || fail "sing-box 下载失败（检查服务器能否访问 GitHub）"
-    rm -rf "/tmp/sing-box-$SB_VER-linux-$SB_ARCH"
-    tar -xzf "$SB_TGZ" -C /tmp || fail "sing-box 解压失败"
-    install -m 755 "/tmp/sing-box-$SB_VER-linux-$SB_ARCH/sing-box" "$SB_BIN" || fail "sing-box 安装失败"
-    rm -f "$SB_TGZ"
+        || { rm -rf "$SB_WORK"; fail "sing-box 下载失败（检查服务器能否访问 GitHub）"; }
+    tar -xzf "$SB_WORK/sb.tgz" -C "$SB_WORK" \
+        || { rm -rf "$SB_WORK"; fail "sing-box 解压失败"; }
+    [ -f "$SB_WORK/sing-box-$SB_VER-linux-$SB_ARCH/sing-box" ] \
+        && [ ! -L "$SB_WORK/sing-box-$SB_VER-linux-$SB_ARCH/sing-box" ] \
+        || { rm -rf "$SB_WORK"; fail "sing-box 解压内容不完整"; }
+    install -m 755 "$SB_WORK/sing-box-$SB_VER-linux-$SB_ARCH/sing-box" "$SB_BIN" \
+        || { rm -rf "$SB_WORK"; fail "sing-box 安装失败"; }
+    case "$SB_WORK" in /tmp/tmp.*) [ ! -L "$SB_WORK" ] && rm -rf "$SB_WORK" ;; esac
     log "sing-box v$SB_VER 安装完成"
 fi
 
@@ -112,11 +120,13 @@ if has_proto tuic && [ -z "$TUIC_UUID" ]; then TUIC_UUID="$(cat /proc/sys/kernel
 if has_proto tuic && [ -z "$TUIC_PASS" ]; then TUIC_PASS="$(openssl rand -hex 12)"; GEN_NEW=1; fi
 if [ -n "$GEN_NEW" ]; then
     umask 077
+    SECRETS_TMP="$(mktemp "$CFG_DIR/.nf-secrets.XXXXXX")"
     { echo "UUID=$UUID"; echo "REALITY_PRIV=$REALITY_PRIV"; echo "REALITY_PUB=$REALITY_PUB"
       echo "SHORT_ID=$SHORT_ID"; echo "HY2_PASS=$HY2_PASS"; echo "SS_KEY=$SS_KEY"
       echo "TUIC_UUID=$TUIC_UUID"; echo "TUIC_PASS=$TUIC_PASS"
-    } > "$SECRETS_FILE"
-    chmod 600 "$SECRETS_FILE" 2>/dev/null || true
+    } > "$SECRETS_TMP"
+    chmod 600 "$SECRETS_TMP" 2>/dev/null || true
+    mv -f "$SECRETS_TMP" "$SECRETS_FILE"
     log "密钥已就绪（重跑复用同一套）"
 fi
 

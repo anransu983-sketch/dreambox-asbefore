@@ -153,6 +153,18 @@ Component = {
             Format = "格式化"
             Save = "保存"
             SaveFailed = "保存失败"
+            Loading = "加载中…"
+            SavingPleaseWait = "正在保存，请稍候"
+            DiscardTitle = "放弃更改？"
+            DiscardMessage = "你有未保存的更改，确定放弃并离开吗？"
+            Discard = "放弃"
+            AlreadyFormatted = "已经是格式化状态"
+            YamlFormatDisabled = "YAML 格式化已禁用，以免改变字面块内容"
+            FormatUnavailable = "此语言不支持格式化"
+            CannotFormatInvalidJson = "无法格式化：JSON 无效"
+            SavedNewerChangesUnsaved = "已保存，之后的更改仍未保存"
+            SessionExpired = "此编辑会话已失效（应用进程已重启），内容无法恢复、更改也无法保存。请返回后重新打开。"
+            GoBack = "返回"
         }
     }
 }

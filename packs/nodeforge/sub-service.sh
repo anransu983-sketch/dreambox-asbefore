@@ -30,6 +30,7 @@ nfsub_port_busy() {
 nfsub_write_files() {
     cat > "$NFSUB_BIN" <<'PYEOF'
 import json
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CFG = "/usr/local/etc/nodeforge-sub/server.json"
@@ -39,6 +40,8 @@ FILE = _cfg["file"]
 PORT = int(_cfg["port"])
 
 class Handler(BaseHTTPRequestHandler):
+    # 慢连接超时（C-29）：读请求行/头超过 10 秒即断，不被慢速连接占满线程。
+    timeout = 10
     def log_message(self, *args):
         pass
 
@@ -86,10 +89,44 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._serve(True)
 
-ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # 并发上限：最多 32 个连接同时处理，其余排队/拒绝，防连接洪泛耗线程。
+    _sem = threading.BoundedSemaphore(32)
+
+    def process_request(self, request, client_address):
+        if not self._sem.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+Server(("0.0.0.0", PORT), Handler).serve_forever()
 PYEOF
     chmod 755 "$NFSUB_BIN"
-    cat > "$NFSUB_UNIT" <<'UNITEOF'
+    # 非 root 运行（C-29）：专用系统用户 nodeforge-sub（setup 里创建并给
+    # 目录/文件组读权限）；创建失败才退回 root + 沙箱。订阅端口可能 <1024
+    # （节点端口+5），非 root 靠 CAP_NET_BIND_SERVICE 绑低端口。
+    local nfsub_user="${NFSUB_USER:-root}" nfsub_caps=""
+    if [ "$nfsub_user" != "root" ]; then
+        nfsub_caps="AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
+    else
+        nfsub_caps="CapabilityBoundingSet="
+    fi
+    cat > "$NFSUB_UNIT" <<UNITEOF
 [Unit]
 Description=NodeForge subscription file server (token path only)
 After=network.target
@@ -98,12 +135,14 @@ After=network.target
 ExecStart=/usr/bin/python3 /usr/local/bin/nodeforge-sub.py
 Restart=on-failure
 RestartSec=3
-User=root
+User=$nfsub_user
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
 ProtectSystem=strict
 ReadOnlyPaths=/usr/local/etc/nodeforge-sub
-CapabilityBoundingSet=
+$nfsub_caps
 
 [Install]
 WantedBy=multi-user.target
@@ -121,35 +160,38 @@ import json, sys
 with open(tpl_path) as f:
     yaml = f.read()
 disp = name if name else sub_id
-yaml = (yaml.replace("{{NODE_NAME}}", disp)
-            .replace("{{SERVER}}", host)
-            .replace("{{PORT}}", str(node_port))
-            .replace("{{UUID}}", uuid)
-            .replace("{{PUBLIC_KEY}}", pub)
-            .replace("{{SHORT_ID}}", sid))
+# 一切外部值 json.dumps 双引号转义（C-22）：节点名/server 含换行或 ": "
+# 也注入不了 YAML 键。端口强制 int。
+q = json.dumps
+yaml = (yaml.replace("{{NODE_NAME}}", q(disp))
+            .replace("{{SERVER}}", q(host))
+            .replace("{{PORT}}", str(int(node_port)))
+            .replace("{{UUID}}", q(uuid))
+            .replace("{{PUBLIC_KEY}}", q(pub))
+            .replace("{{SHORT_ID}}", q(sid)))
 plist = [p for p in protos.split(",") if p]
 extras = []
 if "hy2" in plist:
     extras.append((disp + " Hy2",
-                   "- name: %s Hy2\n  type: hysteria2\n  server: %s\n  port: %s\n  password: %s\n  sni: %s\n  skip-cert-verify: true"
-                   % (disp, host, hy2_port, json.dumps(hy2_pass), sni)))
+                   "- name: %s\n  type: hysteria2\n  server: %s\n  port: %s\n  password: %s\n  sni: %s\n  skip-cert-verify: true"
+                   % (q(disp + " Hy2"), q(host), int(hy2_port), q(hy2_pass), q(sni))))
 if "ss" in plist:
     extras.append((disp + " SS",
-                   "- name: %s SS\n  type: ss\n  server: %s\n  port: %s\n  cipher: 2022-blake3-aes-256-gcm\n  password: %s\n  udp: true"
-                   % (disp, host, ss_port, json.dumps(ss_key))))
+                   "- name: %s\n  type: ss\n  server: %s\n  port: %s\n  cipher: 2022-blake3-aes-256-gcm\n  password: %s\n  udp: true"
+                   % (q(disp + " SS"), q(host), int(ss_port), q(ss_key))))
 if "tuic" in plist:
     extras.append((disp + " TUIC",
-                   "- name: %s TUIC\n  type: tuic\n  server: %s\n  port: %s\n  uuid: %s\n  password: %s\n  sni: %s\n  alpn: [h3]\n  congestion-controller: bbr\n  udp-relay-mode: native\n  skip-cert-verify: true\n  udp: true"
-                   % (disp, host, tuic_port, tuic_uuid, json.dumps(tuic_pass), sni)))
+                   "- name: %s\n  type: tuic\n  server: %s\n  port: %s\n  uuid: %s\n  password: %s\n  sni: %s\n  alpn: [h3]\n  congestion-controller: bbr\n  udp-relay-mode: native\n  skip-cert-verify: true\n  udp: true"
+                   % (q(disp + " TUIC"), q(host), int(tuic_port), q(tuic_uuid), q(tuic_pass), q(sni))))
 if extras:
     block = "\n".join(lines for _, lines in extras)
     yaml = yaml.replace("\nproxy-groups:", "\n" + block + "\nproxy-groups:", 1)
     names = [n for n, _ in extras]
-    for anchor in ("- Auto\n  - " + disp,
-                   "  tolerance: 50\n  proxies:\n  - " + disp):
+    for anchor in ("  - " + q(disp) + "\n  - Auto",
+                   "  tolerance: 50\n  proxies:\n  - " + q(disp)):
         idx = yaml.find(anchor)
         if idx >= 0:
-            ins = "".join("\n  - " + n for n in names)
+            ins = "".join("\n  - " + q(n) for n in names)
             yaml = yaml[:idx + len(anchor)] + ins + yaml[idx + len(anchor):]
 with open(out_path, "w") as f:
     f.write(yaml)
@@ -162,23 +204,24 @@ nfsub_render_hy2only() {
 import json, sys
 (out_path, host, hy2_port, hy2_pass, sni, name, sub_id) = sys.argv[1:8]
 disp = (name if name else sub_id) + " Hy2"
+q = json.dumps
 lines = [
     "mixed-port: 7890",
     "mode: rule",
     "log-level: info",
     "proxies:",
-    "- name: " + disp,
+    "- name: " + q(disp),
     "  type: hysteria2",
-    "  server: " + host,
-    "  port: " + str(hy2_port),
-    "  password: " + json.dumps(hy2_pass),
-    "  sni: " + sni,
+    "  server: " + q(host),
+    "  port: " + str(int(hy2_port)),
+    "  password: " + q(hy2_pass),
+    "  sni: " + q(sni),
     "  skip-cert-verify: true",
     "proxy-groups:",
     "- name: Proxy",
     "  type: select",
     "  proxies:",
-    "  - " + disp,
+    "  - " + q(disp),
     "rules:",
     "- MATCH,Proxy",
     "",
@@ -191,8 +234,23 @@ PYEOF
 nfsub_setup() {
     NF_SUB_URL=""; NF_SUB_PORT=0; NF_SUB_OK="fail"
     local mode="$1"
+    # 拒符号链接目录：令牌/YAML 不写进被掉包的路径。
+    if [ -L "$NFSUB_DIR" ]; then
+        log "订阅目录是符号链接，跳过订阅服务（节点不受影响）"
+        return 0
+    fi
     mkdir -p "$NFSUB_DIR"
+    [ -L "$NFSUB_DIR" ] && return 0
     chmod 700 "$NFSUB_DIR" 2>/dev/null || true
+    # 非 root 运行用户（C-29）：建专用系统用户，失败退回 root+沙箱并明说。
+    NFSUB_USER="root"
+    if id nodeforge-sub >/dev/null 2>&1 \
+        || useradd --system --no-create-home --shell /usr/sbin/nologin nodeforge-sub >/dev/null 2>&1 \
+        || useradd --system --no-create-home --shell /sbin/nologin nodeforge-sub >/dev/null 2>&1; then
+        NFSUB_USER="nodeforge-sub"
+    else
+        log "订阅服务专用用户创建失败，退回 root 运行（沙箱仍在）"
+    fi
     local token="" port=""
     if [ -f "$NFSUB_CFG" ]; then
         token="$(python3 -c 'import json;print(json.load(open("/usr/local/etc/nodeforge-sub/server.json")).get("token",""))' 2>/dev/null || true)"
@@ -215,12 +273,22 @@ nfsub_setup() {
     fi
     chmod 600 "$NFSUB_YAML" 2>/dev/null || true
     python3 - "$NFSUB_CFG" "$token" "$port" "$NFSUB_YAML" <<'PYEOF'
-import json, sys
+import json, os, sys
 cfg = {"token": sys.argv[2], "port": int(sys.argv[3]), "file": sys.argv[4]}
-with open(sys.argv[1], "w") as f:
+tmp = sys.argv[1] + ".tmp"
+with open(tmp, "w") as f:
     json.dump(cfg, f)
+    f.flush()
+    os.fsync(f.fileno())
+os.rename(tmp, sys.argv[1])
 PYEOF
     chmod 600 "$NFSUB_CFG" 2>/dev/null || true
+    if [ "$NFSUB_USER" != "root" ]; then
+        # 目录 root:组 750、文件 root:组 640：服务用户只读，别人读不到令牌。
+        chgrp "$NFSUB_USER" "$NFSUB_DIR" "$NFSUB_CFG" "$NFSUB_YAML" 2>/dev/null || true
+        chmod 750 "$NFSUB_DIR" 2>/dev/null || true
+        chmod 640 "$NFSUB_CFG" "$NFSUB_YAML" 2>/dev/null || true
+    fi
     nfsub_write_files
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable nodeforge-sub >/dev/null 2>&1 || true
@@ -233,10 +301,11 @@ PYEOF
         firewall-cmd --permanent --add-port="$port"/tcp >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
     fi
-    local code_ok code_bad
-    code_ok="$(curl -s -o /tmp/nfsub-test.yaml -w '%{http_code}' --max-time 8 "http://127.0.0.1:$port/$token" 2>/dev/null || true)"
+    local code_ok code_bad test_file
+    test_file="$(mktemp)" || return 0
+    code_ok="$(curl -s -o "$test_file" -w '%{http_code}' --max-time 8 "http://127.0.0.1:$port/$token" 2>/dev/null || true)"
     code_bad="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "http://127.0.0.1:$port/" 2>/dev/null || true)"
-    if [ "$code_ok" = "200" ] && [ "$code_bad" = "404" ] && grep -q 'proxies:' /tmp/nfsub-test.yaml 2>/dev/null; then
+    if [ "$code_ok" = "200" ] && [ "$code_bad" = "404" ] && grep -q 'proxies:' "$test_file" 2>/dev/null; then
         NF_SUB_PORT="$port"
         case "$PUBLIC_HOST" in *:*) NF_SUB_URL="http://[${PUBLIC_HOST}]:${port}/${token}" ;; *) NF_SUB_URL="http://${PUBLIC_HOST}:${port}/${token}" ;; esac
         NF_SUB_OK="ok"
@@ -244,6 +313,6 @@ PYEOF
     else
         log "订阅服务自检未过（ok=$code_ok bad=$code_bad，节点不受影响）"
     fi
-    rm -f /tmp/nfsub-test.yaml
+    rm -f "$test_file"
     return 0
 }

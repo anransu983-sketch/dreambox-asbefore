@@ -6,6 +6,9 @@ ProfilesPage = {
         UpdateAll = "一鍵更新所有"
         AddProfile = "新增設定檔"
         PasteFromClipboard = "從剪貼板粘貼"
+        UpdateAllInProgress = "全部更新進行中"
+        Updating = "更新中…"
+        UpdateAllShort = "全部更新"
     }
 
     Empty = {
@@ -48,6 +51,8 @@ ProfilesPage = {
         RecognizeSuccess = "辨識成功"
         RecognizeFailed = "未能辨識到 QR Code"
         RecognizeError = "辨識失敗：%s"
+        Unavailable = "掃碼不可用，相機可能被佔用"
+        Retry = "重試"
     }
 
     Message = {
@@ -55,6 +60,19 @@ ProfilesPage = {
         NodesAdded = "已添加 %d 個節點"
         NodesAddedWithFailed = "已添加 %d 個節點，%d 行解析失敗"
         ClipboardEmpty = "剪貼板為空"
+        ProfileGone = "該配置已不存在"
+        MoreActions = "更多操作：%s"
+        AutoUpdateEveryMinutes = "每 %d 分鐘自動更新"
+        AutoUpdateEverySeconds = "每 %d 秒自動更新"
+        Expired = "已過期"
+        ExpiresInHours = "剩%d小時"
+        ExpiresInDays = "剩%d天"
+        ExpiredOn = "已過期（%s）"
+        ExpiresOn = "%s 到期"
+        OverrideBindingLoading = "覆寫綁定載入中…"
+        OverrideBindingLoadingWait = "覆寫綁定載入中，請稍候再儲存"
+        ProfileNameEmpty = "配置名稱不能為空"
+        SubscriptionUrlEmpty = "訂閱連結不能為空"
     }
 
     Validation = {
@@ -63,6 +81,7 @@ ProfilesPage = {
         YamlOnly = "僅支援 .yaml 或 .yml 格式的設定檔"
         EnterLinks = "請輸入節點鏈接"
         NoValidNode = "沒有有效的節點鏈接"
+        ConfigFileOnly = "僅支援 .yaml、.yml 或 .json 格式的配置檔案"
     }
 
     Progress = {
@@ -144,5 +163,13 @@ ProfilesPage = {
         GeneratedSecretKey = "已產生 age 私鑰：%s"
         CopiedSecretKey = "已複製 age 私鑰：%s"
         GenerateFailed = "產生失敗"
+        DerivedPublicKey = "已派生 age 公鑰"
+        PublicKeyEmptyDeriveFirst = "公鑰為空，請先派生"
+        SecretKeyEmpty = "私鑰為空"
+        PublicKeyEmptyNotCopied = "公鑰為空，未複製"
+        CopiedPublicKeyPlain = "已複製 age 公鑰"
+        GeneratedSecretKeyNotCopied = "已產生 age 私鑰（未自動複製）"
+        SecretKeyEmptyNotCopied = "私鑰為空，未複製"
+        CopiedSecretKeyPlain = "已複製 age 私鑰"
     }
 }

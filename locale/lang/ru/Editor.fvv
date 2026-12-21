@@ -10,4 +10,23 @@ Editor = {
         MissingValue = "Отсутствует значение"
         DuplicateKey = "Дублирующийся ключ"
     }
+    Diagnostic = {
+        YamlSyntaxError = "Синтаксическая ошибка YAML"
+        YamlEmpty = "Содержимое YAML пусто"
+        InvalidYaml = "Недействительный YAML"
+        InvalidYamlAt = "Недействительный YAML в строке %d, столбце %d"
+        JavaScriptSyntaxCheck = "Проверка синтаксиса JavaScript"
+        JavaScriptEmpty = "Содержимое JavaScript пусто"
+        JavaScriptProblemAt = "%s в строке %d, столбце %d (только проверка баланса скобок/кавычек, не полный разбор)"
+        JsonEmpty = "Содержимое JSON пусто"
+        InvalidJson = "Недействительный JSON"
+        UnexpectedToken = "Неожиданный токен"
+        AtLineColumn = "%s (строка %d, столбец %d)"
+        UnterminatedString = "Незавершённая строка"
+        UnterminatedRegex = "Незавершённое регулярное выражение"
+        UnterminatedTemplate = "Незавершённая шаблонная строка"
+        UnterminatedBlockComment = "Незавершённый блочный комментарий"
+        Unclosed = "Незакрытый '%s'"
+        Unmatched = "Несоответствующий '%s'"
+    }
 }

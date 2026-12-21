@@ -46,7 +46,21 @@ data class RuntimeSpec(
     val transportFingerprint: String = "",
     val effectiveFingerprint: String = "",
     val profileFingerprint: String = "",
-)
+) {
+    // B-53: data-class toString would print ageSecretKey (and local paths)
+    // into any log/crash report that interpolates a spec. Redact secrets;
+    // keep only non-sensitive identity/fingerprint fields.
+    override fun toString(): String =
+        "RuntimeSpec(owner=$owner, profileUuid=$profileUuid, profileName=$profileName, " +
+            "profileDir=<redacted>, runtimeConfigPath=<redacted>, " +
+            "ageSecretKey=${if (ageSecretKey.isNullOrBlank()) "null" else "<redacted>"}, " +
+            "overrideSpecs=${overrideSpecs.size}, runMode=$runMode, " +
+            "skipRuntimePatches=$skipRuntimePatches, rootTunConfig=${rootTunConfig != null}, " +
+            "staticPlanFingerprint=$staticPlanFingerprint, " +
+            "transportFingerprint=$transportFingerprint, " +
+            "effectiveFingerprint=$effectiveFingerprint, " +
+            "profileFingerprint=$profileFingerprint)"
+}
 
 // ── SpecMode ────────────────────────────────────────────────────────────
 

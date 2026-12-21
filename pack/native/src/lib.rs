@@ -6,8 +6,11 @@ use jni::sys::jlong;
 use jni::EnvUnowned;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Write};
 use std::os::unix::io::AsRawFd;
+
+/// 单个 payload 文件的解压上限（防 metadata 声明超大 size 时写满磁盘）。
+const MAX_PAYLOAD_SIZE: u64 = 1 << 30;
 
 const ZIP_LOCAL_HEADER: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_HEADER: u32 = 0x0201_4b50;
@@ -142,7 +145,9 @@ impl NativeArchive {
     }
     fn locate_entry(&self, entry_name: &str) -> Result<ZipEntryLocation, String> {
         let wanted = entry_name.as_bytes();
+        let mut found: Option<ZipEntryLocation> = None;
         let mut cursor: usize = 0;
+        // C-25：扫完整张 central directory，重复条目直接拒绝，不取第一个。
         for _ in 0..self.entry_count {
             if cursor + 46 > self.central_directory.len() {
                 return Err("invalid ZIP central directory bounds".into());
@@ -153,6 +158,7 @@ impl NativeArchive {
             }
             let method = read_u16(&header[10..]);
             let compressed_size = read_u32(&header[20..]) as u64;
+            let uncompressed_size = read_u32(&header[24..]) as u64;
             let name_length = read_u16(&header[28..]) as usize;
             let extra_length = read_u16(&header[30..]) as usize;
             let comment_length = read_u16(&header[32..]) as usize;
@@ -162,8 +168,15 @@ impl NativeArchive {
                 return Err("invalid ZIP central directory bounds".into());
             }
             if name_length == wanted.len() && &header[46..46 + name_length] == wanted {
+                if found.is_some() {
+                    return Err(format!("duplicate payload ZIP entry: {entry_name}"));
+                }
                 if method != 0 {
                     return Err(format!("payload ZIP entry is not Stored: {entry_name}"));
+                }
+                // Stored 条目的压缩/未压缩大小必须一致（内容本身是 xz 流）。
+                if compressed_size != uncompressed_size {
+                    return Err(format!("invalid ZIP payload sizes for {entry_name}"));
                 }
                 if local_offset == 0xffff_ffff {
                     return Err(format!("invalid ZIP local header for {entry_name}"));
@@ -174,19 +187,45 @@ impl NativeArchive {
                 if read_u32(&local) != ZIP_LOCAL_HEADER {
                     return Err(format!("invalid ZIP local header for {entry_name}"));
                 }
+                // C-25：local header 必须与 central directory 一致（文件名、
+                // 压缩方法；local 大小非零时也须一致，为零是 data descriptor
+                // 写法，此时以 central directory 为准）。
+                let local_method = read_u16(&local[8..]);
+                let local_compressed_size = read_u32(&local[18..]) as u64;
+                let local_uncompressed_size = read_u32(&local[22..]) as u64;
+                let local_name_length = read_u16(&local[26..]) as usize;
+                let local_extra_length = read_u16(&local[28..]) as usize;
+                if local_method != method
+                    || (local_compressed_size != 0 && local_compressed_size != compressed_size)
+                    || (local_uncompressed_size != 0
+                        && local_uncompressed_size != uncompressed_size)
+                    || local_name_length != name_length
+                {
+                    return Err(format!(
+                        "ZIP local/central header mismatch for {entry_name}"
+                    ));
+                }
+                let mut local_name = vec![0u8; local_name_length];
+                read_exact_at(self.fd, local_offset + 30, &mut local_name)
+                    .map_err(|_| format!("invalid ZIP local header for {entry_name}"))?;
+                if local_name != wanted {
+                    return Err(format!(
+                        "ZIP local/central header mismatch for {entry_name}"
+                    ));
+                }
                 let data_offset =
-                    local_offset + 30 + read_u16(&local[26..]) as u64 + read_u16(&local[28..]) as u64;
+                    local_offset + 30 + local_name_length as u64 + local_extra_length as u64;
                 if data_offset + compressed_size > self.file_size {
                     return Err(format!("invalid ZIP payload bounds for {entry_name}"));
                 }
-                return Ok(ZipEntryLocation {
+                found = Some(ZipEntryLocation {
                     data_offset,
                     compressed_size,
                 });
             }
             cursor = next;
         }
-        Err(format!("payload entry is missing: {entry_name}"))
+        found.ok_or_else(|| format!("payload entry is missing: {entry_name}"))
     }
 }
 
@@ -198,6 +237,81 @@ impl Drop for NativeArchive {
 
 // ── extraction ───────────────────────────────────────────────────────────────
 
+/// 按区间流式读取 APK 内的压缩数据，不把整条压缩流读进内存。
+struct FileRangeReader {
+    fd: i32,
+    offset: u64,
+    remaining: u64,
+}
+
+impl Read for FileRangeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.remaining == 0 {
+            return Ok(0);
+        }
+        let wanted = (buf.len() as u64).min(self.remaining) as usize;
+        let count = loop {
+            let count = unsafe {
+                libc::pread(
+                    self.fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    wanted,
+                    self.offset as libc::off_t,
+                )
+            };
+            if count >= 0 {
+                break count;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        };
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short read",
+            ));
+        }
+        let n = count as usize;
+        self.offset += n as u64;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// 流式写临时文件并同步哈希；解压产出超过 metadata 声明大小立即报错，
+/// 防 xz 炸弹撑爆内存/磁盘（C-25）。
+struct HashingWriter {
+    fd: i32,
+    sha: Sha256,
+    written: u64,
+    limit: u64,
+}
+
+impl Write for HashingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buf.len() as u64)
+            .filter(|total| *total <= self.limit)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed payload exceeds expected size",
+                )
+            })?;
+        write_all(self.fd, buf)?;
+        self.sha.update(buf);
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn extract_payload(
     archive: &NativeArchive,
     entry_name: &str,
@@ -205,8 +319,13 @@ fn extract_payload(
     expected_size: u64,
     expected_sha256: &[u8; 32],
 ) -> Result<(), String> {
+    if expected_size > MAX_PAYLOAD_SIZE {
+        return Err(format!("payload size is implausible: {expected_size}"));
+    }
     let location = archive.locate_entry(entry_name)?;
     let c_path = std::ffi::CString::new(target_path).map_err(|_| "invalid target path")?;
+    // target_path 是 Java 侧的临时文件（.tmp-<pid>），校验通过后才由 Java
+    // rename 发布为正式文件；失败在此删除临时文件，正式文件永不落未验数据。
     let output_fd = unsafe {
         libc::open(
             c_path.as_ptr(),
@@ -218,19 +337,22 @@ fn extract_payload(
         return Err(format!("create payload: {}", std::io::Error::last_os_error()));
     }
     let result = (|| -> Result<(), String> {
-        let mut compressed = vec![0u8; location.compressed_size as usize];
-        read_exact_at(archive.fd, location.data_offset, &mut compressed)
-            .map_err(|e| format!("read compressed payload: {e}"))?;
-        let mut reader = BufReader::new(compressed.as_slice());
-        let mut decompressed = Vec::new();
-        lzma_rs::xz_decompress(&mut reader, &mut decompressed)
+        let range = FileRangeReader {
+            fd: archive.fd,
+            offset: location.data_offset,
+            remaining: location.compressed_size,
+        };
+        let mut reader = BufReader::new(range);
+        let mut writer = HashingWriter {
+            fd: output_fd,
+            sha: Sha256::new(),
+            written: 0,
+            limit: expected_size,
+        };
+        lzma_rs::xz_decompress(&mut reader, &mut writer)
             .map_err(|e| format!("decompress payload: {e}"))?;
-        write_all(output_fd, &decompressed)
-            .map_err(|e| format!("write payload: {e}"))?;
-        let mut sha = Sha256::new();
-        sha.update(&decompressed);
-        let actual_sha256 = sha.finalize();
-        let output_size = decompressed.len() as u64;
+        let output_size = writer.written;
+        let actual_sha256 = writer.sha.finalize();
         if output_size != expected_size || actual_sha256.as_slice() != expected_sha256 {
             return Err(format!(
                 "payload verification failed: size {output_size}, expected {expected_size}"

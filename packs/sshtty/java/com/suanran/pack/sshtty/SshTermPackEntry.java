@@ -30,12 +30,17 @@ import java.io.OutputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -79,11 +84,25 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private static Context appContext;
     private Function3<? super String, ? super String, ? super String, Unit> emitFn;
 
-    private final ExecutorService io = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "sshtty-io");
-        t.setDaemon(true);
-        return t;
-    });
+    // 有界线程池（C-24）：桥调用可被页面脚本刷，cached 池会无界开线程。
+    private final ExecutorService io = new ThreadPoolExecutor(
+            2, 6, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(32),
+            r -> {
+                Thread t = new Thread(r, "sshtty-io");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /** 指纹不一致待确认：host:port -> "SHA256指纹|时间戳"（两步确认）。 */
+    private static final Map<String, String> PENDING_HOSTKEY = new ConcurrentHashMap<>();
+
+    private void submitIo(Runnable task, PackCallback callback) {
+        try {
+            io.execute(task);
+        } catch (RejectedExecutionException e) {
+            callback.onResult(false, null, "请求太频繁，请稍后再试");
+        }
+    }
 
     // ── 会话状态 ─────────────────────────────────────────────
     private volatile Session session;
@@ -118,16 +137,16 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
         }
         switch (method == null ? "" : method) {
             case "listServers":
-                io.execute(() -> {
+                submitIo(() -> {
                     try {
                         callback.onResult(true, resultWithServers(loadStore()).toString(), null);
                     } catch (Exception e) {
                         callback.onResult(false, null, "读取保存的服务器失败：" + msg(e));
                     }
-                });
+                }, callback);
                 return true;
             case "saveServer":
-                io.execute(() -> {
+                submitIo(() -> {
                     try {
                         JSONObject store = loadStore();
                         upsertServer(store, opts);
@@ -136,28 +155,28 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
                     } catch (Exception e) {
                         callback.onResult(false, null, "保存失败：" + msg(e));
                     }
-                });
+                }, callback);
                 return true;
             case "genKeyPair":
-                io.execute(() -> {
+                submitIo(() -> {
                     try {
                         callback.onResult(true, doGenKeyPair().toString(), null);
                     } catch (Exception e) {
                         callback.onResult(false, null, "生成密钥失败：" + msg(e));
                     }
-                });
+                }, callback);
                 return true;
             case "getPublicKey":
-                io.execute(() -> {
+                submitIo(() -> {
                     try {
                         callback.onResult(true, doGetPublicKey(opts).toString(), null);
                     } catch (Exception e) {
                         callback.onResult(false, null, "读取公钥失败：" + msg(e));
                     }
-                });
+                }, callback);
                 return true;
             case "deleteServer":
-                io.execute(() -> {
+                submitIo(() -> {
                     try {
                         JSONObject store = loadStore();
                         removeServer(store, opts.optString("id", ""));
@@ -166,28 +185,28 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
                     } catch (Exception e) {
                         callback.onResult(false, null, "删除失败：" + msg(e));
                     }
-                });
+                }, callback);
                 return true;
             case "exportBackup":
-                io.execute(() -> {
+                submitIo(() -> {
                     try {
                         callback.onResult(true, doExportBackup(opts).toString(), null);
                     } catch (Exception e) {
                         callback.onResult(false, null, "导出迁移包失败：" + msg(e));
                     }
-                });
+                }, callback);
                 return true;
             case "importBackup":
-                io.execute(() -> {
+                submitIo(() -> {
                     try {
                         callback.onResult(true, doImportBackup(opts).toString(), null);
                     } catch (Exception e) {
                         callback.onResult(false, null, "导入迁移包失败：" + msg(e));
                     }
-                });
+                }, callback);
                 return true;
             case "connect":
-                io.execute(() -> doConnect(opts, callback));
+                submitIo(() -> doConnect(opts, callback), callback);
                 return true;
             case "termInput":
                 writeInput(opts.optString("d", ""));
@@ -202,46 +221,46 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
                 callback.onResult(true, "{}", null);
                 return true;
             case "tqStart":
-                io.execute(() -> doTqStart(opts, callback));
+                submitIo(() -> doTqStart(opts, callback), callback);
                 return true;
             case "tqState":
-                io.execute(() -> doTqState(opts, callback));
+                submitIo(() -> doTqState(opts, callback), callback);
                 return true;
             case "ecsStart":
-                io.execute(() -> doEcsStart(opts, callback));
+                submitIo(() -> doEcsStart(opts, callback), callback);
                 return true;
             case "ecsState":
-                io.execute(() -> doEcsState(opts, callback));
+                submitIo(() -> doEcsState(opts, callback), callback);
                 return true;
             case "ipqStart":
-                io.execute(() -> doIpqStart(opts, callback));
+                submitIo(() -> doIpqStart(opts, callback), callback);
                 return true;
             case "ipqState":
-                io.execute(() -> doIpqState(opts, callback));
+                submitIo(() -> doIpqState(opts, callback), callback);
                 return true;
             case "nqStart":
-                io.execute(() -> doNqStart(opts, callback));
+                submitIo(() -> doNqStart(opts, callback), callback);
                 return true;
             case "nqState":
-                io.execute(() -> doNqState(opts, callback));
+                submitIo(() -> doNqState(opts, callback), callback);
                 return true;
             case "cfStart":
-                io.execute(() -> doCfStart(opts, callback));
+                submitIo(() -> doCfStart(opts, callback), callback);
                 return true;
             case "cfState":
-                io.execute(() -> doCfState(opts, callback));
+                submitIo(() -> doCfState(opts, callback), callback);
                 return true;
             case "importSubscription":
-                io.execute(() -> importSubscription(opts, callback));
+                submitIo(() -> importSubscription(opts, callback), callback);
                 return true;
             case "tuneStart":
-                io.execute(() -> doTuneStart(opts, callback));
+                submitIo(() -> doTuneStart(opts, callback), callback);
                 return true;
             case "tuneState":
-                io.execute(() -> doTuneState(opts, callback));
+                submitIo(() -> doTuneState(opts, callback), callback);
                 return true;
             case "tuneRollback":
-                io.execute(() -> doTuneRollback(opts, callback));
+                submitIo(() -> doTuneRollback(opts, callback), callback);
                 return true;
             default:
                 return false;
@@ -283,12 +302,20 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
         if (!f.exists()) {
             return emptyStore();
         }
+        if (f.length() > 8L * 1024 * 1024) {
+            throw new Exception("存档文件异常过大，已拒绝读取");
+        }
         byte[] all;
         try (InputStream in = new FileInputStream(f)) {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
-            while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+            while ((n = in.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+                if (bos.size() > 8 * 1024 * 1024) {
+                    throw new Exception("存档文件异常过大，已拒绝读取");
+                }
+            }
             all = bos.toByteArray();
         }
         // 读文件本身失败（IO）直接抛给上层报错：好档不能因一次读抖动
@@ -377,7 +404,8 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
 
     private JSONObject doExportBackup(JSONObject opts) throws Exception {
         String pw = opts.optString("password", "");
-        if (pw.length() < 8) throw new Exception("备份口令至少 8 位");
+        // 导出 blob 可离线爆破，口令下限提到 12 位（C-16 包侧加固）。
+        if (pw.length() < 12) throw new Exception("备份口令至少 12 位");
         JSONObject store = loadStore();
         JSONArray arr = store.optJSONArray("servers");
         if (arr == null || arr.length() == 0) throw new Exception("还没有保存的服务器，先添加再导出");
@@ -405,6 +433,7 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
         if (pw.length() == 0) throw new Exception("请输入备份口令");
         String text = opts.optString("blob", "").trim();
         if (text.length() == 0) throw new Exception("请先粘贴迁移包");
+        if (text.length() > 4 * 1024 * 1024) throw new Exception("迁移包过大，已拒绝导入");
         JSONObject blob;
         try {
             blob = new JSONObject(text);
@@ -416,9 +445,20 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
         }
         int iter = blob.optInt("iter", PORTABLE_ITER);
         if (iter < 100000 || iter > 1000000) throw new Exception("迁移包参数异常");
+        // salt/iv/密文大小上限（C-31）：构造包不能靠超大字段耗内存/CPU。
+        if (blob.optString("salt", "").length() > 128
+                || blob.optString("iv", "").length() > 128
+                || blob.optString("ct", "").length() > 4 * 1024 * 1024) {
+            throw new Exception("迁移包参数异常");
+        }
         byte[] salt = Base64.decode(blob.optString("salt", ""), Base64.DEFAULT);
         byte[] iv = Base64.decode(blob.optString("iv", ""), Base64.DEFAULT);
         byte[] ct = Base64.decode(blob.optString("ct", ""), Base64.DEFAULT);
+        if (salt.length < 16 || salt.length > 64
+                || iv.length < 12 || iv.length > 32
+                || ct.length == 0 || ct.length > 3 * 1024 * 1024) {
+            throw new Exception("迁移包参数异常");
+        }
         byte[] plain;
         try {
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
@@ -435,6 +475,23 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
         }
         JSONArray impArr = imported.optJSONArray("servers");
         if (impArr == null) throw new Exception("迁移包里没有服务器数据");
+        if (impArr.length() > 500) throw new Exception("迁移包服务器条数过多，已拒绝导入");
+        JSONObject impKeysCheck = imported.optJSONObject("hostKeys");
+        if (impKeysCheck != null && impKeysCheck.length() > 1000) {
+            throw new Exception("迁移包主机指纹条数过多，已拒绝导入");
+        }
+        for (int i = 0; i < impArr.length(); i++) {
+            JSONObject s = impArr.optJSONObject(i);
+            if (s == null) continue;
+            if (s.optString("host", "").length() > 255
+                    || s.optString("name", "").length() > 256
+                    || s.optString("user", "").length() > 128
+                    || s.optString("password", "").length() > 1024
+                    || s.optString("privateKey", "").length() > 64 * 1024
+                    || s.optString("keyPassphrase", "").length() > 1024) {
+                throw new Exception("迁移包条目字段过长，已拒绝导入");
+            }
+        }
 
         JSONObject cur = loadStore();
         JSONArray curArr = cur.optJSONArray("servers");
@@ -580,6 +637,19 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
             target.put("keyPassphrase", "");
         }
         String newKey = o.optString("privateKey", "");
+        if (newKey.length() > 64 * 1024) throw new Exception("私钥文本过长");
+        // 生成钥匙挂载：私钥从未离开 native，凭 generatedKeyId 从加密暂存取。
+        String genId = o.optString("generatedKeyId", "");
+        if (newKey.length() == 0 && genId.length() > 0) {
+            JSONObject pending = store.optJSONObject("pendingKeys");
+            JSONObject entry = pending == null ? null : pending.optJSONObject(genId);
+            if (entry == null) {
+                throw new Exception("生成的密钥已过期，请重新生成");
+            }
+            newKey = entry.optString("privateKey", "");
+            pending.remove(genId);
+            if (newKey.length() == 0) throw new Exception("生成的密钥已过期，请重新生成");
+        }
         if (newKey.length() > 0) {
             // 换钥：口令按本次表单为准（无口令即空），先校验可解析/口令对再落盘
             String pass = o.optString("keyPassphrase", "");
@@ -661,9 +731,40 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
             }
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             kp.writePrivateKey(baos);
-            return new JSONObject()
+            String pub = publicKeyLine(kp);
+            // 私钥不回传 JS（C-16）：暂存进加密存档的 pendingKeys，页面保存
+            // 服务器时带 generatedKeyId，native 直接挂上并删暂存。只回公钥。
+            String genId = UUID.randomUUID().toString();
+            JSONObject store = loadStore();
+            JSONObject pending = store.optJSONObject("pendingKeys");
+            if (pending == null) {
+                pending = new JSONObject();
+                store.put("pendingKeys", pending);
+            }
+            // 清理过期暂存（24 小时）并限量，防刷 genKeyPair 撑爆存档。
+            long now = System.currentTimeMillis();
+            java.util.List<String> drop = new java.util.ArrayList<>();
+            java.util.Iterator<String> keys = pending.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                JSONObject v = pending.optJSONObject(k);
+                if (v == null || now - v.optLong("createdAt", 0) > 24L * 3600 * 1000) {
+                    drop.add(k);
+                }
+            }
+            for (String k : drop) pending.remove(k);
+            while (pending.length() >= 5) {
+                java.util.Iterator<String> it = pending.keys();
+                if (!it.hasNext()) break;
+                pending.remove(it.next());
+            }
+            pending.put(genId, new JSONObject()
                     .put("privateKey", baos.toString("UTF-8"))
-                    .put("publicKey", publicKeyLine(kp));
+                    .put("createdAt", now));
+            saveStore(store);
+            return new JSONObject()
+                    .put("publicKey", pub)
+                    .put("generatedKeyId", genId);
         } finally {
             if (kp != null) kp.dispose();
         }
@@ -709,80 +810,113 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     }
 
     // ── TOFU 指纹校验（认证前） ─────────────────────────────
-    // JSch 在密钥交换后、发认证包之前调 check()：有存档指纹时必须一致，
+    // JSch 在密钥交换后、发认证包之前调 check()：有存档记录时必须一致，
     // 否则返回 CHANGED、JSch 立即抛错断开，密码/私钥根本不会发出去。
-    // 无存档（首次）返回 NOT_INCLUDED，JSch（StrictHostKeyChecking=no）
-    // 随后调 add() 把指纹落盘——与旧「连上后记录」同格式（同一个
-    // HostKey.getFingerPrint），旧记录可直接沿用。
+    // 存档格式（C-27）：完整公钥 blob（base64），比对本体而非 MD5 指纹；
+    // 显示用 SHA256 指纹。旧版 MD5 指纹记录首次校验通过后自动升级为全公钥。
+    // 读档/落盘失败一律 fail-closed 报错，绝不静默按首次连接放行。
+    private static String sha256Fp(byte[] keyBlob) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(keyBlob);
+        return "SHA256:" + Base64.encodeToString(digest, Base64.NO_WRAP).replace("=", "");
+    }
+
     private final class TofuHostKeys implements HostKeyRepository {
         private final JSch jsch;
         private final String hkKey; // host:port，存档 hostKeys 的键
-        private final boolean acceptNew; // 用户已在页面确认信任新指纹
+        private final boolean acceptNew; // 页面已确认信任新指纹（两步确认）
+        private final String acceptFp; // 页面带回的待确认 SHA256 指纹
         volatile String mismatchKnown;
         volatile String mismatchActual;
+        volatile String storeError;
 
         TofuHostKeys(JSch jsch, String host, int port, boolean acceptNew) {
+            this(jsch, host, port, acceptNew, "");
+        }
+
+        TofuHostKeys(JSch jsch, String host, int port, boolean acceptNew, String acceptFp) {
             this.jsch = jsch;
             this.hkKey = host + ":" + port;
             this.acceptNew = acceptNew;
+            this.acceptFp = acceptFp == null ? "" : acceptFp;
         }
 
-        private String knownFp() {
-            try {
-                JSONObject keys = loadStore().optJSONObject("hostKeys");
-                return keys == null ? "" : keys.optString(hkKey, "");
-            } catch (Exception e) {
-                return "";
+        /** 读存档记录；失败抛异常（调用方 fail-closed），不返回空冒充首次。 */
+        private String knownRecord() throws Exception {
+            JSONObject keys = loadStore().optJSONObject("hostKeys");
+            return keys == null ? "" : keys.optString(hkKey, "");
+        }
+
+        /** 落盘并回读确认；失败抛异常。 */
+        private void persistRecord(String record) throws Exception {
+            JSONObject store = loadStore();
+            JSONObject keys = store.optJSONObject("hostKeys");
+            if (keys == null) {
+                keys = new JSONObject();
+                store.put("hostKeys", keys);
+            }
+            keys.put(hkKey, record);
+            saveStore(store);
+            if (!record.equals(knownRecord())) {
+                throw new Exception("主机指纹记录落盘失败");
             }
         }
 
-        private void persistFp(String fp) {
-            if (fp == null || fp.length() == 0) return;
-            try {
-                JSONObject store = loadStore();
-                JSONObject keys = store.optJSONObject("hostKeys");
-                if (keys == null) {
-                    keys = new JSONObject();
-                    store.put("hostKeys", keys);
-                }
-                keys.put(hkKey, fp);
-                saveStore(store);
-            } catch (Exception ignore) {
+        private boolean acceptConfirmed(String actualFp) {
+            if (!acceptNew || acceptFp.isEmpty() || !acceptFp.equals(actualFp)) {
+                return false;
             }
+            String pending = PENDING_HOSTKEY.get(hkKey);
+            if (pending == null) return false;
+            String[] parts = pending.split("\\|", 2);
+            long ts = 0;
+            try {
+                ts = Long.parseLong(parts[1]);
+            } catch (Exception ignored) {
+            }
+            boolean ok = parts[0].equals(actualFp)
+                    && System.currentTimeMillis() - ts < 600_000;
+            if (ok) PENDING_HOSTKEY.remove(hkKey);
+            return ok;
         }
 
         @Override
         public int check(String host, byte[] key) {
-            String known = knownFp();
-            if (known.length() == 0) return NOT_INCLUDED;
-            final String actual;
             try {
-                actual = new HostKey(host, key).getFingerPrint(jsch);
-            } catch (Exception e) {
-                // 远端指纹算不出来：已有存档指纹时按不一致处理（fail-closed）
-                if (!acceptNew) {
-                    mismatchKnown = known;
-                    mismatchActual = "(无法计算)";
-                    return CHANGED;
+                String actualKey = Base64.encodeToString(key, Base64.NO_WRAP);
+                String actualFp = sha256Fp(key);
+                String known = knownRecord();
+                if (known.length() == 0) {
+                    // 首次：记录完整公钥并确认落盘后才放行。
+                    persistRecord(actualKey);
+                    return OK;
                 }
-                return OK;
+                if (known.equals(actualKey)) return OK;
+                // 旧版 MD5 指纹记录：校验一致则升级为完整公钥。
+                boolean legacyMd5 = known.matches("([0-9a-fA-F]{2}:){15}[0-9a-fA-F]{2}");
+                if (legacyMd5) {
+                    String md5 = new HostKey(host, key).getFingerPrint(jsch);
+                    if (known.equalsIgnoreCase(md5)) {
+                        persistRecord(actualKey);
+                        return OK;
+                    }
+                }
+                if (acceptConfirmed(actualFp)) {
+                    persistRecord(actualKey);
+                    return OK;
+                }
+                mismatchKnown = legacyMd5 ? known : "(已记录的公钥)";
+                mismatchActual = actualFp;
+                PENDING_HOSTKEY.put(hkKey, actualFp + "|" + System.currentTimeMillis());
+                return CHANGED;
+            } catch (Exception e) {
+                storeError = "主机指纹校验/存档失败，已在认证前断开：" + msg(e);
+                return CHANGED;
             }
-            if (known.equals(actual)) return OK;
-            if (acceptNew) {
-                persistFp(actual);
-                return OK;
-            }
-            mismatchKnown = known;
-            mismatchActual = actual;
-            return CHANGED;
         }
 
         @Override
         public void add(HostKey hostkey, UserInfo ui) {
-            try {
-                persistFp(hostkey.getFingerPrint(jsch));
-            } catch (Exception ignore) {
-            }
+            // check() 里已记录并确认落盘，这里不再重复。
         }
 
         @Override
@@ -858,19 +992,23 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
             ss.setConfig(cfg);
             // 指纹校验前置到密钥交换阶段（认证之前）：不一致 JSch 直接抛错，
             // 密码/私钥不会发给冒充的服务器（旧实现是认证后才比对、且异常静默放行）。
+            // acceptNewHostKey 单独不生效：必须带回上次不一致时 native 记录的
+            // 待确认指纹（两步确认，C-16 包侧加固；宿主确认弹窗需宿主组做）。
             TofuHostKeys tofu = new TofuHostKeys(jsch, host, port,
-                    opts.optBoolean("acceptNewHostKey", false));
+                    opts.optBoolean("acceptNewHostKey", false),
+                    opts.optString("acceptHostKeyFp", ""));
             ss.setHostKeyRepository(tofu);
             try {
                 ss.connect(20000);
             } catch (JSchException e) {
-                if (tofu.mismatchActual != null) {
+                if (tofu.mismatchActual != null || tofu.storeError != null) {
                     try {
                         ss.disconnect();
                     } catch (Exception ignore) {
                     }
-                    callback.onResult(false, null,
-                            "主机指纹与上次记录不一致，已在认证前断开防冒充。\n记录："
+                    callback.onResult(false, null, tofu.storeError != null
+                            ? tofu.storeError
+                            : "主机指纹与上次记录不一致，已在认证前断开防冒充。\n记录："
                                     + tofu.mismatchKnown + "\n现在：" + tofu.mismatchActual);
                     return;
                 }
@@ -905,8 +1043,19 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
             int n;
             while ((n = in.read(buf)) != -1) {
                 if (n > 0) {
+                    // pending 上限 1MB（C-24）：先冲刷，仍超限则丢弃旧输出
+                    // 并标记，远端高速输出不把内存撑爆。
                     synchronized (pending) {
+                        if (pending.size() + n > 1024 * 1024) {
+                            pending.reset();
+                            byte[] mark = "\r\n[输出过多，已丢弃一部分]\r\n"
+                                    .getBytes(StandardCharsets.UTF_8);
+                            pending.write(mark, 0, mark.length);
+                        }
                         pending.write(buf, 0, n);
+                    }
+                    if (pending.size() > 256 * 1024) {
+                        flushPending();
                     }
                 }
             }
@@ -1029,6 +1178,65 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
         return s;
     }
 
+    /** 输出上限流（C-24）：超限丢弃，不整包进内存。 */
+    private static ByteArrayOutputStream cappedStream(final int cap) {
+        return new ByteArrayOutputStream() {
+            @Override
+            public synchronized void write(byte[] b, int off, int len) {
+                int room = cap - size();
+                if (room > 0) super.write(b, off, Math.min(len, room));
+            }
+
+            @Override
+            public synchronized void write(int b) {
+                if (size() < cap) super.write(b);
+            }
+        };
+    }
+
+    // 一键功能远端目录（C-14）：每轮 mktemp -d 随机目录（700），pidfile/log/
+    // 脚本都在随机目录里；指针文件放 $HOME/.cache/sshtty/<tool>.dir（700 目录，
+    // 拒符号链接），状态读取按指针找目录并校验形态与非链接。
+    private static String oneClickStartCmd(String tool, String pidName, String launchBody) {
+        return "BASE=\"$HOME/.cache/sshtty\"; "
+                + "[ ! -L \"$BASE\" ] && mkdir -p \"$BASE\" && [ ! -L \"$BASE\" ] && chmod 700 \"$BASE\" "
+                + "|| { echo BASEFAIL; exit 0; }; "
+                + "PTR=\"$BASE/" + tool + ".dir\"; "
+                + "if [ -f \"$PTR\" ] && [ ! -L \"$PTR\" ]; then D=\"$(cat \"$PTR\" 2>/dev/null)\"; "
+                + "case \"$D\" in /tmp/tmp.*) "
+                + "if [ -d \"$D\" ] && [ ! -L \"$D\" ] && [ -f \"$D/" + pidName + "\" ] "
+                + "&& kill -0 \"$(cat \"$D/" + pidName + "\" 2>/dev/null)\" 2>/dev/null; "
+                + "then echo ALREADY; exit 0; fi;; esac; fi; "
+                + "D=\"$(mktemp -d)\" || { echo MKFAIL; exit 0; }; chmod 700 \"$D\"; "
+                + "printf '%s' \"$D\" > \"$PTR.tmp.$$\" && mv -f \"$PTR.tmp.$$\" \"$PTR\"; "
+                + "cd \"$D\" || { echo CDFAIL; exit 0; }; "
+                + launchBody;
+    }
+
+    private static String oneClickStateCmd(String tool, String pidName, String logName,
+                                           String middle, int tailBytes) {
+        return "BASE=\"$HOME/.cache/sshtty\"; "
+                + "D=\"$(cat \"$BASE/" + tool + ".dir\" 2>/dev/null)\"; "
+                + "case \"$D\" in /tmp/tmp.*) ;; *) echo IDLE; echo __TAIL__; exit 0;; esac; "
+                + "if [ ! -d \"$D\" ] || [ -L \"$D\" ]; then echo IDLE; echo __TAIL__; exit 0; fi; "
+                + "if [ -f \"$D/" + pidName + "\" ] "
+                + "&& kill -0 \"$(cat \"$D/" + pidName + "\" 2>/dev/null)\" 2>/dev/null; "
+                + "then echo RUNNING; else echo IDLE; fi; "
+                + middle
+                + "echo __TAIL__; tail -c " + tailBytes + " \"$D/" + logName + "\" 2>/dev/null";
+    }
+
+    /**
+     * 远端脚本下载（C-12）：只走 HTTPS、限时限大小、验 shebang，失败明确
+     * DOWNLOADFAIL 不回退其它来源。注：TQ/融合怪/IP 体检/NQ 上游无可离线
+     * 核实的固定 tag/sha256（见报告），URL 仍为上游主分支，这是残留风险。
+     */
+    private static String downloadScript(String file, String url) {
+        return "curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 "
+                + "--max-filesize 10485760 -o " + file + " " + url
+                + " && [ -s " + file + " ] && [ \"$(head -c 2 " + file + ")\" = '#!' ]";
+    }
+
     private String runExec(JSONObject srv, String command, int timeoutSec) throws Exception {
         JSch jsch = new JSch();
         Session ss = jsch.getSession(srv.optString("user", "root"),
@@ -1049,8 +1257,8 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
             com.jcraft.jsch.ChannelExec ch =
                     (com.jcraft.jsch.ChannelExec) ss.openChannel("exec");
             ch.setCommand(command);
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            ByteArrayOutputStream err = new ByteArrayOutputStream();
+            ByteArrayOutputStream out = cappedStream(1024 * 1024);
+            ByteArrayOutputStream err = cappedStream(256 * 1024);
             ch.setOutputStream(out);
             ch.setErrStream(err);
             ch.connect(15000);
@@ -1085,14 +1293,12 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
             JSONObject srv = credsFor(opts);
             // 存活判定用 pidfile（v1 踩坑：pgrep -f 模式会匹配到 exec 自身的命令行
             // ——命令文本里就含 runTcpQuality.sh 字样，误报 ALREADY 永不启动）。
-            String cmd = "mkdir -p /tmp/sshtty-tq && cd /tmp/sshtty-tq && "
-                    + "if [ -f tq.pid ] && kill -0 $(cat tq.pid) 2>/dev/null; then echo ALREADY; "
-                    + "else (curl -fsSL -o runTcpQuality.sh "
-                    + "https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh "
-                    + "|| curl -fsSL -o runTcpQuality.sh https://tcpquality.ibsgss.uk/run) && "
-                    + "mv -f tq.log tq-prev.log 2>/dev/null; "
-                    + "nohup env TERM=xterm-256color bash runTcpQuality.sh --all "
-                    + "> tq.log 2>&1 < /dev/null & echo $! > tq.pid; echo STARTED; fi";
+            String cmd = oneClickStartCmd("tq", "tq.pid",
+                    "if " + downloadScript("runTcpQuality.sh",
+                            "https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh")
+                            + "; then nohup env TERM=xterm-256color bash runTcpQuality.sh --all "
+                            + "> tq.log 2>&1 < /dev/null & echo $! > tq.pid; echo STARTED; "
+                            + "else echo DOWNLOADFAIL; fi");
             String r = runExec(srv, cmd, 90).trim();
             callback.onResult(true, new JSONObject()
                     .put("started", r.contains("STARTED"))
@@ -1117,11 +1323,9 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doTqState(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "if [ -f /tmp/sshtty-tq/tq.pid ] && kill -0 $(cat /tmp/sshtty-tq/tq.pid) 2>/dev/null; "
-                    + "then echo RUNNING; else echo IDLE; fi; "
-                    + "grep -aoE 'https://tcpquality[.]ibsgss[.]uk/r/[A-Za-z0-9_-]+' "
-                    + "/tmp/sshtty-tq/tq.log 2>/dev/null | tail -1; "
-                    + "echo __TAIL__; tail -c 1500 /tmp/sshtty-tq/tq.log 2>/dev/null";
+            String cmd = oneClickStateCmd("tq", "tq.pid", "tq.log",
+                    "grep -aoE 'https://tcpquality[.]ibsgss[.]uk/r/[A-Za-z0-9_-]+' "
+                            + "\"$D/tq.log\" 2>/dev/null | tail -1; ", 1500);
             String r = runExec(srv, cmd, 30);
             boolean running = r.startsWith("RUNNING");
             String url = "";
@@ -1150,14 +1354,12 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doEcsStart(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "mkdir -p /tmp/sshtty-ecs && cd /tmp/sshtty-ecs && "
-                    + "if [ -f ecs.pid ] && kill -0 $(cat ecs.pid) 2>/dev/null; then echo ALREADY; "
-                    + "else (curl -fsSL -o ecs.sh "
-                    + "https://gitlab.com/spiritysdx/za/-/raw/main/ecs.sh "
-                    + "|| wget -qO ecs.sh https://gitlab.com/spiritysdx/za/-/raw/main/ecs.sh) && "
-                    + "mv -f ecs.log ecs-prev.log 2>/dev/null; "
-                    + "nohup env TERM=xterm-256color bash ecs.sh -m 1 "
-                    + "> ecs.log 2>&1 < /dev/null & echo $! > ecs.pid; echo STARTED; fi";
+            String cmd = oneClickStartCmd("ecs", "ecs.pid",
+                    "if " + downloadScript("ecs.sh",
+                            "https://gitlab.com/spiritysdx/za/-/raw/main/ecs.sh")
+                            + "; then nohup env TERM=xterm-256color bash ecs.sh -m 1 "
+                            + "> ecs.log 2>&1 < /dev/null & echo $! > ecs.pid; echo STARTED; "
+                            + "else echo DOWNLOADFAIL; fi");
             String r = runExec(srv, cmd, 90).trim();
             callback.onResult(true, new JSONObject()
                     .put("started", r.contains("STARTED"))
@@ -1172,11 +1374,9 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doEcsState(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "if [ -f /tmp/sshtty-ecs/ecs.pid ] && kill -0 $(cat /tmp/sshtty-ecs/ecs.pid) 2>/dev/null; "
-                    + "then echo RUNNING; else echo IDLE; fi; "
-                    + "grep -aoE '(h)?paste[.]spiritlhl[.]net/#/show/[A-Za-z0-9]+' "
-                    + "/tmp/sshtty-ecs/ecs.log 2>/dev/null | tail -1; "
-                    + "echo __TAIL__; tail -c 1500 /tmp/sshtty-ecs/ecs.log 2>/dev/null";
+            String cmd = oneClickStateCmd("ecs", "ecs.pid", "ecs.log",
+                    "grep -aoE '(h)?paste[.]spiritlhl[.]net/#/show/[A-Za-z0-9]+' "
+                            + "\"$D/ecs.log\" 2>/dev/null | tail -1; ", 1500);
             String r = runExec(srv, cmd, 30);
             boolean running = r.startsWith("RUNNING");
             // 融合怪跑完默认生成分享短链（paste.spiritlhl.net/#/show/<id>，http/https
@@ -1207,14 +1407,12 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doIpqStart(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "mkdir -p /tmp/sshtty-ipq && cd /tmp/sshtty-ipq && "
-                    + "if [ -f ipq.pid ] && kill -0 $(cat ipq.pid) 2>/dev/null; then echo ALREADY; "
-                    + "else (curl -fsSL -o ipq.sh "
-                    + "https://raw.githubusercontent.com/xykt/IPQuality/main/ip.sh "
-                    + "|| curl -sL -o ipq.sh https://IP.Check.Place) && "
-                    + "mv -f ipq.log ipq-prev.log 2>/dev/null; "
-                    + "nohup env TERM=xterm-256color bash ipq.sh -y "
-                    + "> ipq.log 2>&1 < /dev/null & echo $! > ipq.pid; echo STARTED; fi";
+            String cmd = oneClickStartCmd("ipq", "ipq.pid",
+                    "if " + downloadScript("ipq.sh",
+                            "https://raw.githubusercontent.com/xykt/IPQuality/main/ip.sh")
+                            + "; then nohup env TERM=xterm-256color bash ipq.sh -y "
+                            + "> ipq.log 2>&1 < /dev/null & echo $! > ipq.pid; echo STARTED; "
+                            + "else echo DOWNLOADFAIL; fi");
             String r = runExec(srv, cmd, 90).trim();
             callback.onResult(true, new JSONObject()
                     .put("started", r.contains("STARTED"))
@@ -1229,11 +1427,9 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doIpqState(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "if [ -f /tmp/sshtty-ipq/ipq.pid ] && kill -0 $(cat /tmp/sshtty-ipq/ipq.pid) 2>/dev/null; "
-                    + "then echo RUNNING; else echo IDLE; fi; "
-                    + "grep -aoE 'Report[.]Check[.]Place/ip/[A-Za-z0-9]+[.]svg' "
-                    + "/tmp/sshtty-ipq/ipq.log 2>/dev/null | tail -1; "
-                    + "echo __TAIL__; tail -c 1500 /tmp/sshtty-ipq/ipq.log 2>/dev/null";
+            String cmd = oneClickStateCmd("ipq", "ipq.pid", "ipq.log",
+                    "grep -aoE 'Report[.]Check[.]Place/ip/[A-Za-z0-9]+[.]svg' "
+                            + "\"$D/ipq.log\" 2>/dev/null | tail -1; ", 1500);
             String r = runExec(srv, cmd, 30);
             boolean running = r.startsWith("RUNNING");
             // 体检跑完在日志尾打印报告链接（Report.Check.Place/ip/<id>.svg），
@@ -1265,12 +1461,11 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doNqStart(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "mkdir -p /tmp/sshtty-nq && cd /tmp/sshtty-nq && "
-                    + "if [ -f nq.pid ] && kill -0 $(cat nq.pid) 2>/dev/null; then echo ALREADY; "
-                    + "else (curl -fsSL -o nq.sh https://run.nodequality.com) && "
-                    + "mv -f nq.log nq-prev.log 2>/dev/null; "
-                    + "nohup env TERM=xterm-256color bash nq.sh "
-                    + "> nq.log 2>&1 < /dev/null & echo $! > nq.pid; echo STARTED; fi";
+            String cmd = oneClickStartCmd("nq", "nq.pid",
+                    "if " + downloadScript("nq.sh", "https://run.nodequality.com")
+                            + "; then nohup env TERM=xterm-256color bash nq.sh "
+                            + "> nq.log 2>&1 < /dev/null & echo $! > nq.pid; echo STARTED; "
+                            + "else echo DOWNLOADFAIL; fi");
             String r = runExec(srv, cmd, 90).trim();
             callback.onResult(true, new JSONObject()
                     .put("started", r.contains("STARTED"))
@@ -1285,11 +1480,9 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doNqState(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "if [ -f /tmp/sshtty-nq/nq.pid ] && kill -0 $(cat /tmp/sshtty-nq/nq.pid) 2>/dev/null; "
-                    + "then echo RUNNING; else echo IDLE; fi; "
-                    + "grep -aoE 'nodequality[.]com/r/[A-Za-z0-9]+' "
-                    + "/tmp/sshtty-nq/nq.log 2>/dev/null | tail -1; "
-                    + "echo __TAIL__; tail -c 1500 /tmp/sshtty-nq/nq.log 2>/dev/null";
+            String cmd = oneClickStateCmd("nq", "nq.pid", "nq.log",
+                    "grep -aoE 'nodequality[.]com/r/[A-Za-z0-9]+' "
+                            + "\"$D/nq.log\" 2>/dev/null | tail -1; ", 1500);
             String r = runExec(srv, cmd, 30);
             boolean running = r.startsWith("RUNNING");
             String url = "";
@@ -1330,14 +1523,14 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doCfStart(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "mkdir -p /tmp/sshtty-cf && cd /tmp/sshtty-cf && "
-                    + "if [ -f cf.pid ] && kill -0 $(cat cf.pid) 2>/dev/null; then echo ALREADY; "
-                    + "elif [ ! -f /root/.cf.ini ]; then echo NEEDTOKEN; "
-                    + "elif curl -fsSL -o cf-node-oneclick.sh " + CF_SCRIPT_URL + "; then "
-                    + "mv -f cf.log cf-prev.log 2>/dev/null; "
-                    + "nohup env TERM=xterm-256color bash cf-node-oneclick.sh "
-                    + "> cf.log 2>&1 < /dev/null & echo $! > cf.pid; echo STARTED; "
-                    + "else echo DOWNLOADFAIL; fi";
+            // CF 脚本仍从本仓 main 拉取（C-12 残留）：正解是把脚本打进功能包
+            // 经 SSH 投递，但 build-pack.sh/pack.json 属宿主组，见报告。
+            String cmd = oneClickStartCmd("cf", "cf.pid",
+                    "if [ ! -f /root/.cf.ini ]; then echo NEEDTOKEN; "
+                            + "elif " + downloadScript("cf-node-oneclick.sh", CF_SCRIPT_URL) + "; then "
+                            + "nohup env TERM=xterm-256color bash cf-node-oneclick.sh "
+                            + "> cf.log 2>&1 < /dev/null & echo $! > cf.pid; echo STARTED; "
+                            + "else echo DOWNLOADFAIL; fi");
             String r = runExec(srv, cmd, 90).trim();
             callback.onResult(true, new JSONObject()
                     .put("started", r.contains("STARTED"))
@@ -1353,14 +1546,12 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doCfState(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "if [ -f /tmp/sshtty-cf/cf.pid ] && kill -0 $(cat /tmp/sshtty-cf/cf.pid) 2>/dev/null; "
-                    + "then echo RUNNING; else echo IDLE; fi; "
-                    + "grep -aoE 'https://node-hk[.]suanran9527[.]com/sub/[A-Za-z0-9._-]+' "
-                    + "/tmp/sshtty-cf/cf.log 2>/dev/null | tail -1; "
-                    + "grep -aoE 'vless://[^ ]+' "
-                    + "/tmp/sshtty-cf/cf.log 2>/dev/null | tail -1; "
-                    + "grep -q '找不到 /root/.cf.ini' /tmp/sshtty-cf/cf.log 2>/dev/null && echo NEEDTOKEN; "
-                    + "echo __TAIL__; tail -c 1500 /tmp/sshtty-cf/cf.log 2>/dev/null";
+            String cmd = oneClickStateCmd("cf", "cf.pid", "cf.log",
+                    "grep -aoE 'https://node-hk[.]suanran9527[.]com/sub/[A-Za-z0-9._-]+' "
+                            + "\"$D/cf.log\" 2>/dev/null | tail -1; "
+                            + "grep -aoE 'vless://[^ ]+' \"$D/cf.log\" 2>/dev/null | tail -1; "
+                            + "grep -q '找不到 /root/.cf.ini' \"$D/cf.log\" 2>/dev/null && echo NEEDTOKEN; ",
+                    1500);
             String r = runExec(srv, cmd, 30);
             boolean running = r.startsWith("RUNNING");
             boolean needsToken = r.contains("NEEDTOKEN");
@@ -1400,8 +1591,15 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void importSubscription(JSONObject opts, PackCallback callback) {
         try {
             String url = opts.getString("url").trim();
-            if (url.isEmpty()) {
-                throw new IllegalArgumentException("订阅链接为空");
+            if (url.isEmpty() || url.length() > 2048
+                    || url.chars().anyMatch(c -> c <= 0x20 || c == 0x7f)) {
+                throw new IllegalArgumentException("订阅链接不合法");
+            }
+            java.net.URI parsed = new java.net.URI(url);
+            if (!"http".equalsIgnoreCase(parsed.getScheme())
+                    && !"https".equalsIgnoreCase(parsed.getScheme())
+                    || parsed.getHost() == null) {
+                throw new IllegalArgumentException("订阅链接只支持 http/https");
             }
             String clashUrl = url + (url.contains("?") ? "&" : "?") + "format=clash";
             String deep = "clash://install-config?url="
@@ -1458,17 +1656,15 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
                         + "tune --role proxy --bw " + bw + " >> tune.log 2>&1 < /dev/null & "
                         + "echo $! > tune.pid; echo STARTED; ";
             }
-            String cmd = "mkdir -p /tmp/sshtty-tcpfit /var/lib/tcpfit && "
-                    + "touch /var/lib/tcpfit/no-telemetry && cd /tmp/sshtty-tcpfit && "
-                    + "if [ -f tune.pid ] && kill -0 $(cat tune.pid) 2>/dev/null; then echo ALREADY; else "
-                    + "if [ ! -f tcpfit.sh ]; then curl -fsSL -o tcpfit.sh " + TCPFIT_URL + "; fi; "
-                    + "if echo \"" + TCPFIT_SHA256 + "  tcpfit.sh\" | sha256sum -c - 2>/dev/null | grep -q OK; then "
-                    + "mv -f tune.log tune-prev.log 2>/dev/null; "
-                    + "{ echo '== 调前留底 =='; tc qdisc show 2>/dev/null; ip route show 2>/dev/null | head -5; "
-                    + "sysctl net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max 2>/dev/null; "
-                    + "echo '== 开始调优 =='; } > tune.log; "
-                    + launch
-                    + "else echo BADSHA; fi; fi";
+            String cmd = oneClickStartCmd("tcpfit", "tune.pid",
+                    "mkdir -p /var/lib/tcpfit && touch /var/lib/tcpfit/no-telemetry; "
+                            + "if " + downloadScript("tcpfit.sh", TCPFIT_URL) + "; then "
+                            + "if echo \"" + TCPFIT_SHA256 + "  tcpfit.sh\" | sha256sum -c - 2>/dev/null | grep -q OK; then "
+                            + "{ echo '== 调前留底 =='; tc qdisc show 2>/dev/null; ip route show 2>/dev/null | head -5; "
+                            + "sysctl net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max 2>/dev/null; "
+                            + "echo '== 开始调优 =='; } > tune.log; "
+                            + launch
+                            + "else echo BADSHA; fi; else echo DOWNLOADFAIL; fi");
             String r = runExec(srv, cmd, 90).trim();
             callback.onResult(true, new JSONObject()
                     .put("started", r.contains("STARTED"))
@@ -1486,11 +1682,10 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doTuneState(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "if [ -f /tmp/sshtty-tcpfit/tune.pid ] && kill -0 $(cat /tmp/sshtty-tcpfit/tune.pid) 2>/dev/null; "
-                    + "then echo RUNNING; else echo IDLE; fi; "
-                    + "echo __SYSCTL__; sysctl net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max 2>/dev/null; "
-                    + "tc qdisc show 2>/dev/null | head -4; grep ^RECOMMEND= /var/lib/tcpfit/sweep.result 2>/dev/null; "
-                    + "echo __TAIL__; tail -c 1800 /tmp/sshtty-tcpfit/tune.log 2>/dev/null";
+            String cmd = oneClickStateCmd("tcpfit", "tune.pid", "tune.log",
+                    "echo __SYSCTL__; sysctl net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max 2>/dev/null; "
+                            + "tc qdisc show 2>/dev/null | head -4; grep ^RECOMMEND= /var/lib/tcpfit/sweep.result 2>/dev/null; ",
+                    1800);
             String r = runExec(srv, cmd, 30);
             boolean running = r.startsWith("RUNNING");
             String sysctl = "";
@@ -1512,9 +1707,12 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
     private void doTuneRollback(JSONObject opts, PackCallback callback) {
         try {
             JSONObject srv = credsFor(opts);
-            String cmd = "cd /tmp/sshtty-tcpfit && "
-                    + "if [ -f tune.pid ] && kill -0 $(cat tune.pid) 2>/dev/null; then echo BUSY; "
-                    + "elif [ ! -f tcpfit.sh ]; then echo NOSCRIPT; "
+            String cmd = "D=\"$(cat \"$HOME/.cache/sshtty/tcpfit.dir\" 2>/dev/null)\"; "
+                    + "case \"$D\" in /tmp/tmp.*) ;; *) echo NOSCRIPT; exit 0;; esac; "
+                    + "if [ ! -d \"$D\" ] || [ -L \"$D\" ]; then echo NOSCRIPT; exit 0; fi; "
+                    + "cd \"$D\" || { echo NOSCRIPT; exit 0; }; "
+                    + "if [ -f tune.pid ] && kill -0 \"$(cat tune.pid 2>/dev/null)\" 2>/dev/null; then echo BUSY; "
+                    + "elif [ ! -f tcpfit.sh ] || [ -L tcpfit.sh ]; then echo NOSCRIPT; "
                     + "elif echo \"" + TCPFIT_SHA256 + "  tcpfit.sh\" | sha256sum -c - 2>/dev/null | grep -q OK; then "
                     + "{ echo '== 回滚调优 =='; } >> tune.log; "
                     + "nohup env TCPFIT_NO_TELEMETRY=1 TERM=xterm-256color bash tcpfit.sh rollback "

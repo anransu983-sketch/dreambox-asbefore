@@ -24,6 +24,7 @@ package com.suanran.dreambox.runtime.api.root
 import android.content.Context
 import android.content.Intent
 import android.os.IInterface
+import android.util.Log
 import com.suanran.dreambox.core.appContextOrSelf
 import com.suanran.dreambox.core.model.Provider
 import com.suanran.dreambox.core.model.proxy.ProxyGroup
@@ -57,6 +58,14 @@ inline fun <reified T> rootTunDecode(json: String): T = RootTunJson.Default.deco
 @Serializable
 data class RootTunStatus(
     val state: RuntimePhase = RuntimePhase.Idle,
+    /**
+     * Derived from [state] (`state.isActiveOrStopping`; note this is wider
+     * than [com.suanran.dreambox.runtime.api.contract.RuntimeSnapshot.running],
+     * which is Running-only). Kept as a constructor property for
+     * serialization/`copy(running = …)` compatibility, so a bare
+     * `copy(state = …)` can desync it — publishers go through [normalized]
+     * (RootTunStatusFlow and the root-side store already do).
+     */
     val running: Boolean = state.isActiveOrStopping,
     val lastError: String? = null,
     val profileUuid: String? = null,
@@ -74,6 +83,11 @@ data class RootTunStatus(
     /** A root session counts as live while its phase is active/stopping or the runtime is ready. */
     val isSessionActive: Boolean
         get() = state.isActiveOrStopping || runtimeReady
+
+    /** B-53: re-derive [running] from [state]; identity if already in sync. */
+    fun normalized(): RootTunStatus =
+        if (running == state.isActiveOrStopping) this
+        else copy(running = state.isActiveOrStopping)
 }
 
 @Serializable
@@ -150,6 +164,20 @@ interface RootTunBindingContract {
         onBinderFailure: (() -> T)? = null,
         block: (Any) -> T,
     ): T
+
+    /**
+     * Query-if-running (D-20): like [remoteCall] but only against an
+     * already-running root process. When none exists (or its binder is
+     * dead), returns [fallback] instead of binding — binding launches the
+     * root process, so a status/traffic poll after stop would resurrect it
+     * as an idle orphan. Read-only queries must use this; start/stop/reload
+     * keep [remoteCall]/[bind].
+     */
+    suspend fun <T> queryCall(
+        context: Context,
+        fallback: () -> T,
+        block: (Any) -> T,
+    ): T
     suspend fun bind(context: Context): Any
     fun cachedBinder(context: Context): Any?
     fun createIntent(context: Context): Intent
@@ -170,20 +198,53 @@ interface RootTunBindingContract {
  *  - its own optimistic/pull updates ([update]/[markIdle]).
  */
 object RootTunStatusFlow {
+    private const val TAG = "RootTunStatusFlow"
     private val _flow = MutableStateFlow(RootTunStatus())
     val flow: StateFlow<RootTunStatus> = _flow.asStateFlow()
 
-    @Volatile private var seeded = false
+    // B-51: every read-modify-write of the flow and its seq bookkeeping is
+    // serialised under [lock]; previously the seq check and the assignment
+    // were separate steps, so concurrent push/pull could apply out of order.
+    private val lock = Any()
+    private var seeded = false // guarded by lock
+    private var hasUpdate = false // guarded by lock: any update() applied
+    // Highest root seq accepted in the current epoch. Kept separately from
+    // the flow value so a local markIdle (seq == 0) cannot reset the floor
+    // and let a stale pull resurrect the stopped session.
+    private var seqFloor = 0L // guarded by lock
+    // Newest session start seen; distinguishes a root-process restart whose
+    // seq restarted from a merely stale pull with a smaller seq.
+    private var maxStartedAt = 0L // guarded by lock
 
     fun ensureSeeded(context: Context) {
-        if (seeded) return
-        synchronized(this) {
+        synchronized(lock) {
             if (seeded) return
             val factory = RuntimeServiceContractRegistry.rootTunStateStoreFactory
-            if (factory != null) {
-                _flow.value = factory.create(context.appContextOrSelf).snapshot()
+            if (factory == null) {
+                // B-51: contracts not registered yet — do not latch `seeded`,
+                // a later call must still be able to seed.
+                return
             }
+            val seed = runCatching {
+                factory.create(context.appContextOrSelf).snapshot()
+            }.onFailure { error ->
+                Log.w(TAG, "Failed to seed root status from store", error)
+            }.getOrNull() ?: return
             seeded = true
+            if (hasUpdate) {
+                // B-51: a push/local update already landed; the durable seed
+                // is by construction no fresher and must not overwrite it.
+                // Still adopt its seq/startedAt as bookkeeping floors so a
+                // stale pull cannot resurrect a session a local markIdle
+                // already closed before seeding happened.
+                seqFloor = maxOf(seqFloor, seed.seq)
+                maxStartedAt = maxOf(maxStartedAt, seed.startedAt ?: 0L)
+                return
+            }
+            val normalized = seed.normalized()
+            _flow.value = normalized
+            seqFloor = maxOf(seqFloor, normalized.seq)
+            maxStartedAt = maxOf(maxStartedAt, normalized.startedAt ?: 0L)
         }
     }
 
@@ -193,10 +254,61 @@ object RootTunStatusFlow {
     }
 
     fun update(status: RootTunStatus) {
-        // Root-stamped statuses (seq > 0) apply in order only; a slow pull result must not resurrect an older phase over a fresher push.
-        // Locally built statuses (seq == 0, or copies of the current value) always apply.
-        if (status.seq != 0L && status.seq < _flow.value.seq) return
-        _flow.value = status.copy(running = status.state.isActiveOrStopping)
+        synchronized(lock) {
+            val current = _flow.value
+            val normalized = status.normalized()
+            when {
+                normalized.seq == 0L -> {
+                    // Locally built status (optimistic update / markIdle).
+                    // Preserve the seq floor in the published value so older
+                    // root-stamped pulls stay rejected after a local stop.
+                    _flow.value = normalized.copy(seq = seqFloor)
+                    hasUpdate = true
+                    maxStartedAt = maxOf(maxStartedAt, normalized.startedAt ?: 0L)
+                }
+                normalized.seq >= seqFloor -> {
+                    _flow.value = normalized
+                    seqFloor = normalized.seq
+                    hasUpdate = true
+                    maxStartedAt = maxOf(maxStartedAt, normalized.startedAt ?: 0L)
+                }
+                isNewEpoch(normalized) -> {
+                    // Root process restarted and its seq restarted below our
+                    // floor (the publisher normally seeds seq from the
+                    // persisted store, so this is the store-cleared path).
+                    // A strictly newer session start proves this is a new
+                    // epoch rather than a stale pull: accept and re-floor.
+                    Log.i(
+                        TAG,
+                        "Accepting root status seq rollback ${normalized.seq} < $seqFloor " +
+                            "as new epoch (startedAt=${normalized.startedAt})",
+                    )
+                    _flow.value = normalized
+                    seqFloor = normalized.seq
+                    hasUpdate = true
+                    maxStartedAt = normalized.startedAt ?: maxStartedAt
+                }
+                else -> {
+                    // Stale pull/push from before the last accepted status.
+                    Log.d(
+                        TAG,
+                        "Ignoring stale root status seq=${normalized.seq} " +
+                            "state=${normalized.state} (floor=$seqFloor, current=${current.state})",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * A seq rollback is a new root epoch only if it belongs to a session
+     * that started after every session seen so far. Without an epoch id in
+     * the protocol this is the strongest available signal; a rollback with
+     * no/older startedAt is treated as stale and logged in [update].
+     */
+    private fun isNewEpoch(status: RootTunStatus): Boolean {
+        val startedAt = status.startedAt ?: return false
+        return status.state.isActiveOrStopping && startedAt > maxStartedAt
     }
 
     fun markIdle(error: String? = null) =
