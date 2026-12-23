@@ -1,8 +1,13 @@
 package com.suanran.pack.sshtty;
 
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -32,7 +37,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -64,6 +72,10 @@ import kotlin.jvm.functions.Function3;
  *   避免一处坏档把列表/保存/导入全堵死；恢复走迁移包导入或重新添加。
  * - 连接走 JSch shell 通道 + PTY（xterm-256color），输出经宿主 emit 实时推给网页的
  *   xterm.js；输入/改尺寸走桥方法。主机指纹 TOFU：首次记录、之后比对、不一致断开报错。
+ * - 迁移包导出改文件（v22）：导出同时把同一份加密 JSON 写成文件存进系统
+ *   Download 目录（MediaStore，免权限；低版本退回应用外部目录），换机/跨 App
+ *   导入直接选文件，不再靠整段复制粘贴（长文本易截断导致解密失败）。文本
+ *   仍随结果返回作兜底；写文件失败不吞导出，结果里带 fileError 明示。
  * - 低危收尾（v18）：迁移包导出 PBKDF2 迭代升到 60 万；导入覆盖本机已有条目/
  *   指纹时计数并在结果里明示，不再静默回滚；构建脚本给两个依赖 jar 钉了 sha256。
  * - 指纹前置校验＋存档原子写（v17）：TOFU 比对改走 JSch HostKeyRepository，在密钥
@@ -425,7 +437,57 @@ public class SshTermPackEntry implements PackBridgeDispatcher {
                 .put("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
                 .put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
                 .put("ct", Base64.encodeToString(ct, Base64.NO_WRAP));
-        return new JSONObject().put("blob", blob.toString()).put("count", arr.length());
+        String blobText = blob.toString();
+        JSONObject result = new JSONObject().put("blob", blobText).put("count", arr.length());
+        // v22：同一份加密 JSON 落成文件存 Download，导入侧选文件即可，
+        // 不再靠整段复制粘贴（长文本截断/漏字符会直接解密失败）。
+        // 文件名由原生按时间生成、不接受页面传入，无路径穿越面。
+        // 写失败不让整次导出作废：文本兜底仍在，fileError 明示原因。
+        String fileName = "dreambox-sshtty-backup-"
+                + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())
+                + ".json";
+        try {
+            result.put("path", saveBackupFile(fileName, blobText.getBytes(StandardCharsets.UTF_8)));
+            result.put("fileName", fileName);
+        } catch (Exception e) {
+            result.put("fileError", msg(e));
+        }
+        return result;
+    }
+
+    /** 把迁移包文件写进系统 Download（API 29+ MediaStore 免权限，低版本退回应用外部目录）。 */
+    private String saveBackupFile(String name, byte[] bytes) throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentResolver cr = appContext.getContentResolver();
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            cv.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            cv.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new IllegalStateException("系统拒绝创建下载文件");
+            try (OutputStream out = cr.openOutputStream(uri)) {
+                if (out == null) throw new IllegalStateException("无法打开下载文件");
+                out.write(bytes);
+            } catch (Exception e) {
+                try {
+                    cr.delete(uri, null, null);
+                } catch (Exception ignored) {
+                }
+                throw e;
+            }
+            cv.clear();
+            cv.put(MediaStore.Downloads.IS_PENDING, 0);
+            cr.update(uri, cv, null, null);
+            return "Download/" + name;
+        }
+        File dir = new File(appContext.getExternalFilesDir(null), "Download");
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IllegalStateException("无法创建保存目录");
+        File f = new File(dir, name);
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(bytes);
+        }
+        return f.getAbsolutePath();
     }
 
     private JSONObject doImportBackup(JSONObject opts) throws Exception {

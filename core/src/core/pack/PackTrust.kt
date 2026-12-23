@@ -94,7 +94,7 @@ object PackTrust {
         ),
         PackTrustEntry(
             id = "sshtty",
-            version = "21",
+            version = "22",
             entryClass = "com.suanran.pack.sshtty.SshTermPackEntry",
             pluginMethods = mapOf(
                 "SshTerm" to setOf(
