@@ -29,12 +29,19 @@ enableFeaturePreview("STABLE_CONFIGURATION_CACHE")
 
 pluginManagement {
     repositories {
+        // fytxt 插件 vendor 进仓（oom-wg.dev 源站不可达、sawahara 镜像 runner 解析不到）
+        maven { url = uri("gradle/vendor-maven") }
         mavenLocal()
         mavenCentral()
         google()
         gradlePluginPortal()
-        maven("https://maven.pkg.jetbrains.space/kotlin/p/kotlin/bootstrap")
-        maven("https://maven.pkg.jetbrains.space/kotlin/p/kotlin/dev")
+        // jetbrains.space DNS 不可达时动态版本 listing 会被毒化，限定只查 org.jetbrains
+        maven("https://maven.pkg.jetbrains.space/kotlin/p/kotlin/bootstrap") {
+            content { includeGroupAndSubgroups("org.jetbrains") }
+        }
+        maven("https://maven.pkg.jetbrains.space/kotlin/p/kotlin/dev") {
+            content { includeGroupAndSubgroups("org.jetbrains") }
+        }
         maven("https://jitpack.io")
         maven("https://maven.aliyun.com/nexus/content/repositories/releases/") {
             content {
@@ -43,7 +50,6 @@ pluginManagement {
                 excludeGroupAndSubgroups("dev.oom-wg")
             }
         }
-        maven("https://maven.oom-wg.dev")
         maven("https://oom-maven.sawahara.host") {
             content {
                 includeGroupAndSubgroups("ren.shiror")
@@ -51,6 +57,7 @@ pluginManagement {
                 includeGroupAndSubgroups("dev.oom-wg")
             }
         }
+        // maven("https://maven.oom-wg.dev") // 源站不可达会毒化整个解析，改走上方 sawahara 镜像
     }
 }
 
@@ -70,6 +77,8 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
 
     repositories {
+        // fytxt exportDeps 的 ren.shiror 运行时依赖同样走 vendor
+        maven { url = uri("gradle/vendor-maven") }
         mavenLocal()
         mavenCentral()
         google()
@@ -83,7 +92,6 @@ dependencyResolutionManagement {
                 excludeGroupAndSubgroups("dev.oom-wg")
             }
         }
-        maven("https://maven.oom-wg.dev")
         maven("https://oom-maven.sawahara.host") {
             content {
                 includeGroupAndSubgroups("ren.shiror")
@@ -91,6 +99,7 @@ dependencyResolutionManagement {
                 includeGroupAndSubgroups("dev.oom-wg")
             }
         }
+        // maven("https://maven.oom-wg.dev") // 源站不可达会毒化整个解析，改走上方 sawahara 镜像
         maven("https://maven.kr328.app/releases")
     }
 }
