@@ -149,20 +149,20 @@ WantedBy=multi-user.target
 UNITEOF
 }
 
-nfsub_render_full() { # $1=template $2=uuid $3=pub $4=sid $5=tuic_uuid $6=tuic_pass $7=tuic_port
+nfsub_render_full() { # $1=template $2=uuid $3=pub $4=sid $5=tuic_uuid $6=tuic_pass $7=tuic_port [$8=tsubasa_pass $9=tsubasa_port]
     python3 - "$1" "$NFSUB_YAML" "$PUBLIC_HOST" "$NODE_PORT" "$2" "$3" "$4" \
         "$SNI" "$NODE_NAME" "$SUB_ID" "$PROTOCOLS" "$HY2_PASS" "$HY2_PORT" \
-        "$SS_KEY" "$SS_PORT" "$5" "$6" "$7" <<'PYEOF'
+        "$SS_KEY" "$SS_PORT" "$5" "$6" "$7" "${8:-}" "${9:-0}" <<'PYEOF'
 import json, sys
 (tpl_path, out_path, host, node_port, uuid, pub, sid, sni,
  name, sub_id, protos, hy2_pass, hy2_port, ss_key, ss_port,
- tuic_uuid, tuic_pass, tuic_port) = sys.argv[1:19]
+ tuic_uuid, tuic_pass, tuic_port, tsubasa_pass, tsubasa_port) = sys.argv[1:21]
 with open(tpl_path) as f:
     yaml = f.read()
 disp = name if name else sub_id
 # 一切外部值 json.dumps 双引号转义（C-22）：节点名/server 含换行或 ": "
 # 也注入不了 YAML 键。端口强制 int。
-q = json.dumps
+q = lambda s: json.dumps(s, ensure_ascii=False)
 yaml = (yaml.replace("{{NODE_NAME}}", q(disp))
             .replace("{{SERVER}}", q(host))
             .replace("{{PORT}}", str(int(node_port)))
@@ -183,6 +183,10 @@ if "tuic" in plist:
     extras.append((disp + " TUIC",
                    "- name: %s\n  type: tuic\n  server: %s\n  port: %s\n  uuid: %s\n  password: %s\n  sni: %s\n  alpn: [h3]\n  congestion-controller: bbr\n  udp-relay-mode: native\n  skip-cert-verify: true\n  udp: true"
                    % (q(disp + " TUIC"), q(host), int(tuic_port), q(tuic_uuid), q(tuic_pass), q(sni))))
+if "tsubasa" in plist and tsubasa_pass and int(tsubasa_port or 0) > 0:
+    extras.append((disp + " Tsubasa",
+                   "- name: %s\n  type: tsubasa\n  server: %s\n  port: %s\n  password: %s\n  udp: true\n  paths: 4\n  mtu: 1452\n  fec: true\n  obfs: true\n  obfs-prefix: tls"
+                   % (q(disp + " Tsubasa"), q(host), int(tsubasa_port), q(tsubasa_pass))))
 if extras:
     block = "\n".join(lines for _, lines in extras)
     yaml = yaml.replace("\nproxy-groups:", "\n" + block + "\nproxy-groups:", 1)
@@ -204,7 +208,7 @@ nfsub_render_hy2only() {
 import json, sys
 (out_path, host, hy2_port, hy2_pass, sni, name, sub_id) = sys.argv[1:8]
 disp = (name if name else sub_id) + " Hy2"
-q = json.dumps
+q = lambda s: json.dumps(s, ensure_ascii=False)
 lines = [
     "mixed-port: 7890",
     "mode: rule",
@@ -259,7 +263,8 @@ nfsub_setup() {
     if [ -z "$token" ]; then token="$(openssl rand -hex 16)" || return 0; fi
     if [ -z "$port" ]; then
         local cand=$((NODE_PORT + 5)) tries=0
-        while [ $tries -lt 8 ]; do
+        if [ "$cand" -gt 65535 ]; then cand=18096; fi
+        while [ $tries -lt 8 ] && [ "$cand" -le 65535 ]; do
             if ! nfsub_port_busy "$cand"; then port="$cand"; break; fi
             cand=$((cand + 1)); tries=$((tries + 1))
         done
@@ -267,7 +272,7 @@ nfsub_setup() {
     fi
     if [ "$mode" = "full" ]; then
         [ -f "$2" ] || { log "订阅模板缺失，跳过订阅服务（本地导入仍可用）"; return 0; }
-        nfsub_render_full "$2" "$3" "$4" "$5" "$6" "$7" "$8" || return 0
+        nfsub_render_full "$2" "$3" "$4" "$5" "$6" "$7" "$8" "${9:-}" "${10:-0}" || return 0
     else
         nfsub_render_hy2only || return 0
     fi

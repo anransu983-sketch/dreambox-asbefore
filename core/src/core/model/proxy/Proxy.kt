@@ -63,6 +63,7 @@ data class Proxy(
         const val OpenVPN = "OpenVPN"
         const val Tailscale = "Tailscale"
         const val GostRelay = "GostRelay"
+        const val Tsubasa = "Tsubasa"
         const val Relay = "Relay"
         const val Selector = "Selector"
         const val Fallback = "Fallback"

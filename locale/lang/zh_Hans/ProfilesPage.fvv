@@ -41,7 +41,7 @@ ProfilesPage = {
         AutoUpdateInterval = "自动更新间隔（秒）"
         AutoUpdateIntervalHint = "最小 1800 秒（30 分钟），0 或留空 = 禁用"
         ClipboardLinks = "节点链接（每行一个）"
-        ClipboardHint = "支持 vless://、vmess://、trojan://、ss://、hysteria2:// 等"
+        ClipboardHint = "支持 vless://、vmess://、trojan://、ss://、hysteria2://、tuic://、tsubasa:// 等"
     }
 
     QrScanner = {

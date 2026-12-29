@@ -22,6 +22,7 @@ export SUI_LANG=en
 export DEBIAN_FRONTEND=noninteractive
 
 SUI_VER="v1.6.7"
+TSUBASA_VER="313.43"
 PANEL_PORT=2095
 PANEL_PATH="/app/"
 SUB_PORT=2096
@@ -53,13 +54,16 @@ case "$SSH_PORT" in ''|*[!0-9]*) echo "NF_ERROR: SSH 端口必须是纯数字" >
 HY2_PORT=$((NODE_PORT + 1))
 TUIC_PORT=$((NODE_PORT + 2))
 SS_PORT=$((NODE_PORT + 3))
+TSUBASA_PORT=$((NODE_PORT + 4))
 HY2_OK="fail"
 HY2_LINK=""
 SS_VERIFY="fail"
 TUIC_VERIFY="fail"
 TUIC_LINK=""
-if [ "$NODE_PORT" -lt 1 ] || [ $((NODE_PORT + 3)) -gt 65535 ]; then
-    echo "NF_ERROR: 节点端口不合法（多协议顺延需要主端口+3 不超过 65535）" >&2
+TSUBASA_OK="fail"
+TSUBASA_LINK=""
+if [ "$NODE_PORT" -lt 1 ] || [ $((NODE_PORT + 4)) -gt 65535 ]; then
+    echo "NF_ERROR: 节点端口不合法（多协议顺延需要主端口+4 不超过 65535）" >&2
     exit 1
 fi
 
@@ -314,19 +318,20 @@ else
 fi
 UUID="$(gen_uuid)"
 log "UUID 与 Short ID 已就绪"
-# ── 3.5 多协议密钥（SS/Hy2）：一次生成、落盘复用，重跑不换 ──
+# ── 3.5 多协议密钥（SS/Hy2/TUIC/Tsubasa）：一次生成、落盘复用，重跑不换 ──
 SECRETS_FILE="/usr/local/s-ui/nf-secrets.env"
-SS_PSK=""; SS_USER_PSK=""; HY2_PASS=""; TUIC_UUID=""; TUIC_PASS=""
+SS_PSK=""; SS_USER_PSK=""; HY2_PASS=""; TUIC_UUID=""; TUIC_PASS=""; TSUBASA_PASS=""
 if [ -f "$SECRETS_FILE" ]; then . "$SECRETS_FILE" || true; fi
 if has_proto ss && [ -z "$SS_PSK" ]; then SS_PSK="$(openssl rand -base64 16 | tr -d '\n')"; fi
 if has_proto ss && [ -z "$SS_USER_PSK" ]; then SS_USER_PSK="$(openssl rand -base64 16 | tr -d '\n')"; fi
 if has_proto hy2 && [ -z "$HY2_PASS" ]; then HY2_PASS="$(openssl rand -hex 12)"; fi
 if has_proto tuic && [ -z "$TUIC_UUID" ]; then TUIC_UUID="$(gen_uuid)"; fi
 if has_proto tuic && [ -z "$TUIC_PASS" ]; then TUIC_PASS="$(openssl rand -hex 12)"; fi
-if has_proto ss || has_proto hy2 || has_proto tuic; then
+if has_proto tsubasa && [ -z "$TSUBASA_PASS" ]; then TSUBASA_PASS="$(openssl rand -hex 16)"; fi
+if has_proto ss || has_proto hy2 || has_proto tuic || has_proto tsubasa; then
     umask 077
     SECRETS_TMP="$(mktemp "$(dirname "$SECRETS_FILE")/.nf-secrets.XXXXXX")"
-    { echo "SS_PSK=$SS_PSK"; echo "SS_USER_PSK=$SS_USER_PSK"; echo "HY2_PASS=$HY2_PASS"; echo "TUIC_UUID=$TUIC_UUID"; echo "TUIC_PASS=$TUIC_PASS"; } > "$SECRETS_TMP"
+    { echo "SS_PSK=$SS_PSK"; echo "SS_USER_PSK=$SS_USER_PSK"; echo "HY2_PASS=$HY2_PASS"; echo "TUIC_UUID=$TUIC_UUID"; echo "TUIC_PASS=$TUIC_PASS"; echo "TSUBASA_PASS=$TSUBASA_PASS"; } > "$SECRETS_TMP"
     chmod 600 "$SECRETS_TMP" 2>/dev/null || true
     mv -f "$SECRETS_TMP" "$SECRETS_FILE"
     log "多协议密钥已就绪（重跑复用同一套）"
@@ -877,6 +882,17 @@ if has_proto hy2 && [ -n "$PUBLIC_HOST" ] && [ -n "$HY2_PASS" ]; then
         HY2_LINK="hysteria2://${HY2_PASS}@${URL_HOST}:${HY2_PORT}/?insecure=1&sni=www.microsoft.com#Hy2"
     fi
 fi
+# Tsubasa 链接提前组装：作为 external 链接挂入原始订阅，Clash 订阅由 §7.5 subClashExt 合并注入。
+TSUBASA_LINK=""
+if has_proto tsubasa && [ -n "$PUBLIC_HOST" ] && [ -n "$TSUBASA_PASS" ]; then
+    TSB_NAME_ENC="$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$NODE_NAME")"
+    TSB_PASS_ENC="$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TSUBASA_PASS")"
+    if [ -n "$TSB_NAME_ENC" ]; then
+        TSUBASA_LINK="tsubasa://${TSB_PASS_ENC}@${URL_HOST}:${TSUBASA_PORT}?transport=udp&obfs=tls&fec=1#${TSB_NAME_ENC}%20Tsubasa"
+    else
+        TSUBASA_LINK="tsubasa://${TSB_PASS_ENC}@${URL_HOST}:${TSUBASA_PORT}?transport=udp&obfs=tls&fec=1#Tsubasa"
+    fi
+fi
 
 # ── 5.9 流量/到期换算（订阅卡显示用，写进客户端 volume/expiry）──
 VOL_BYTES=0
@@ -938,16 +954,18 @@ if tuic_id.isdigit() and tuic_uuid and tuic_pass:
     if int(tuic_id) not in inbs:
         inbs.append(int(tuic_id))
 links = []
+disp = sys.argv[9] if sys.argv[9] else sys.argv[1]
 if sys.argv[10]:
-    disp = sys.argv[9] if sys.argv[9] else sys.argv[1]
-    links = [{"remark": disp + " Hy2", "type": "external", "uri": sys.argv[10]}]
+    links.append({"remark": disp + " Hy2", "type": "external", "uri": sys.argv[10]})
+if len(sys.argv) > 14 and sys.argv[14]:
+    links.append({"remark": disp + " Tsubasa", "type": "external", "uri": sys.argv[14]})
 print(json.dumps({"enable": True, "name": sys.argv[1],
                   "config": cfg,
                   "inbounds": inbs, "links": links,
                   "volume": vol, "expiry": exp, "remark": "",
                   "autoReset": vol > 0, "resetDays": 30 if vol > 0 else 0,
                   "nextReset": nxt if vol > 0 else 0}, separators=(",", ":")))
-' "$SUB_ID" "$UUID" "$INBOUND_ID" "$SS_INBOUND_ID" "$SS_USER_PSK" "$VOL_BYTES" "$EXP_EPOCH" "$NEXT_RESET" "$NODE_NAME" "$HY2_LINK" "$TUIC_INBOUND_ID" "$TUIC_UUID" "$TUIC_PASS")"
+' "$SUB_ID" "$UUID" "$INBOUND_ID" "$SS_INBOUND_ID" "$SS_USER_PSK" "$VOL_BYTES" "$EXP_EPOCH" "$NEXT_RESET" "$NODE_NAME" "$HY2_LINK" "$TUIC_INBOUND_ID" "$TUIC_UUID" "$TUIC_PASS" "$TSUBASA_LINK")"
     api_post_ok save --data-urlencode object=clients --data-urlencode action=new \
         --data-urlencode "data=$client_data" >/dev/null
     CLI_LIST="$(curl -s --max-time 25 -b "$CJ" "$API/clients")"
@@ -1011,7 +1029,7 @@ fi
 # 不能拿来回写），只改 volume/expiry/autoReset/resetDays/nextReset 五项，
 # 其余字段（config/计数/时间戳）逐字保留，经 API edit 落盘。
 if [ -n "$INBOUND_ID" ]; then
-    CLI_EDIT="$(python3 - "$SUB_ID" "$VOL_BYTES" "$EXP_EPOCH" "$NEXT_RESET" "$NODE_NAME" "$INBOUND_ID" "$SS_INBOUND_ID" "$SS_USER_PSK" "$HY2_LINK" "$TUIC_INBOUND_ID" "$TUIC_UUID" "$TUIC_PASS" <<'PYEOF2'
+    CLI_EDIT="$(python3 - "$SUB_ID" "$VOL_BYTES" "$EXP_EPOCH" "$NEXT_RESET" "$NODE_NAME" "$INBOUND_ID" "$SS_INBOUND_ID" "$SS_USER_PSK" "$HY2_LINK" "$TUIC_INBOUND_ID" "$TUIC_UUID" "$TUIC_PASS" "$TSUBASA_LINK" <<'PYEOF2'
 import sqlite3, glob, json, sys
 name, vol, exp, nxt = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 nm = sys.argv[5] if len(sys.argv) > 5 else ''
@@ -1019,6 +1037,7 @@ want_ids = []
 tuic_id = sys.argv[10] if len(sys.argv) > 10 else ''
 tuic_uuid = sys.argv[11] if len(sys.argv) > 11 else ''
 tuic_pass = sys.argv[12] if len(sys.argv) > 12 else ''
+tsubasa_link = sys.argv[13] if len(sys.argv) > 13 else ''
 for a in sys.argv[6:8] + [tuic_id]:
     if a and a.isdigit() and int(a) not in want_ids:
         want_ids.append(int(a))
@@ -1067,14 +1086,17 @@ else:
         tuic_cfg['uuid'] = tuic_uuid
         tuic_cfg['password'] = tuic_pass
         new_cfg['tuic'] = tuic_cfg
-    # Hy2 合并进同一份订阅：以 external 链接形式挂在客户端上（s-ui 订阅
-    # 生成会把它转成节点；重跑时先摘旧的再挂新的，取消勾选则摘除）。
+    # Hy2 / Tsubasa 以 external 链接形式挂在客户端上（重跑时先摘旧的再挂新的，
+    # 取消勾选则摘除）；Clash 订阅里 Hy2 由 s-ui 转出，Tsubasa 由 §7.5 subClashExt 合并。
     cur_links = jload(r.get('links'), [])
     new_links = [l for l in cur_links if not (isinstance(l, dict) and l.get('type') == 'external'
-                 and str(l.get('uri') or '').startswith('hysteria2://'))]
+                 and (str(l.get('uri') or '').startswith('hysteria2://')
+                      or str(l.get('uri') or '').startswith('tsubasa://')))]
+    disp = nm if nm else name
     if hy2_link:
-        disp = nm if nm else name
         new_links.append({'remark': disp + ' Hy2', 'type': 'external', 'uri': hy2_link})
+    if tsubasa_link:
+        new_links.append({'remark': disp + ' Tsubasa', 'type': 'external', 'uri': tsubasa_link})
     if new_vol == int(r.get('volume') or 0) and new_exp == int(r.get('expiry') or 0) \
             and new_remark == (b2s(r.get('remark')) or '') and new_inb == cur_inb and new_cfg == cur_cfg and new_links == cur_links \
             and (vol == 0 or (r.get('auto_reset') in (1, True) and int(r.get('reset_days') or 0) == 30)):
@@ -1127,6 +1149,7 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'status: 
     if has_proto ss; then ufw allow "$SS_PORT"/tcp >/dev/null 2>&1 || true; ufw allow "$SS_PORT"/udp >/dev/null 2>&1 || true; fi
     if has_proto hy2; then ufw allow "$HY2_PORT"/udp >/dev/null 2>&1 || true; fi
     if has_proto tuic; then ufw allow "$TUIC_PORT"/udp >/dev/null 2>&1 || true; fi
+    if has_proto tsubasa; then ufw allow "$TSUBASA_PORT"/udp >/dev/null 2>&1 || true; fi
     log "ufw 已放行 $SSH_PORT/$NODE_PORT/$SUB_PORT，面板 $PANEL_PORT 未放行"
 elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
     firewall-cmd --permanent --add-port="$NODE_PORT"/tcp >/dev/null 2>&1 || true
@@ -1134,6 +1157,7 @@ elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 
     if has_proto ss; then firewall-cmd --permanent --add-port="$SS_PORT"/tcp >/dev/null 2>&1 || true; firewall-cmd --permanent --add-port="$SS_PORT"/udp >/dev/null 2>&1 || true; fi
     if has_proto hy2; then firewall-cmd --permanent --add-port="$HY2_PORT"/udp >/dev/null 2>&1 || true; fi
     if has_proto tuic; then firewall-cmd --permanent --add-port="$TUIC_PORT"/udp >/dev/null 2>&1 || true; fi
+    if has_proto tsubasa; then firewall-cmd --permanent --add-port="$TSUBASA_PORT"/udp >/dev/null 2>&1 || true; fi
     firewall-cmd --reload >/dev/null 2>&1 || true
     log "firewalld 已放行 $NODE_PORT/$SUB_PORT"
 else
@@ -1156,23 +1180,175 @@ else
         iptables -C INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT 2>/dev/null || \
             iptables -I INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT 2>/dev/null || true
     fi
+    if has_proto tsubasa; then
+        iptables -C INPUT -p udp --dport "$TSUBASA_PORT" -j ACCEPT 2>/dev/null || \
+            iptables -I INPUT -p udp --dport "$TSUBASA_PORT" -j ACCEPT 2>/dev/null || true
+    fi
     iptables -C INPUT -p tcp --dport "$PANEL_PORT" ! -i lo -j DROP 2>/dev/null || \
         iptables -I INPUT -p tcp --dport "$PANEL_PORT" ! -i lo -j DROP 2>/dev/null || true
     log "iptables 已补放行与面板拦截（尽力而为，以面板绑回环为主要防线）"
+fi
+
+# ── 7.4 Tsubasa 独立服务（可选协议，抗丢包多路 UDP 隧道，坏了不影响主节点） ──
+# 放在 §7.5 写订阅模板之前：只有服务真起来了才把 Tsubasa 节点并入 Clash 订阅。
+if has_proto tsubasa; then
+    log "部署 Tsubasa（端口 $TSUBASA_PORT/udp）"
+    if [ ! -c /dev/net/tun ]; then
+        log "警告：服务器未开启 /dev/net/tun，跳过 Tsubasa（主节点不受影响）"
+    else
+        TSB_BIN=/usr/local/bin/tsubasa-tun
+        if [ ! -x "$TSB_BIN" ]; then
+            TSB_ARCH=""; TSB_SHA=""
+            case "$(uname -m)" in
+                x86_64|amd64)
+                    TSB_ARCH="amd64"
+                    TSB_SHA="7602b5024d66b56d0b546d570c5fe7ea928478d445b0319ab530f4db08e890ae"
+                    ;;
+                aarch64|arm64)
+                    TSB_ARCH="arm64"
+                    TSB_SHA="b46975a6e4e631561d805ec0cbf4b2b7e7526247db7478835fb0f6bb0d698d6e"
+                    ;;
+                *)
+                    log "Tsubasa 不支持的 CPU 架构：$(uname -m)，跳过（主节点不受影响）"
+                    ;;
+            esac
+            if [ -n "$TSB_ARCH" ]; then
+                TSB_DIR_WORK="$NF_WORK/tsubasa"
+                mkdir -p "$TSB_DIR_WORK" && chmod 700 "$TSB_DIR_WORK"
+                TSB_TGZ="$TSB_DIR_WORK/tsubasa.tgz"
+                TSB_URL="https://github.com/AFK-in-RL/tsubasa/releases/download/v${TSUBASA_VER}/tsubasa-${TSUBASA_VER}-linux-${TSB_ARCH}.tar.gz"
+                log "下载 tsubasa v${TSUBASA_VER}（${TSB_ARCH}，钉 SHA-256）"
+                if curl -fLs --proto '=https' --tlsv1.2 --max-time 240 -o "$TSB_TGZ" "$TSB_URL" \
+                    && [ -s "$TSB_TGZ" ] \
+                    && [ "$(sha256sum "$TSB_TGZ" | awk '{print $1}')" = "$TSB_SHA" ] \
+                    && tar -xzf "$TSB_TGZ" -C "$TSB_DIR_WORK"; then
+                    TSB_EXTRACTED="$(find "$TSB_DIR_WORK" -maxdepth 2 -type f -name tsubasa-tun ! -type l | head -1)"
+                    if [ -n "$TSB_EXTRACTED" ]; then
+                        install -m 755 "$TSB_EXTRACTED" "$TSB_BIN" || true
+                    else
+                        log "Tsubasa 解压内容缺少 tsubasa-tun，跳过（主节点不受影响）"
+                    fi
+                else
+                    log "Tsubasa 下载或 SHA-256 校验失败，跳过（主节点不受影响）"
+                fi
+                rm -rf "$TSB_DIR_WORK"
+            fi
+        fi
+        if [ -x "$TSB_BIN" ]; then
+            if [ -L /etc/tsubasa ]; then
+                log "警告：/etc/tsubasa 是符号链接，跳过 Tsubasa（主节点不受影响）"
+            else
+                mkdir -p /etc/tsubasa && chmod 700 /etc/tsubasa
+                TSB_TUN_ADDR=""
+                if [ -f /etc/tsubasa/exit.toml ]; then
+                    TSB_TUN_ADDR="$(sed -n 's/^[[:space:]]*tun-addr[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/tsubasa/exit.toml | head -1)"
+                fi
+                if [ -z "$TSB_TUN_ADDR" ]; then
+                    TSB_USED="$(ip -o -4 addr show 2>/dev/null; ip -4 route show 2>/dev/null || true)"
+                    for _i in $(seq 0 250); do
+                        if ! printf '%s\n' "$TSB_USED" | grep -q "10\.9\.${_i}\."; then
+                            TSB_TUN_ADDR="10.9.${_i}.1/24"
+                            break
+                        fi
+                    done
+                    [ -n "$TSB_TUN_ADDR" ] || TSB_TUN_ADDR="10.9.99.1/24"
+                fi
+                umask 077
+                printf 'TSUBASA_PASSWORD=%s\n' "$TSUBASA_PASS" > /etc/tsubasa/tun.env
+                chmod 600 /etc/tsubasa/tun.env
+                cat > /etc/tsubasa/exit.toml <<TSBEOF
+mode     = "server"
+listen   = ":$TSUBASA_PORT"
+tun-addr = "$TSB_TUN_ADDR"
+gateway  = true
+streams  = true
+fec      = true
+multi    = true
+TSBEOF
+                chmod 600 /etc/tsubasa/exit.toml
+                if TSUBASA_PASSWORD="$TSUBASA_PASS" "$TSB_BIN" -config /etc/tsubasa/exit.toml -check >/dev/null 2>&1; then
+                    cat > /etc/systemd/system/tsubasa-tun.service <<'TSBUNIT'
+[Unit]
+Description=Tsubasa TUN Server (NodeForge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/tsubasa/tun.env
+ExecStart=/usr/local/bin/tsubasa-tun -config /etc/tsubasa/exit.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+TSBUNIT
+                    systemctl daemon-reload >/dev/null 2>&1 || true
+                    systemctl enable tsubasa-tun >/dev/null 2>&1 || true
+                    systemctl restart tsubasa-tun >/dev/null 2>&1 || true
+                    sleep 1
+                    if systemctl is-active --quiet tsubasa-tun 2>/dev/null \
+                        && { ! command -v ss >/dev/null 2>&1 || ss -uln 2>/dev/null | grep -q ":$TSUBASA_PORT "; }; then
+                        TSUBASA_OK="ok"
+                        log "Tsubasa 已启动并监听（:$TSUBASA_PORT/udp，网段 $TSB_TUN_ADDR）"
+                    else
+                        log "Tsubasa 未能启动或未监听（主节点不受影响，可 journalctl -u tsubasa-tun 查）"
+                    fi
+                else
+                    log "Tsubasa 配置校验未通过，跳过启动（主节点不受影响）"
+                fi
+            fi
+        fi
+    fi
+    if [ "$TSUBASA_OK" != "ok" ]; then
+        TSUBASA_LINK=""
+    fi
 fi
 
 # ── 7.5 订阅模板：模板（去节点段）写进 s-ui 的 Clash 订阅扩展 ──
 # subClashExt 是订阅输出的底稿：s-ui 把实时生成的节点追加进去，其余
 # 键（dns/sniffer/分组/规则/tun）原样带出；分组里的 all 由 s-ui 展开为
 # 该订阅自己的节点（subClashSprtAll），NoDefGrp 关掉自带简版分组。
+# 若启用了 Tsubasa 且已启动：s-ui v1.6.7 的 ClashService 会保留 subClashExt
+# 里预置的 proxies 并把自己的节点追加到后面，把 Tsubasa 写入 proxies + 各组
+# 的 all 后面即可让整份 s-ui 订阅一步带齐全部协议。
 EXT_FILE="$(cd "$(dirname "$0")" && pwd)/sub-ext.yaml"
 if [ -f "$EXT_FILE" ]; then
-    EXT_JSON="$(python3 -c '
+    TSB_EXT_PASS=""
+    if has_proto tsubasa && [ "$TSUBASA_OK" = "ok" ] && [ -n "$PUBLIC_HOST" ]; then
+        TSB_EXT_PASS="$TSUBASA_PASS"
+    fi
+    EXT_JSON="$(python3 - "$EXT_FILE" "$PUBLIC_HOST" "$TSUBASA_PORT" "$TSB_EXT_PASS" "$NODE_NAME" "$SUB_ID" <<'PYEOF_EXT'
 import json, sys
-ext = open(sys.argv[1], encoding="utf-8").read()
+ext_path, host, tsb_port, tsb_pass, node_name, sub_id = sys.argv[1:7]
+ext = open(ext_path, encoding="utf-8").read()
+if tsb_pass and host and int(tsb_port or 0) > 0:
+    q = lambda s: json.dumps(s, ensure_ascii=False)
+    disp = (node_name if node_name else sub_id) + " Tsubasa"
+    proxy_block = (
+        "proxies:\n"
+        "- name: %s\n"
+        "  type: tsubasa\n"
+        "  server: %s\n"
+        "  port: %s\n"
+        "  password: %s\n"
+        "  udp: true\n"
+        "  paths: 4\n"
+        "  mtu: 1452\n"
+        "  fec: true\n"
+        "  obfs: true\n"
+        "  obfs-prefix: tls\n"
+    ) % (q(disp), q(host), int(tsb_port), q(tsb_pass))
+    ext = ext.replace("\nproxy-groups:\n", "\n" + proxy_block + "proxy-groups:\n", 1)
+    ext = ext.replace("  - all\n", "  - all\n  - " + q(disp) + "\n")
 print(json.dumps({"subClashExt": ext, "subClashNoDefGrp": "true",
                   "subClashSprtAll": "true"}, separators=(",", ":")))
-' "$EXT_FILE")"
+PYEOF_EXT
+)"
     if api_post_ok save --data-urlencode object=settings \
         --data-urlencode "data=$EXT_JSON" >/dev/null; then
         log "已写入订阅模板（订阅导入将带完整分组/规则）"
@@ -1565,14 +1741,15 @@ TUIC_LINK=""
 if has_proto tuic; then
     TUIC_LINK="$(printf '%s' "$SUB_NOW_TXT" | grep -o 'tuic://[^[:space:]]*' | head -1 || true)"
 fi
-python3 - "$UUID" "$PUB" "$SID" "$SUB_ID" "$NODE_PORT" "$PANEL_PORT" "$PANEL_PATH" "$SUB_PORT" "$SUB_PATH" "$SNI" "$VLESS_LINK" "$SUI_VER" "$VERIFY" "$SUB_HOST_OK" "$SUB_INFO" "$SUB_TPL_OK" "$NAME_OK" "$PROTOCOLS" "$SS_LINK" "$SS_PORT" "$SS_VERIFY" "$HY2_LINK" "$HY2_PORT" "$HY2_OK" "$HY2_SUB_URL" "$HY2_SUB_PORT" "$HY2_SUB_OK" "$SSH_KEY_OK" "$SSH_PW_CLOSED" "$SSH_KEY_CNT" "$TUIC_LINK" "$TUIC_PORT" "$TUIC_VERIFY" <<'PYEOF'
+python3 - "$UUID" "$PUB" "$SID" "$SUB_ID" "$NODE_PORT" "$PANEL_PORT" "$PANEL_PATH" "$SUB_PORT" "$SUB_PATH" "$SNI" "$VLESS_LINK" "$SUI_VER" "$VERIFY" "$SUB_HOST_OK" "$SUB_INFO" "$SUB_TPL_OK" "$NAME_OK" "$PROTOCOLS" "$SS_LINK" "$SS_PORT" "$SS_VERIFY" "$HY2_LINK" "$HY2_PORT" "$HY2_OK" "$HY2_SUB_URL" "$HY2_SUB_PORT" "$HY2_SUB_OK" "$SSH_KEY_OK" "$SSH_PW_CLOSED" "$SSH_KEY_CNT" "$TUIC_LINK" "$TUIC_PORT" "$TUIC_VERIFY" "$TSUBASA_LINK" "$TSUBASA_PORT" "$TSUBASA_OK" <<'PYEOF'
 import json, sys
 (uuid, pub, sid, sub_id, node_port, panel_port, panel_path,
  sub_port, sub_path, sni, vless, ver, verify, sub_host_ok, sub_info,
  sub_tpl_ok, name_ok, protocols, ss_link, ss_port, ss_verify,
  hy2_link, hy2_port, hy2_ok, hy2_sub_url, hy2_sub_port, hy2_sub_ok,
  ssh_key_ok, ssh_pw_closed, ssh_key_cnt,
- tuic_link, tuic_port, tuic_verify) = sys.argv[1:34]
+ tuic_link, tuic_port, tuic_verify,
+ tsubasa_link, tsubasa_port, tsubasa_ok) = sys.argv[1:37]
 print("NF_RESULT " + json.dumps({
     "uuid": uuid, "publicKey": pub, "shortId": sid, "subId": sub_id,
     "nodePort": int(node_port), "panelPort": int(panel_port),
@@ -1586,6 +1763,8 @@ print("NF_RESULT " + json.dumps({
     "tuicLink": tuic_link, "tuicPort": int(tuic_port),
     "tuicVerified": tuic_verify == "ok",
     "hy2Port": int(hy2_port), "hy2Ok": hy2_ok == "ok",
+    "tsubasaLink": tsubasa_link, "tsubasaPort": int(tsubasa_port),
+    "tsubasaOk": tsubasa_ok == "ok",
     "hy2SubUrl": hy2_sub_url, "hy2SubPort": int(hy2_sub_port),
     "hy2SubOk": hy2_sub_ok == "ok",
     "sshKeyOk": ssh_key_ok == "ok", "sshPwClosed": ssh_pw_closed == "ok",

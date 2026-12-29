@@ -53,6 +53,7 @@ object NodeLinkParser {
                 trimmed.startsWith("hysteria2://", ignoreCase = true) ||
                     trimmed.startsWith("hy2://", ignoreCase = true) -> parseHysteria2(trimmed)
                 trimmed.startsWith("tuic://", ignoreCase = true) -> parseTuic(trimmed)
+                trimmed.startsWith("tsubasa://", ignoreCase = true) -> parseTsubasa(trimmed)
                 trimmed.startsWith("socks5://", ignoreCase = true) ||
                     trimmed.startsWith("socks://", ignoreCase = true) -> parseSocks(trimmed)
                 trimmed.startsWith("http://", ignoreCase = true) &&
@@ -414,6 +415,61 @@ object NodeLinkParser {
             val normalized = mode.lowercase()
             if (normalized !in setOf("native", "quic")) return null
             m["udp-relay-mode"] = normalized
+        }
+        return m
+    }
+
+    // ---------- tsubasa ----------
+
+    private fun parseTsubasa(link: String): Map<String, Any?>? {
+        val uri = parseUri(link) ?: return null
+        val password = uri.userInfo?.takeIf { it.isNotBlank() } ?: return null
+        val port = validPort(uri.port) ?: return null
+        val q = uri.query
+        // mihomo Tsubasa outbound 暂不支持中转链 via / QUIC 外观 look / 非 UDP 传输，显式拒收。
+        if (q.containsKey("via") || q.containsKey("look")) return null
+        q["transport"]?.takeIf { it.isNotBlank() }?.let { tr ->
+            if (!tr.equals("udp", ignoreCase = true)) return null
+        }
+        val m = linkedMapOf<String, Any?>(
+            "name" to nameOrFallback(uri.fragment, uri.host, port),
+            "type" to "tsubasa",
+            "server" to uri.host,
+            "port" to port,
+            "password" to password,
+            "udp" to true,
+        )
+        q["obfs"]?.takeIf { it.isNotBlank() }?.let { obfs ->
+            when (obfs.lowercase()) {
+                "none", "0", "false" -> {
+                    m["obfs"] = false
+                    m["obfs-prefix"] = "none"
+                }
+                "tls" -> {
+                    m["obfs"] = true
+                    m["obfs-prefix"] = "tls"
+                }
+                "1", "true" -> {
+                    m["obfs"] = true
+                    m["obfs-prefix"] = "none"
+                }
+                else -> return null
+            }
+        }
+        q["fec"]?.takeIf { it.isNotBlank() }?.let { fec ->
+            when (fec.lowercase()) {
+                "1", "true" -> m["fec"] = true
+                "0", "false" -> m["fec"] = false
+                else -> return null
+            }
+        }
+        q["paths"]?.takeIf { it.isNotBlank() }?.let { raw ->
+            val paths = raw.toIntOrNull()?.takeIf { it in 1..16 } ?: return null
+            m["paths"] = paths
+        }
+        q["mtu"]?.takeIf { it.isNotBlank() }?.let { raw ->
+            val mtu = raw.toIntOrNull()?.takeIf { it in 1200..65507 } ?: return null
+            m["mtu"] = mtu
         }
         return m
     }

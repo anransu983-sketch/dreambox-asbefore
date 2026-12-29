@@ -652,7 +652,7 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
             st.expireDate = opts.optString("expireDate", "").trim();
             st.protocols = opts.optString("protocols", "reality").trim();
             st.engine = opts.optString("engine", "sui").trim();
-            if (st.nodePort < 1 || st.nodePort + 3 > 65535
+            if (st.nodePort < 1 || st.nodePort + 4 > 65535
                     || st.nodeName.length() > 128
                     || st.nodeName.chars().anyMatch(c -> c < 0x20 || c == 0x7f)
                     || !st.adminUser.matches("[A-Za-z0-9._@-]{1,64}")
@@ -666,7 +666,8 @@ public class NodeForgePackEntry implements PackBridgeDispatcher {
             }
             for (String p : st.protocols.split(",")) {
                 if (!p.equals("reality") && !p.equals("hy2")
-                        && !p.equals("tuic") && !p.equals("ss")) {
+                        && !p.equals("tuic") && !p.equals("ss")
+                        && !p.equals("tsubasa")) {
                     callback.onResult(false, null, "协议参数不合法");
                     return;
                 }

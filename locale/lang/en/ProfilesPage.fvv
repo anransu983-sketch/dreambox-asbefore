@@ -41,7 +41,7 @@ ProfilesPage = {
         AutoUpdateInterval = "Auto Update Interval (seconds)"
         AutoUpdateIntervalHint = "Min 1800s (30 min), 0 or empty = disabled"
         ClipboardLinks = "Node links (one per line)"
-        ClipboardHint = "Supports vless://, vmess://, trojan://, ss://, hysteria2://, etc."
+        ClipboardHint = "Supports vless://, vmess://, trojan://, ss://, hysteria2://, tuic://, tsubasa://, etc."
     }
 
     QrScanner = {

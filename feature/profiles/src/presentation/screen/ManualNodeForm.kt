@@ -64,6 +64,7 @@ enum class ManualNodeProtocol(val titleKey: String) {
     HTTP("HTTP"),
     HYSTERIA2("Hysteria2"),
     WIREGUARD("WireGuard"),
+    TSUBASA("Tsubasa"),
 }
 
 /** 手动节点表单数据（全协议通用字段池）。 */
@@ -149,8 +150,12 @@ class ManualNodeFormState {
             ManualNodeProtocol.VLESS -> {
                 if (uuid.text.isBlank()) return FlyTxt.ManualNode.Validation.UuidRequired
             }
-            ManualNodeProtocol.TROJAN, ManualNodeProtocol.HYSTERIA2 -> {
+            ManualNodeProtocol.TROJAN, ManualNodeProtocol.HYSTERIA2, ManualNodeProtocol.TSUBASA -> {
                 if (password.text.isBlank()) return FlyTxt.ManualNode.Validation.PasswordRequired
+                if (protocol == ManualNodeProtocol.TSUBASA && mtu.text.isNotBlank()) {
+                    val mtuValue = mtu.text.trim().toIntOrNull()
+                    if (mtuValue == null || mtuValue !in 1200..65507) return FlyTxt.ManualNode.Validation.MtuInvalid
+                }
             }
             ManualNodeProtocol.SHADOWSOCKS -> {
                 if (password.text.isBlank()) return FlyTxt.ManualNode.Validation.PasswordRequired
@@ -271,6 +276,25 @@ class ManualNodeFormState {
                 if (presharedKey.text.isNotBlank()) m["preshared-key"] = presharedKey.text.trim()
                 if (dns.text.isNotBlank()) m["dns"] = dns.text.split(",").map { it.trim() }.filter { it.isNotBlank() }
                 m["mtu"] = mtu.text.trim().toIntOrNull() ?: 1280
+                m
+            }
+            ManualNodeProtocol.TSUBASA -> {
+                val m = linkedMapOf<String, Any?>(
+                    "name" to nodeName, "type" to "tsubasa",
+                    "server" to serverValue, "port" to portInt,
+                    "password" to passwordValue,
+                    "udp" to true,
+                    "paths" to 4,
+                    "fec" to true,
+                    "mtu" to (mtu.text.trim().toIntOrNull()?.takeIf { it in 1200..65507 } ?: 1452),
+                )
+                if (obfs == "tls") {
+                    m["obfs"] = true
+                    m["obfs-prefix"] = "tls"
+                } else {
+                    m["obfs"] = false
+                    m["obfs-prefix"] = "none"
+                }
                 m
             }
         }
@@ -400,6 +424,16 @@ internal fun ManualNodeContent(
                                 keyboardType = KeyboardType.Number,
                             )
                         }
+                        ManualNodeProtocol.TSUBASA -> {
+                            NodeTextField(value = form.password, onValueChange = { form.password = it }, label = FlyTxt.ManualNode.Password, isPassword = true)
+                            TsubasaObfsSelector(form)
+                            NodeTextField(
+                                value = form.mtu,
+                                onValueChange = { form.mtu = digitTextFieldValue(it, maxLength = 5) },
+                                label = FlyTxt.ManualNode.Mtu,
+                                keyboardType = KeyboardType.Number,
+                            )
+                        }
                     }
                 }
             }
@@ -521,4 +555,15 @@ private fun ObfsSelector(form: ManualNodeFormState) {
     if (form.obfs != "none") {
         NodeTextField(value = form.obfsPassword, onValueChange = { form.obfsPassword = it }, label = FlyTxt.ManualNode.ObfsPassword, isPassword = true)
     }
+}
+
+@Composable
+private fun TsubasaObfsSelector(form: ManualNodeFormState) {
+    val options = listOf("none", "tls")
+    WindowSpinnerPreference(
+        title = FlyTxt.ManualNode.Obfs,
+        items = options.map { DropdownItem(it) },
+        selectedIndex = options.indexOf(form.obfs).coerceAtLeast(0),
+        onSelectedIndexChange = { form.obfs = options[it] },
+    )
 }

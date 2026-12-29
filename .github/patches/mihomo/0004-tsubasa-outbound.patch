@@ -1,0 +1,4249 @@
+diff --git a/README.md b/README.md
+index 05f03799eb..254a7cfe76 100644
+--- a/README.md
++++ b/README.md
+@@ -67,6 +67,19 @@ Build with gvisor tun stack:
+ go build -tags with_gvisor
+ ```
+ 
++### Tsubasa outbound
++
++The built-in [Tsubasa v2](https://github.com/AFK-in-RL/tsubasa/blob/v1.310.34/PROTOCOL.md)
++client supports TCP streams and UDP datagrams over UDP. It uses the existing
++Go 1.20 module dependencies. Build with `-tags no_tsubasa` to exclude it,
++or `-tags with_gvisor,no_tsubasa` to keep gVisor enabled.
++
++Use a server running `tsubasa-tun -streams` and see the [node example](docs/config.yaml).
++UDP forwarding requires server datagram support and each datagram must fit
++in one tunnel packet. Proxy providers accept direct UDP `tsubasa://` links
++in plain text or Base64 lists. Links with `via`, `look` or other transports
++are skipped.
++
+ ### IPTABLES configuration
+ 
+ Work on Linux OS which supported `iptables`
+@@ -98,4 +111,4 @@ API.
+ 
+ This software is released under the GPL-3.0 license.
+ 
+-**In addition, any downstream projects not affiliated with `MetaCubeX` shall not contain the word `mihomo` in their names.**
+\ No newline at end of file
++**In addition, any downstream projects not affiliated with `MetaCubeX` shall not contain the word `mihomo` in their names.**
+diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
+new file mode 100644
+index 0000000000..7431149a7d
+--- /dev/null
++++ b/adapter/outbound/tsubasa.go
+@@ -0,0 +1,180 @@
++//go:build !no_tsubasa
++
++package outbound
++
++import (
++	"context"
++	"errors"
++	"net"
++	"strconv"
++	"strings"
++	"sync"
++
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/transport/tsubasa"
++)
++
++type Tsubasa struct {
++	*Base
++	ctx         context.Context
++	cancel      context.CancelFunc
++	config      *tsubasa.Config
++	dialerProxy string
++
++	mu      sync.Mutex
++	session *tsubasaSession
++}
++
++type tsubasaSession struct {
++	done   chan struct{}
++	client *tsubasa.Client
++	err    error
++}
++
++func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
++	if strings.TrimSpace(option.Server) == "" || option.Port < 1 || option.Port > 65535 {
++		return nil, errors.New("tsubasa: invalid server or port")
++	}
++	if option.Password == "" {
++		return nil, errors.New("tsubasa: missing password")
++	}
++	if option.Transport != "" && option.Transport != "udp" {
++		return nil, errors.New("tsubasa: only UDP transport is supported")
++	}
++	if option.ObfsPrefix != "" && option.ObfsPrefix != "none" && (option.ObfsPrefix != "tls" || !option.Obfs) {
++		return nil, errors.New("tsubasa: obfs-prefix must be none or tls (requires obfs)")
++	}
++	if option.Paths < 1 || option.Paths > 16 {
++		return nil, errors.New("tsubasa: paths must be between 1 and 16")
++	}
++	if option.MTU < 1200 || option.MTU > 65507 {
++		return nil, errors.New("tsubasa: mtu must be between 1200 and 65507")
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	t := &Tsubasa{
++		Base: NewBase(BaseOption{
++			Name:         option.Name,
++			Addr:         net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
++			Type:         C.Tsubasa,
++			ProviderName: option.ProviderName,
++			UDP:          option.UDP,
++			Interface:    option.Interface,
++			RoutingMark:  option.RoutingMark,
++			Prefer:       option.IPVersion,
++		}),
++		ctx:         ctx,
++		cancel:      cancel,
++		dialerProxy: option.DialerProxy,
++		config: &tsubasa.Config{
++			Password:   option.Password,
++			MTU:        option.MTU,
++			Paths:      option.Paths,
++			FEC:        option.FEC,
++			Obfs:       option.Obfs,
++			ObfsPrefix: option.ObfsPrefix,
++		},
++	}
++	t.dialer = option.NewDialer(t.DialOptions())
++	return t, nil
++}
++
++func (t *Tsubasa) ProxyInfo() C.ProxyInfo {
++	info := t.Base.ProxyInfo()
++	info.DialerProxy = t.dialerProxy
++	return info
++}
++
++// 并发请求共享一次握手，单个请求超时只停止等待。已断开的会话由下一次请求重建。
++func (t *Tsubasa) connect(ctx context.Context) (*tsubasa.Client, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	t.mu.Lock()
++	if t.ctx.Err() != nil {
++		t.mu.Unlock()
++		return nil, net.ErrClosed
++	}
++	s := t.session
++	if s == nil || (s.client != nil && s.client.Closed()) {
++		s = &tsubasaSession{done: make(chan struct{})}
++		t.session = s
++		go t.start(s)
++	}
++	t.mu.Unlock()
++	select {
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case <-t.ctx.Done():
++		return nil, net.ErrClosed
++	case <-s.done:
++		if t.ctx.Err() != nil {
++			return nil, net.ErrClosed
++		}
++		return s.client, s.err
++	}
++}
++
++func (t *Tsubasa) start(s *tsubasaSession) {
++	ctx, cancel := context.WithTimeout(t.ctx, C.DefaultUDPTimeout)
++	defer cancel()
++	// 同一会话只解析一次，避免多个 UDP 路径连到不同的服务端。
++	server, err := resolveUDPAddr(ctx, "udp", t.addr, t.prefer)
++	var client *tsubasa.Client
++	if err == nil {
++		client, err = t.config.Dial(ctx, func(ctx context.Context) (net.Conn, error) {
++			return t.dialer.DialContext(ctx, "udp", server.String())
++		})
++	}
++
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if err != nil {
++		t.session = nil
++	}
++	s.client, s.err = client, err
++	close(s.done)
++}
++
++func (t *Tsubasa) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
++	client, err := t.connect(ctx)
++	if err != nil {
++		return nil, err
++	}
++	conn, err := client.OpenStream(ctx, metadata.RemoteAddress())
++	if err != nil {
++		return nil, err
++	}
++	return NewConn(conn, t), nil
++}
++
++func (t *Tsubasa) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
++	if !t.SupportUDP() {
++		return nil, C.ErrNotSupport
++	}
++	if err := t.ResolveUDP(ctx, metadata); err != nil {
++		return nil, err
++	}
++	client, err := t.connect(ctx)
++	if err != nil {
++		return nil, err
++	}
++	pc, err := client.ListenPacket()
++	if err != nil {
++		return nil, err
++	}
++	return NewPacketConn(pc, t), nil
++}
++
++func (t *Tsubasa) Close() error {
++	t.mu.Lock()
++	t.cancel()
++	s := t.session
++	t.mu.Unlock()
++	if s != nil {
++		<-s.done
++		if s.client != nil {
++			s.client.Close()
++		}
++	}
++	return nil
++}
+diff --git a/adapter/outbound/tsubasa_option.go b/adapter/outbound/tsubasa_option.go
+new file mode 100644
+index 0000000000..260fb3891e
+--- /dev/null
++++ b/adapter/outbound/tsubasa_option.go
+@@ -0,0 +1,16 @@
++package outbound
++
++type TsubasaOption struct {
++	BasicOption
++	Name       string `proxy:"name"`
++	Server     string `proxy:"server"`
++	Port       int    `proxy:"port"`
++	Password   string `proxy:"password"`
++	UDP        bool   `proxy:"udp,omitempty"`
++	Paths      int    `proxy:"paths,omitempty"`
++	MTU        int    `proxy:"mtu,omitempty"`
++	FEC        bool   `proxy:"fec,omitempty"`
++	Obfs       bool   `proxy:"obfs,omitempty"`
++	ObfsPrefix string `proxy:"obfs-prefix,omitempty"`
++	Transport  string `proxy:"transport,omitempty"`
++}
+diff --git a/adapter/outbound/tsubasa_stub.go b/adapter/outbound/tsubasa_stub.go
+new file mode 100644
+index 0000000000..1dbf0e2cfa
+--- /dev/null
++++ b/adapter/outbound/tsubasa_stub.go
+@@ -0,0 +1,13 @@
++//go:build no_tsubasa
++
++package outbound
++
++import "errors"
++
++type Tsubasa struct {
++	*Base
++}
++
++func NewTsubasa(TsubasaOption) (*Tsubasa, error) {
++	return nil, errors.New("Tsubasa support is disabled by the no_tsubasa build tag")
++}
+diff --git a/adapter/parser.go b/adapter/parser.go
+index 406c8d83e8..0600a7f40c 100644
+--- a/adapter/parser.go
++++ b/adapter/parser.go
+@@ -111,6 +111,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+ 			break
+ 		}
+ 		proxy, err = outbound.NewTuic(*tuicOption)
++	case "tsubasa":
++		tsubasaOption := &outbound.TsubasaOption{BasicOption: basicOption, UDP: true, Paths: 1, MTU: 1452}
++		err = decoder.Decode(mapping, tsubasaOption)
++		if err != nil {
++			break
++		}
++		proxy, err = outbound.NewTsubasa(*tsubasaOption)
+ 	case "shadowquic":
+ 		shadowQuicOption := &outbound.ShadowQuicOption{BasicOption: basicOption}
+ 		err = decoder.Decode(mapping, shadowQuicOption)
+diff --git a/adapter/tsubasa_stub_test.go b/adapter/tsubasa_stub_test.go
+new file mode 100644
+index 0000000000..a152b4de39
+--- /dev/null
++++ b/adapter/tsubasa_stub_test.go
+@@ -0,0 +1,19 @@
++//go:build no_tsubasa
++
++package adapter_test
++
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestTsubasaDisabled(t *testing.T) {
++	_, err := adapter.ParseProxy(map[string]any{
++		"name": "Test", "type": "tsubasa", "server": "127.0.0.1", "port": 15300,
++		"password": "test",
++	})
++	require.ErrorContains(t, err, "no_tsubasa")
++}
+diff --git a/adapter/tsubasa_test.go b/adapter/tsubasa_test.go
+new file mode 100644
+index 0000000000..623f124550
+--- /dev/null
++++ b/adapter/tsubasa_test.go
+@@ -0,0 +1,125 @@
++//go:build !no_tsubasa
++
++package adapter_test
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/common/convert"
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestTsubasaParseProxy(t *testing.T) {
++	nodes, err := convert.ConvertsV2Ray([]byte("tsubasa://test@[2001:db8::1]:15300?obfs=tls#Test"))
++	require.NoError(t, err)
++	require.Len(t, nodes, 1)
++	nodes[0]["dialer-proxy"] = "upstream"
++	proxy, err := adapter.ParseProxy(nodes[0], adapter.WithProviderName("provider"))
++	require.NoError(t, err)
++	defer proxy.Close()
++	require.Equal(t, C.Tsubasa, proxy.Type())
++	require.Equal(t, "[2001:db8::1]:15300", proxy.Addr())
++	require.True(t, proxy.SupportUDP())
++	require.Equal(t, "upstream", proxy.ProxyInfo().DialerProxy)
++	require.Equal(t, "provider", proxy.ProxyInfo().ProviderName)
++}
++
++func TestTsubasaOptions(t *testing.T) {
++	options := map[string]any{
++		"name": "Test", "type": "tsubasa", "server": "127.0.0.1", "port": 15300,
++		"password": "test", "transport": "udp", "paths": 16, "mtu": 65507, "udp": false,
++	}
++	proxy, err := adapter.ParseProxy(options)
++	require.NoError(t, err)
++	defer proxy.Close()
++	require.False(t, proxy.SupportUDP())
++	_, err = proxy.ListenPacketContext(context.Background(), &C.Metadata{})
++	require.ErrorIs(t, err, C.ErrNotSupport)
++
++	for _, tc := range []struct {
++		key   string
++		value any
++	}{
++		{"port", 0}, {"port", 65536}, {"server", " "}, {"password", ""},
++		{"paths", 0}, {"paths", 17}, {"mtu", 1199}, {"mtu", 65508},
++		{"transport", "tcp"}, {"obfs-prefix", "tls"}, {"obfs-prefix", "invalid"},
++	} {
++		old, exists := options[tc.key]
++		options[tc.key] = tc.value
++		_, err = adapter.ParseProxy(options)
++		require.Error(t, err, "%s=%v", tc.key, tc.value)
++		if exists {
++			options[tc.key] = old
++		} else {
++			delete(options, tc.key)
++		}
++	}
++}
++
++type tsubasaDialCall struct {
++	ctx              context.Context
++	network, address string
++}
++
++type tsubasaDialer chan tsubasaDialCall
++
++func (d tsubasaDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	select {
++	case d <- tsubasaDialCall{ctx, network, address}:
++	case <-ctx.Done():
++	}
++	<-ctx.Done()
++	return nil, ctx.Err()
++}
++
++func (tsubasaDialer) ListenPacket(context.Context, string, string, netip.AddrPort) (net.PacketConn, error) {
++	return nil, C.ErrNotSupport
++}
++
++func TestTsubasaHandshakeCancellation(t *testing.T) {
++	dialer := make(tsubasaDialer)
++	proxy, err := adapter.ParseProxy(map[string]any{
++		"name": "Test", "type": "tsubasa", "server": "127.0.0.1", "port": 15300,
++		"password": "test", "dialer-proxy": "upstream",
++	}, adapter.WithDialerForAPI(dialer))
++	require.NoError(t, err)
++	defer proxy.Close()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := make(chan error, 1)
++	go func() {
++		_, err := proxy.DialContext(ctx, &C.Metadata{Host: "example.org", DstPort: 443})
++		done <- err
++	}()
++
++	var call tsubasaDialCall
++	select {
++	case call = <-dialer:
++		require.Equal(t, "udp", call.network)
++		require.Equal(t, "127.0.0.1:15300", call.address)
++	case err := <-done:
++		t.Fatalf("dial failed before reaching API dialer: %v", err)
++	case <-time.After(3 * time.Second):
++		t.Fatal("API dialer was not called")
++	}
++	cancel()
++	select {
++	case err := <-done:
++		require.ErrorIs(t, err, context.Canceled)
++	case <-time.After(time.Second):
++		t.Fatal("dial did not return after cancellation")
++	}
++	// 请求取消不应中止共享握手，关闭代理时才回收正在拨号的连接。
++	require.NoError(t, call.ctx.Err())
++	require.NoError(t, proxy.Close())
++	require.ErrorIs(t, call.ctx.Err(), context.Canceled)
++	_, err = proxy.DialContext(context.Background(), &C.Metadata{})
++	require.ErrorIs(t, err, net.ErrClosed)
++}
+diff --git a/common/convert/converter.go b/common/convert/converter.go
+index 8fa6e82db1..6c1e34d0a8 100644
+--- a/common/convert/converter.go
++++ b/common/convert/converter.go
+@@ -120,6 +120,10 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 
+ 			proxies = append(proxies, hysteria2)
+ 
++		case "tsubasa":
++			if node := convertTsubasa(line, names); node != nil {
++				proxies = append(proxies, node)
++			}
+ 		case "tuic":
+ 			// A temporary unofficial TUIC share link standard
+ 			// Modified from https://github.com/daeuniverse/dae/discussions/182
+diff --git a/common/convert/tsubasa.go b/common/convert/tsubasa.go
+new file mode 100644
+index 0000000000..18362d09aa
+--- /dev/null
++++ b/common/convert/tsubasa.go
+@@ -0,0 +1,58 @@
++//go:build !no_tsubasa
++
++package convert
++
++import (
++	"net"
++	"net/url"
++	"strconv"
++	"strings"
++)
++
++func convertTsubasa(line string, names map[string]int) map[string]any {
++	u, err := url.Parse(line)
++	if err != nil {
++		return nil
++	}
++	host, port, err := net.SplitHostPort(u.Host)
++	if err != nil || host == "" {
++		return nil
++	}
++	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
++		return nil
++	}
++
++	// 整个 userinfo 都是密码。net/url 已解码转义，只需还原分隔冒号。
++	password := u.User.Username()
++	if tail, ok := u.User.Password(); ok {
++		password += ":" + tail
++	}
++	if password == "" {
++		return nil
++	}
++	query, err := url.ParseQuery(u.RawQuery)
++	if err != nil || query.Has("via") || query.Has("look") {
++		return nil
++	}
++	if v, ok := query["transport"]; ok && (len(v) != 1 || !strings.EqualFold(v[0], "udp")) {
++		return nil
++	}
++	prefix := strings.ToLower(query.Get("obfs"))
++	if query.Has("obfs") && (len(query["obfs"]) != 1 || prefix != "none" && prefix != "tls") {
++		return nil
++	}
++	name := u.Fragment
++	if name == "" {
++		name = u.Host
++	}
++	return map[string]any{
++		"type":        "tsubasa",
++		"name":        uniqueName(names, name),
++		"server":      host,
++		"port":        port,
++		"password":    password,
++		"obfs":        prefix == "tls",
++		"obfs-prefix": prefix,
++		"udp":         true,
++	}
++}
+diff --git a/common/convert/tsubasa_stub.go b/common/convert/tsubasa_stub.go
+new file mode 100644
+index 0000000000..5399b4ae60
+--- /dev/null
++++ b/common/convert/tsubasa_stub.go
+@@ -0,0 +1,6 @@
++//go:build no_tsubasa
++
++package convert
++
++// Keep skipping unsupported links in mixed provider subscriptions.
++func convertTsubasa(string, map[string]int) map[string]any { return nil }
+diff --git a/common/convert/tsubasa_stub_test.go b/common/convert/tsubasa_stub_test.go
+new file mode 100644
+index 0000000000..ee786055b8
+--- /dev/null
++++ b/common/convert/tsubasa_stub_test.go
+@@ -0,0 +1,18 @@
++//go:build no_tsubasa
++
++package convert_test
++
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/common/convert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestConvertsV2RayTsubasaDisabled(t *testing.T) {
++	nodes, err := convert.ConvertsV2Ray([]byte("tsubasa://test@example.org:15300#Node\ntrojan://test@example.org:443#Node"))
++	require.NoError(t, err)
++	require.Len(t, nodes, 1)
++	require.Equal(t, "trojan", nodes[0]["type"])
++	require.Equal(t, "Node", nodes[0]["name"])
++}
+diff --git a/common/convert/tsubasa_test.go b/common/convert/tsubasa_test.go
+new file mode 100644
+index 0000000000..3738f3d518
+--- /dev/null
++++ b/common/convert/tsubasa_test.go
+@@ -0,0 +1,52 @@
++//go:build !no_tsubasa
++
++package convert_test
++
++import (
++	"encoding/base64"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/common/convert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestConvertsV2RayTsubasa(t *testing.T) {
++	raw := []byte("tsubasa://a:b:c%40%252F+%3A@example.org:65535?transport=udp&obfs=tls#Node%201\r\n" +
++		"tsubasa://test@example.org:1?obfs=NONE&transport=UDP#Node%201\n" +
++		"tsubasa://test@[2001:db8::1]:15300")
++	for _, input := range [][]byte{raw, []byte(base64.StdEncoding.EncodeToString(raw))} {
++		nodes, err := convert.ConvertsV2Ray(input)
++		require.NoError(t, err)
++		require.Len(t, nodes, 3)
++		require.Equal(t, map[string]any{
++			"type": "tsubasa", "name": "Node 1", "server": "example.org", "port": "65535",
++			"password": "a:b:c@%2F+:", "obfs": true, "obfs-prefix": "tls", "udp": true,
++		}, nodes[0])
++		require.Equal(t, "Node 1-01", nodes[1]["name"])
++		require.Equal(t, false, nodes[1]["obfs"])
++		require.Equal(t, "none", nodes[1]["obfs-prefix"])
++		require.Equal(t, "[2001:db8::1]:15300", nodes[2]["name"])
++		require.Equal(t, "2001:db8::1", nodes[2]["server"])
++		require.Equal(t, false, nodes[2]["obfs"])
++		require.Equal(t, "", nodes[2]["obfs-prefix"])
++	}
++}
++
++func TestConvertsV2RayTsubasaInvalid(t *testing.T) {
++	var input strings.Builder
++	for _, body := range []string{
++		"host:1", "@host:1", "%zz@host:1", "test@:1", "test@host", "test@host:0",
++		"test@host:65536", "test@host:abc", "test@host:1?transport=tcp", "test@host:1?obfs=other",
++		"test@host:1?transport=udp&transport=tcp", "test@host:1?obfs=%zz",
++		"test@host:1?via=proxy", "test@host:1?look=example.org",
++	} {
++		input.WriteString("tsubasa://" + body + "#Node\n")
++	}
++	input.WriteString("trojan://test@example.org:443#Node")
++	nodes, err := convert.ConvertsV2Ray([]byte(input.String()))
++	require.NoError(t, err)
++	require.Len(t, nodes, 1)
++	require.Equal(t, "trojan", nodes[0]["type"])
++	require.Equal(t, "Node", nodes[0]["name"])
++}
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 1741b19fa0..cdb023ef5f 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -56,6 +56,7 @@ const (
+ 	ZeroTier
+ 	EasyTier
+ 	GostRelay
++	Tsubasa
+ )
+ 
+ const (
+@@ -245,6 +246,8 @@ func (at AdapterType) String() string {
+ 		return "EasyTier"
+ 	case GostRelay:
+ 		return "GostRelay"
++	case Tsubasa:
++		return "Tsubasa"
+ 	case Relay:
+ 		return "Relay"
+ 	case Selector:
+diff --git a/constant/features/no_tsubasa.go b/constant/features/no_tsubasa.go
+new file mode 100644
+index 0000000000..a7cbe77e5f
+--- /dev/null
++++ b/constant/features/no_tsubasa.go
+@@ -0,0 +1,5 @@
++//go:build no_tsubasa
++
++package features
++
++const NoTsubasa = true
+diff --git a/constant/features/no_tsubasa_stub.go b/constant/features/no_tsubasa_stub.go
+new file mode 100644
+index 0000000000..8dde0194c0
+--- /dev/null
++++ b/constant/features/no_tsubasa_stub.go
+@@ -0,0 +1,5 @@
++//go:build !no_tsubasa
++
++package features
++
++const NoTsubasa = false
+diff --git a/constant/features/tags.go b/constant/features/tags.go
+index 27e476c8c4..95668e8d45 100644
+--- a/constant/features/tags.go
++++ b/constant/features/tags.go
+@@ -22,6 +22,9 @@ func Tags() (tags []string) {
+ 	if NoEasyTier {
+ 		tags = append(tags, "no_easytier")
+ 	}
++	if NoTsubasa {
++		tags = append(tags, "no_tsubasa")
++	}
+ 	if WithGVisor {
+ 		tags = append(tags, "with_gvisor")
+ 	}
+diff --git a/docs/config.yaml b/docs/config.yaml
+index 657335923e..a954853f50 100644
+--- a/docs/config.yaml
++++ b/docs/config.yaml
+@@ -1295,6 +1295,20 @@ proxies: # socks5
+     # initial-connection-receive-window： 20971520
+     # max-connection-receive-window： 20971520
+ 
++  # Tsubasa v2（默认内置，构建时可用 no_tsubasa 排除）。服务端需启用 tsubasa-tun -streams。
++  # 仅支持 UDP 传输。代理 UDP 目标还需要服务端支持数据报。
++  # - name: "Tsubasa"
++  #   type: tsubasa
++  #   server: example.org
++  #   port: 15300
++  #   password: "替换为服务端密码"
++  #   udp: true         # 默认开启，控制是否允许代理 UDP 目标
++  #   paths: 1          # 同一会话的 UDP 路径数，1–16
++  #   mtu: 1452         # 外层 UDP 载荷上限，内层数据报还需留出协议开销，不支持分片
++  #   fec: false        # 发送额外的前向纠错包
++  #   obfs: false       # 与服务端配置一致
++  #   obfs-prefix: none # 开启 obfs 后可选 tls
++
+   # wireguard
+   - name: "wg"
+     type: wireguard
+diff --git a/transport/tsubasa/client.go b/transport/tsubasa/client.go
+new file mode 100644
+index 0000000000..5cd3c1c67b
+--- /dev/null
++++ b/transport/tsubasa/client.go
+@@ -0,0 +1,442 @@
++//go:build !no_tsubasa
++
++// Package tsubasa implements the client side of the Tsubasa v2 UDP stream transport.
++// Wire reference: https://github.com/AFK-in-RL/tsubasa/blob/v1.310.34/PROTOCOL.md
++package tsubasa
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/binary"
++	"errors"
++	"net"
++	"os"
++	"sync"
++	"time"
++)
++
++type Config struct {
++	Password   string
++	Paths, MTU int
++	FEC, Obfs  bool
++	ObfsPrefix string
++
++	once sync.Once
++	psk  []byte
++}
++
++// 每次 Argon2 派生需要 64 MiB，避免并行健康检查同时为整份订阅分配内存。
++var deriving = make(chan struct{}, 1)
++
++func (cfg *Config) Dial(ctx context.Context, dial func(context.Context) (net.Conn, error)) (*Client, error) {
++	if cfg.Paths < 1 || cfg.Paths > 16 || cfg.MTU < 1200 || cfg.MTU > 65507 || cfg.Password == "" {
++		return nil, errors.New("tsubasa: invalid client configuration")
++	}
++	select {
++	case deriving <- struct{}{}:
++		cfg.once.Do(func() { cfg.psk = derivePSK(cfg.Password) })
++		<-deriving
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++
++	var token [4]byte
++	if _, err := rand.Read(token[:]); err != nil {
++		return nil, err
++	}
++	paths := make([]net.Conn, 0, cfg.Paths)
++	defer func() {
++		for _, conn := range paths {
++			conn.Close()
++		}
++	}()
++	for len(paths) < cfg.Paths {
++		conn, err := dial(ctx)
++		if err != nil {
++			return nil, err
++		}
++		paths = append(paths, conn)
++		// 多条流共用一个套接字，尽量为突发流量留出接收空间。
++		if udp, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
++			for size := 4 << 20; size >= 256<<10; size /= 2 {
++				if udp.SetReadBuffer(size) == nil {
++					break
++				}
++			}
++		}
++	}
++	keys, err := handshake(ctx, paths[0], cfg.psk, cfg.Obfs, cfg.ObfsPrefix)
++	if err != nil {
++		return nil, err
++	}
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++
++	// 会话头 12 字节、AEAD 标签 16 字节、STREAM 头 7 字节。
++	c := &Client{
++		paths: paths, keys: keys, token: binary.BigEndian.Uint32(token[:]),
++		budget: cfg.MTU - 28 - 7, fec: cfg.FEC,
++		done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 1024),
++		flows: make(map[uint64]*stream), initialMax: streamWindow, connMax: connWindow,
++		lastRecv: time.Now(),
++	}
++	if cfg.Obfs {
++		c.budget -= 17
++	}
++	paths = nil // 成功后由 Client 负责关闭每条路径。
++	c.sender.init()
++	for i := range c.paths {
++		c.queue(byte(i), []byte{0x43})
++	}
++	go c.writeLoop()
++	go c.maintenance()
++	for _, conn := range c.paths {
++		go c.readLoop(conn)
++	}
++	return c, nil
++}
++
++type outgoing struct {
++	path  byte
++	frame []byte
++}
++
++type Client struct {
++	paths  []net.Conn
++	keys   *sessionKeys
++	token  uint32
++	budget int
++	fec    bool
++	done   chan struct{}
++	out    chan outgoing
++
++	// 逻辑流、窗口和收发包号共享这把锁。读写套接字时不持锁。
++	mu      sync.Mutex
++	err     error
++	wake    chan struct{}
++	waiters int
++
++	flows                          map[uint64]*stream
++	retired                        map[uint64]retiredStream
++	lastID                         uint64
++	initialMax, connMax, sent      uint64
++	consumed, buffered, lastCredit uint64
++	connLimitSet                   bool
++
++	sender        sender
++	receiver      receiver
++	pendingAck    int
++	lastRecv      time.Time
++	stats         [16]pathStats
++	reportEvery   time.Duration
++	reportVersion uint16
++}
++
++func (c *Client) Closed() bool {
++	select {
++	case <-c.done:
++		return true
++	default:
++		return false
++	}
++}
++
++func (c *Client) Close() { c.shutdown(net.ErrClosed) }
++
++func (c *Client) shutdown(err error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.fail(err)
++}
++
++func (c *Client) fail(err error) {
++	if c.err != nil {
++		return
++	}
++	c.err = err
++	close(c.done)
++	c.notify()
++	for _, conn := range c.paths {
++		conn.Close()
++	}
++}
++
++func (c *Client) notify() {
++	if c.waiters > 0 {
++		close(c.wake)
++		c.wake = make(chan struct{})
++	}
++}
++
++func (c *Client) wait(timeout <-chan struct{}) error {
++	wake := c.wake
++	c.waiters++
++	c.mu.Unlock()
++	var err error
++	select {
++	case <-wake:
++	case <-timeout:
++		err = os.ErrDeadlineExceeded
++	case <-c.done:
++	}
++	c.mu.Lock()
++	c.waiters--
++	if c.err != nil {
++		return c.err
++	}
++	return err
++}
++
++func (c *Client) queue(path byte, frame []byte) error {
++	if c.err != nil {
++		return c.err
++	}
++	select {
++	case c.out <- outgoing{path, frame}:
++	default:
++		// 数据写入有背压。控制报文突发时按 UDP 丢包处理，可靠帧由发送端补发。
++	}
++	return c.err
++}
++
++func (c *Client) blocked() bool {
++	return c.sender.full() || len(c.out) >= cap(c.out)*3/4
++}
++
++func (c *Client) emit(own []byte) error {
++	if len(own) == 0 || len(own) > c.budget {
++		return errors.New("tsubasa: stream packet too large")
++	}
++	frame := make([]byte, 7+len(own))
++	frame[0] = 0x0f
++	binary.BigEndian.PutUint16(frame[1:], uint16(len(own)))
++	binary.BigEndian.PutUint32(frame[3:], c.token)
++	copy(frame[7:], own)
++	// 流 ACK 同时带上到达进度，供服务端及时更新各条路径的拥塞窗口和发送速率。
++	if own[0] == 0 && c.reportEvery > 0 {
++		now := time.Now()
++		sent := false
++		for i := range c.paths {
++			if !c.stats[i].dirty {
++				continue
++			}
++			if !sent {
++				c.queue(byte(i), c.appendReport(frame, byte(i), now))
++				sent = true
++			} else {
++				c.tryReport(byte(i), now, true)
++			}
++		}
++		if sent {
++			return c.err
++		}
++	}
++	return c.queue(c.sender.path(len(c.paths)), frame)
++}
++
++func (c *Client) writeLoop() {
++	for {
++		select {
++		case <-c.done:
++			return
++		case p := <-c.out:
++			if len(c.out) == cap(c.out)*3/4-1 {
++				c.mu.Lock()
++				c.notify()
++				c.mu.Unlock()
++			}
++			packet, err := c.keys.seal(p.path, p.frame)
++			if err == nil {
++				_, err = c.paths[p.path].Write(packet)
++			}
++			if err != nil {
++				c.shutdown(err)
++				return
++			}
++		}
++	}
++}
++
++func (c *Client) readLoop(conn net.Conn) {
++	buf := make([]byte, 65535)
++	for {
++		n, err := conn.Read(buf)
++		if err != nil {
++			c.shutdown(err)
++			return
++		}
++		path, counter, frame, err := c.keys.open(buf[:n])
++		if err != nil || int(path) >= len(c.paths) {
++			continue
++		}
++		c.mu.Lock()
++		if c.err == nil {
++			c.handle(path, counter, frame, time.Now())
++		}
++		c.mu.Unlock()
++	}
++}
++
++func (c *Client) maintenance() {
++	t := time.NewTicker(10 * time.Millisecond)
++	defer t.Stop()
++	lastPing := time.Now()
++	for {
++		select {
++		case <-c.done:
++			return
++		case now := <-t.C:
++			c.mu.Lock()
++			if c.err == nil {
++				if now.Sub(c.lastRecv) > 50*time.Second || !c.retry(now) {
++					c.fail(os.ErrDeadlineExceeded)
++				} else {
++					if c.pendingAck > 0 {
++						c.sendAck()
++					}
++					for i := range c.paths {
++						c.tryReport(byte(i), now, false)
++					}
++					if now.Sub(lastPing) >= 15*time.Second {
++						for i := range c.paths {
++							c.queue(byte(i), []byte{0x43})
++						}
++						c.send(streamFrame{kind: framePing})
++						lastPing = now
++					}
++				}
++			}
++			c.mu.Unlock()
++		}
++	}
++}
++
++func (c *Client) sendAck() {
++	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: c.receiver.report()})
++	c.emit(append(binary.AppendUvarint([]byte{0}, uint64(len(report))), report...))
++	c.pendingAck = 0
++}
++
++func (c *Client) handle(path byte, counter uint64, frame []byte, now time.Time) {
++	c.lastRecv = now
++	st := &c.stats[path]
++	if st.packets == 0 || counter > st.highest {
++		st.highest, st.arrived = counter, now
++	}
++	st.packets++
++	st.bytes += uint64(len(frame) + 28)
++	kind := frame[0] & 0x3f
++	if frame[0]&0x80 != 0 {
++		end := len(frame) - 2
++		if end < 1 {
++			return
++		}
++		start := end - int(binary.BigEndian.Uint16(frame[end:]))
++		if start < 1 {
++			return
++		}
++		c.fields(path, frame[start:end])
++		frame = frame[:start]
++	}
++	if kind != 0 {
++		st.dirty = true
++	}
++	c.tryReport(path, now, frame[0]&0x40 != 0)
++	if kind != 0x0f || len(frame) < 7 || binary.BigEndian.Uint32(frame[3:]) != c.token {
++		return
++	}
++	n := int(binary.BigEndian.Uint16(frame[1:]))
++	if n > len(frame)-7 {
++		return
++	}
++	// 分离接收缓冲区，乱序帧和待修复的条带可能跨越多次读取。
++	pn, back, frames, own, err := parseStreamPacket(append([]byte(nil), frame[7:7+n]...))
++	if err != nil {
++		return
++	}
++	for len(frames) > 0 {
++		switch frames[0].kind {
++		case frameGone:
++			c.fail(net.ErrClosed)
++			return
++		case frameTally:
++			if c.sender.ack(frames[0].tally, now) {
++				c.notify()
++			}
++			frames = frames[1:]
++			continue
++		}
++		break
++	}
++	if pn == 0 {
++		return
++	}
++	if err := c.receiver.accept(pn, back, frames, own, c.deliver); err != nil {
++		c.fail(err)
++		return
++	}
++	c.pendingAck++
++	if c.pendingAck >= 2 {
++		c.sendAck()
++	}
++}
++
++type pathStats struct {
++	highest, packets, bytes uint64
++	arrived, reported       time.Time
++	dirty                   bool
++}
++
++// §5.2 仅回执服务端声明，不对对端改变路径、端口或地址的建议做本地配置变更。
++func (c *Client) fields(path byte, b []byte) {
++	var seen []byte
++	for len(b) >= 2 {
++		tag, n := b[0], int(b[1])
++		b = b[2:]
++		if n > len(b) {
++			return
++		}
++		v := b[:n]
++		b = b[n:]
++		if tag < 0x10 || tag > 0x17 || n < 2 {
++			continue
++		}
++		version := binary.BigEndian.Uint16(v)
++		if tag == 0x17 && n == 6 && int16(version-c.reportVersion) > 0 {
++			c.reportVersion = version
++			c.reportEvery = time.Duration(binary.BigEndian.Uint32(v[2:])) * time.Microsecond
++		}
++		if len(seen) < 255 {
++			seen = append(seen, tag, v[0], v[1])
++		}
++	}
++	if len(seen) > 0 {
++		reply := append([]byte{0x80, 2, byte(len(seen))}, seen...)
++		c.queue(path, binary.BigEndian.AppendUint16(reply, uint16(len(seen)+2)))
++	}
++}
++
++func (c *Client) tryReport(path byte, now time.Time, force bool) {
++	s := &c.stats[path]
++	if !force && (!s.dirty || c.reportEvery == 0 || now.Sub(s.reported) < c.reportEvery) {
++		return
++	}
++	c.queue(path, c.appendReport([]byte{0}, path, now))
++}
++
++func (c *Client) appendReport(b []byte, path byte, now time.Time) []byte {
++	s := &c.stats[path]
++	b[0] |= 0x80
++	b = append(b, 1, 37, path)
++	for _, v := range []uint64{s.highest, s.packets, s.bytes, uint64(s.arrived.UnixMicro())} {
++		b = binary.BigEndian.AppendUint64(b, v)
++	}
++	held := now.Sub(s.arrived).Microseconds()
++	if held < 0 {
++		held = 0
++	}
++	b = binary.BigEndian.AppendUint32(b, uint32(held))
++	s.dirty, s.reported = false, now
++	return binary.BigEndian.AppendUint16(b, 39)
++}
+diff --git a/transport/tsubasa/fec.go b/transport/tsubasa/fec.go
+new file mode 100644
+index 0000000000..ffbde47713
+--- /dev/null
++++ b/transport/tsubasa/fec.go
+@@ -0,0 +1,198 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import "encoding/binary"
++
++// 以 0x11d 为模预计算 GF(256) 乘法和逆元，逐字节编解码只需查表。
++var (
++	fecMul [256][256]byte
++	fecInv [256]byte
++)
++
++func init() {
++	for a := 1; a < 256; a++ {
++		row := &fecMul[a]
++		for bit, v := 1, a; bit < 256; bit <<= 1 {
++			for b := 0; b < bit; b++ {
++				row[bit+b] = row[b] ^ byte(v)
++				if row[bit+b] == 1 {
++					fecInv[a] = byte(bit + b)
++				}
++			}
++			v <<= 1
++			if v >= 256 {
++				v ^= 0x11d
++			}
++		}
++	}
++}
++
++// 返回最小符号长度和缺失数。nil 表示丢包，非 nil 的空切片仍是有效源。
++func fecDimensions(sources [][]byte) (width, missing int) {
++	if len(sources) == 0 || len(sources) > 512 {
++		return 0, 0
++	}
++	width = 2
++	for _, src := range sources {
++		if len(src) > 0xffff {
++			return 0, 0
++		}
++		if src == nil {
++			missing++
++		}
++		if len(src)+2 > width {
++			width = len(src) + 2
++		}
++	}
++	return width, missing
++}
++
++func fecAdd(dst, src []byte, c byte) {
++	mul := &fecMul[c]
++	for i, b := range src {
++		dst[i] ^= mul[b]
++	}
++}
++
++type fecScheme byte
++
++const (
++	handshakeFEC fecScheme = iota
++	streamFEC
++)
++
++// 握手按协议 §5.5 逐字节使用 xorshift。流层按小端顺序取 SplitMix64
++// 的每个字节，种子表示生成器的起始位置。两者的符号格式相同。
++func streamCoefficients(block uint64) uint64 {
++	x := block * 0x9e3779b97f4a7c15
++	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
++	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
++	return x ^ (x >> 31)
++}
++
++// 编码时叠加所有源，解码时消去已知源，按原顺序留下未知源的系数。
++func (scheme fecScheme) mix(dst, unknown []byte, sources [][]byte, seed uint32) {
++	state := uint64(seed)<<1 | 1
++	for i, src := range sources {
++		if scheme == streamFEC {
++			if i%8 == 0 {
++				state = streamCoefficients(uint64(seed) + uint64(i/8) + 1)
++			} else {
++				state >>= 8
++			}
++		} else {
++			state ^= state << 13
++			state ^= state >> 7
++			state ^= state << 17
++		}
++		c := byte(state)
++		if c == 0 {
++			c = 1
++		}
++		if src == nil {
++			unknown[0] = c
++			unknown = unknown[1:]
++			continue
++		}
++		dst[0] ^= fecMul[c][byte(len(src)>>8)]
++		dst[1] ^= fecMul[c][byte(len(src))]
++		fecAdd(dst[2:], src, c)
++	}
++}
++
++func (scheme fecScheme) encodeRepair(sources [][]byte, seed uint32) []byte {
++	width, missing := fecDimensions(sources)
++	if width == 0 || missing != 0 {
++		return nil
++	}
++	coded := make([]byte, width)
++	scheme.mix(coded, nil, sources, seed)
++	return coded
++}
++
++func (scheme fecScheme) recoverSources(sources [][]byte, repairs map[uint32][]byte) bool {
++	minWidth, missing := fecDimensions(sources)
++	if minWidth == 0 || len(repairs) < missing {
++		return false
++	}
++	if missing == 0 {
++		return true
++	}
++	width := 0
++	for _, coded := range repairs {
++		if len(coded) < minWidth || len(coded) > 0xffff+2 || (width != 0 && len(coded) != width) {
++			return false
++		}
++		width = len(coded)
++	}
++
++	// 每行由缺失源的系数和符号组成。按主元列存储，相关行复用同一缓冲区。
++	rows := make([][]byte, missing)
++	var row []byte
++	rank := 0
++	for seed, coded := range repairs {
++		if row == nil {
++			row = make([]byte, missing+width)
++		}
++		copy(row[missing:], coded)
++		scheme.mix(row[missing:], row[:missing], sources, seed)
++		for col, c := range row[:missing] {
++			if c == 0 {
++				continue
++			}
++			if rows[col] != nil {
++				fecAdd(row[col:], rows[col][col:], c)
++				continue
++			}
++			scale := &fecMul[fecInv[c]]
++			for j := col; j < len(row); j++ {
++				row[j] = scale[row[j]]
++			}
++			rows[col] = row
++			row = nil
++			rank++
++			break
++		}
++		if rank == missing {
++			break
++		}
++	}
++	if rank != missing {
++		return false
++	}
++
++	// 回代后先校验整组长度和零填充，失败时不改变调用方持有的源。
++	for i := missing - 1; i >= 0; i-- {
++		symbol := rows[i][missing:]
++		for j := i + 1; j < missing; j++ {
++			if c := rows[i][j]; c != 0 {
++				fecAdd(symbol, rows[j][missing:], c)
++			}
++		}
++		end := 2 + int(binary.BigEndian.Uint16(symbol))
++		if end > width {
++			return false
++		}
++		for _, b := range symbol[end:] {
++			if b != 0 {
++				return false
++			}
++		}
++		if end > minWidth {
++			minWidth = end
++		}
++	}
++	if minWidth != width {
++		return false
++	}
++	for i, src := range sources {
++		if src == nil {
++			symbol := rows[0][missing:]
++			end := 2 + int(binary.BigEndian.Uint16(symbol))
++			sources[i] = symbol[2:end:end]
++			rows = rows[1:]
++		}
++	}
++	return true
++}
+diff --git a/transport/tsubasa/fec_test.go b/transport/tsubasa/fec_test.go
+new file mode 100644
+index 0000000000..1cb36264ef
+--- /dev/null
++++ b/transport/tsubasa/fec_test.go
+@@ -0,0 +1,88 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"bytes"
++	"reflect"
++	"testing"
++)
++
++func TestFECWire(t *testing.T) {
++	sources := [][]byte{{0x80, 0xff, 5}, {}, {0xf5}, {0x16, 0xbe, 0xa2, 0xfe}}
++	for seed, want := range map[uint32][]byte{
++		0xf1234567: {0, 0xf8, 0x35, 0xc9, 0xe9, 0xd9},
++		225:        {0, 0xc8, 0xd7, 0xf9, 0xd2, 0x8c}, // 首个系数的低字节为 0，按 1 处理。
++	} {
++		if got := handshakeFEC.encodeRepair(sources, seed); !bytes.Equal(got, want) {
++			t.Fatalf("seed %x: got %x, want %x", seed, got, want)
++		}
++	}
++}
++
++func TestStreamFECWire(t *testing.T) {
++	// 流与握手使用不同的系数。固定跨越两个 64 位字的向量，避免收发两端一起改错。
++	want := []byte{0xaf, 0xcd, 0x1d, 0x7b, 0x39, 0xa8, 0x20, 0xe2,
++		0xf4, 0x65, 0xb9, 0xa1, 0x6a, 0x9e, 0x78, 0x6e}
++	got := make([]byte, len(want))
++	streamFEC.mix(nil, got, make([][]byte, len(got)), 0)
++	if !bytes.Equal(got, want) {
++		t.Fatalf("stream repair coefficients %x, want %x", got, want)
++	}
++}
++
++func TestFECRecover(t *testing.T) {
++	want := [][]byte{{}, {3, 4}, bytes.Repeat([]byte{0xff}, 300), {7}}
++	repairs := make(map[uint32][]byte)
++	for seed := uint32(0); seed < 8; seed++ {
++		repairs[seed] = handshakeFEC.encodeRepair(want, seed)
++	}
++	for mask := 0; mask < 1<<len(want); mask++ {
++		got := append([][]byte(nil), want...)
++		for i := range got {
++			if mask&(1<<i) != 0 {
++				got[i] = nil
++			}
++		}
++		if !handshakeFEC.recoverSources(got, repairs) || !reflect.DeepEqual(got, want) {
++			t.Fatalf("failed to recover loss mask %04b", mask)
++		}
++	}
++}
++
++func TestFECRank(t *testing.T) {
++	want := [][]byte{{1}, {2, 3}}
++	got := make([][]byte, 2)
++	// 这两个种子的前两个系数均为 65，收到两包仍然无法解出。
++	repairs := map[uint32][]byte{0: handshakeFEC.encodeRepair(want, 0), 49410: handshakeFEC.encodeRepair(want, 49410)}
++	if handshakeFEC.recoverSources(got, repairs) || got[0] != nil || got[1] != nil {
++		t.Fatal("dependent repairs should leave sources missing")
++	}
++	repairs[1] = handshakeFEC.encodeRepair(want, 1)
++	if !handshakeFEC.recoverSources(got, repairs) || !reflect.DeepEqual(got, want) {
++		t.Fatal("independent repair should enable recovery")
++	}
++}
++
++func TestFECBounds(t *testing.T) {
++	sources := make([][]byte, 512)
++	for i := range sources {
++		sources[i] = []byte{}
++	}
++	repair := handshakeFEC.encodeRepair(sources, 0)
++	sources[511] = nil
++	if !handshakeFEC.recoverSources(sources, map[uint32][]byte{0: repair}) || sources[511] == nil {
++		t.Fatal("failed to recover empty source at index 511")
++	}
++	for _, invalid := range [][][]byte{nil, {nil}, append(sources, []byte{}), {make([]byte, 65536)}} {
++		if handshakeFEC.encodeRepair(invalid, 0) != nil || handshakeFEC.recoverSources(invalid, nil) {
++			t.Fatal("accepted incomplete or oversized generation")
++		}
++	}
++	for _, bad := range [][]byte{{0}, {0, 1}, {0, 0, 1}, make([]byte, 65538)} {
++		got := [][]byte{nil}
++		if handshakeFEC.recoverSources(got, map[uint32][]byte{225: bad}) || got[0] != nil {
++			t.Fatalf("accepted malformed repair of size %d", len(bad))
++		}
++	}
++}
+diff --git a/transport/tsubasa/handshake.go b/transport/tsubasa/handshake.go
+new file mode 100644
+index 0000000000..de14699be5
+--- /dev/null
++++ b/transport/tsubasa/handshake.go
+@@ -0,0 +1,481 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"context"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	N "github.com/metacubex/mihomo/common/net"
++
++	"github.com/metacubex/mlkem"
++	"github.com/metacubex/wireguard-go/replay"
++	"golang.org/x/crypto/argon2"
++	"golang.org/x/crypto/hkdf"
++)
++
++const (
++	wireVersion         = 2
++	capKEM              = 1 << 0
++	capStreams          = 1 << 3
++	capDatagrams        = 1 << 4
++	clientCaps          = capKEM | capStreams | capDatagrams
++	kemFrameType        = 0x0e
++	phaseBit     uint64 = 1 << 63
++	numberLimit         = 1 << 56
++)
++
++var (
++	errNoStreams     = errors.New("tsubasa: server does not support streams (use tsubasa-tun -streams)")
++	errInvalidPacket = errors.New("tsubasa: invalid session packet")
++)
++
++func derivePSK(password string) []byte {
++	return argon2.IDKey([]byte(password), []byte("tsubasa-psk-v1\x00\x00"), 3, 64*1024, 4, 32)
++}
++
++func expandKey(prk []byte, label string, transcript []byte) ([]byte, error) {
++	key := make([]byte, 32)
++	_, err := io.ReadFull(hkdf.Expand(sha256.New, prk, append([]byte(label), transcript...)), key)
++	return key, err
++}
++
++func packetAEAD(prk []byte, label string, transcript []byte) (cipher.AEAD, error) {
++	key, err := expandKey(prk, label, transcript)
++	if err != nil {
++		return nil, err
++	}
++	block, err := aes.NewCipher(key)
++	if err != nil {
++		return nil, err
++	}
++	return cipher.NewGCM(block)
++}
++
++type packetMask struct {
++	block cipher.Block
++	tls   bool
++}
++
++func (m packetMask) wrap(packet []byte) ([]byte, error) {
++	if m.block == nil {
++		return packet, nil
++	}
++	buf := make([]byte, 17+len(packet))
++	if _, err := rand.Read(buf[:17]); err != nil {
++		return nil, err
++	}
++	if m.tls {
++		buf[0], buf[1], buf[2] = 0x17, 3, 3
++		binary.BigEndian.PutUint16(buf[3:], uint16(len(buf)-5))
++	}
++	var iv [aes.BlockSize]byte
++	copy(iv[:], buf[5:17])
++	cipher.NewCTR(m.block, iv[:]).XORKeyStream(buf[17:], packet)
++	return buf, nil
++}
++
++func (m packetMask) unwrap(buf []byte) []byte {
++	if m.block == nil {
++		return buf
++	}
++	if len(buf) < 17 {
++		return nil
++	}
++	var iv [aes.BlockSize]byte
++	copy(iv[:], buf[5:17])
++	cipher.NewCTR(m.block, iv[:]).XORKeyStream(buf[17:], buf[17:])
++	return buf[17:]
++}
++
++// 每个密钥阶段使用独立的计数器和重放窗口。KEM 完成后丢弃整个旧阶段。
++type sessionKeys struct {
++	id         uint32
++	mask       packetMask
++	send, recv cipher.AEAD
++	datagrams  bool
++	kemOnly    bool
++	phase      uint64
++	next       [16]atomic.Uint64
++	mu         sync.Mutex
++	seen       [16]*replay.Filter
++}
++
++func (s *sessionKeys) seal(path byte, frame []byte) ([]byte, error) {
++	if int(path) >= len(s.next) || len(frame) == 0 || (frame[0]&0x3f == kemFrameType) != s.kemOnly {
++		return nil, errInvalidPacket
++	}
++	number := s.next[path].Add(1) - 1
++	if number >= numberLimit {
++		return nil, errors.New("tsubasa: packet counter exhausted")
++	}
++	buf := make([]byte, 12, 12+len(frame)+s.send.Overhead())
++	binary.BigEndian.PutUint32(buf, s.id)
++	binary.BigEndian.PutUint64(buf[4:], s.phase|uint64(path)<<56|number)
++	var nonce [12]byte
++	copy(nonce[4:], buf[4:])
++	return s.mask.wrap(s.send.Seal(buf, nonce[:], frame, buf))
++}
++
++// 原地解密，返回的帧与 packet 共用缓冲区。
++func (s *sessionKeys) open(packet []byte) (byte, uint64, []byte, error) {
++	packet = s.mask.unwrap(packet)
++	if len(packet) < 12+1+s.recv.Overhead() || binary.BigEndian.Uint32(packet) != s.id {
++		return 0, 0, nil, errInvalidPacket
++	}
++	counter := binary.BigEndian.Uint64(packet[4:])
++	path := byte(counter>>56) & 0x7f
++	if counter&phaseBit != s.phase || int(path) >= len(s.seen) {
++		return 0, 0, nil, errInvalidPacket
++	}
++	var nonce [12]byte
++	copy(nonce[4:], packet[4:12])
++	frame, err := s.recv.Open(packet[12:12], nonce[:], packet[12:], packet[:12])
++	if err != nil || (frame[0]&0x3f == kemFrameType) != s.kemOnly {
++		return 0, 0, nil, errInvalidPacket
++	}
++	// 必须先认证，避免伪造的大计数器推进窗口。
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.seen[path] == nil {
++		s.seen[path] = new(replay.Filter)
++	}
++	if !s.seen[path].ValidateCounter(counter&(numberLimit-1), numberLimit) {
++		return 0, 0, nil, errors.New("tsubasa: replayed or stale packet")
++	}
++	return path, counter, frame, nil
++}
++
++func handshakeSize() (int, error) {
++	n, err := rand.Int(rand.Reader, big.NewInt(280-128+1))
++	if err != nil {
++		return 0, err
++	}
++	return 128 + int(n.Int64()), nil
++}
++
++func makeInit(psk []byte, key *ecdh.PrivateKey) ([]byte, error) {
++	pub := key.PublicKey().Bytes()
++	aead, err := packetAEAD(psk, "tsubasa-handshake-v1|", pub)
++	if err != nil {
++		return nil, err
++	}
++	size, err := handshakeSize()
++	if err != nil {
++		return nil, err
++	}
++	packet := make([]byte, size)
++	copy(packet[4:], pub)
++	if _, err := rand.Read(packet[36:48]); err != nil {
++		return nil, err
++	}
++	body := packet[48 : size-aead.Overhead()]
++	binary.BigEndian.PutUint64(body, uint64(time.Now().Unix()))
++	copy(body[8:], []byte{1, 2, wireVersion, wireVersion, 2, 8, clientCaps})
++	return aead.Seal(packet[:48], packet[36:48], body, pub), nil
++}
++
++func parseResponse(body []byte) (uint32, byte, error) {
++	id := binary.BigEndian.Uint32(body[8:])
++	var versions []byte
++	var caps byte
++	for fields := body[12:]; len(fields) > 0 && fields[0] != 0; {
++		if len(fields) < 2 || len(fields) < 2+int(fields[1]) {
++			return 0, 0, errors.New("tsubasa: malformed handshake fields")
++		}
++		value := fields[2 : 2+int(fields[1])]
++		switch fields[0] {
++		case 1:
++			versions = value
++		case 2:
++			if len(value) > 0 {
++				caps = value[0] & clientCaps
++			}
++		}
++		fields = fields[2+len(value):]
++	}
++	if id == 0 && len(versions) == 2 {
++		return 0, 0, fmt.Errorf("tsubasa: incompatible server versions %d-%d, expected v2", versions[0], versions[1])
++	}
++	if id == 0 || len(versions) != 1 || versions[0] != wireVersion {
++		return 0, 0, errors.New("tsubasa: invalid session ID or protocol version")
++	}
++	if caps&capStreams == 0 {
++		return 0, 0, errNoStreams
++	}
++	return id, caps, nil
++}
++
++func acceptResponse(psk []byte, keys []*ecdh.PrivateKey, packet []byte) (*sessionKeys, []byte, error) {
++	if len(packet) < 128 {
++		return nil, nil, nil
++	}
++	for _, key := range keys {
++		transcript := append(key.PublicKey().Bytes(), packet[:32]...)
++		aead, err := packetAEAD(psk, "tsubasa-handshake-v1|", transcript)
++		if err != nil {
++			return nil, nil, err
++		}
++		body, err := aead.Open(nil, packet[32:44], packet[44:], packet[:32])
++		if err != nil {
++			continue
++		}
++		id, caps, err := parseResponse(body)
++		if err != nil {
++			return nil, nil, err
++		}
++		peer, err := ecdh.X25519().NewPublicKey(packet[:32])
++		if err != nil {
++			return nil, nil, err
++		}
++		shared, err := key.ECDH(peer)
++		if err != nil {
++			return nil, nil, err
++		}
++		prk := hkdf.Extract(sha256.New, shared, psk)
++		transcript = append(transcript, wireVersion)
++		s := &sessionKeys{id: id, datagrams: caps&capDatagrams != 0, kemOnly: caps&capKEM != 0}
++		s.send, err = packetAEAD(prk, "tsubasa key c2s v0|", transcript)
++		if err != nil {
++			return nil, nil, err
++		}
++		s.recv, err = packetAEAD(prk, "tsubasa key s2c v0|", transcript)
++		if err != nil {
++			return nil, nil, err
++		}
++		var chain []byte
++		if s.kemOnly {
++			chain, err = expandKey(prk, "tsubasa chain v1|", binary.LittleEndian.AppendUint64(transcript, uint64(caps)))
++		}
++		return s, chain, err
++	}
++	return nil, nil, nil
++}
++
++// 同一轮的无关报文不延长等待时间，两个阶段共用握手的总超时。
++func exchangePackets(conn net.Conn, send func() error, accept func([]byte) (bool, error)) error {
++	buf := make([]byte, 65535)
++	for wait := 250 * time.Millisecond; ; wait *= 2 {
++		if err := send(); err != nil {
++			return err
++		}
++		if err := conn.SetReadDeadline(time.Now().Add(wait)); err != nil {
++			return err
++		}
++		for {
++			n, err := conn.Read(buf)
++			if errors.Is(err, os.ErrDeadlineExceeded) {
++				break
++			}
++			if err != nil {
++				return err
++			}
++			if done, err := accept(buf[:n]); done || err != nil {
++				return err
++			}
++		}
++	}
++}
++
++func handshake(ctx context.Context, conn net.Conn, psk []byte, obfs bool, prefix string) (_ *sessionKeys, err error) {
++	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
++	defer cancel()
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	defer N.SetupContextForConn(ctx, conn)(&err)
++
++	var mask packetMask
++	if obfs {
++		key := sha256.Sum256(append([]byte("tsubasa-obfs-v1\x00"), psk...))
++		mask.block, err = aes.NewCipher(key[:])
++		if err != nil {
++			return nil, err
++		}
++		mask.tls = prefix == "tls"
++	}
++	var attempts []*ecdh.PrivateKey
++	var session *sessionKeys
++	var chain []byte
++	err = exchangePackets(conn, func() error {
++		// 重传必须换临时密钥，同时保留旧密钥以接受迟到的响应。
++		key, err := ecdh.X25519().GenerateKey(rand.Reader)
++		if err != nil {
++			return err
++		}
++		attempts = append(attempts, key)
++		packet, err := makeInit(psk, key)
++		if err != nil {
++			return err
++		}
++		packet, err = mask.wrap(packet)
++		if err != nil {
++			return err
++		}
++		_, err = conn.Write(packet)
++		return err
++	}, func(packet []byte) (bool, error) {
++		var err error
++		session, chain, err = acceptResponse(psk, attempts, mask.unwrap(packet))
++		return session != nil, err
++	})
++	if err != nil {
++		return nil, err
++	}
++	session.mask = mask
++	if session.kemOnly {
++		session, err = exchangeKEM(conn, session, chain)
++		if err != nil {
++			return nil, err
++		}
++	}
++	if err := conn.SetDeadline(time.Time{}); err != nil {
++		return nil, err
++	}
++	return session, nil
++}
++
++const (
++	kemPiece     = 89
++	keyPieces    = (mlkem.EncapsulationKeySize768 + kemPiece - 1) / kemPiece
++	cipherPieces = (mlkem.CiphertextSize768 + kemPiece - 1) / kemPiece
++)
++
++func (s *sessionKeys) sendKEM(conn net.Conn, kind, n, index byte, seed uint32, data []byte) error {
++	size, err := handshakeSize()
++	if err != nil {
++		return err
++	}
++	frame := make([]byte, size-28)
++	frame[0], frame[1], frame[2], frame[3] = kemFrameType, kind, n, index
++	binary.BigEndian.PutUint32(frame[4:], seed)
++	frame[8] = byte(len(data))
++	copy(frame[9:], data)
++	packet, err := s.seal(0, frame)
++	if err != nil {
++		return err
++	}
++	_, err = conn.Write(packet)
++	return err
++}
++
++func exchangeKEM(conn net.Conn, initial *sessionKeys, chain []byte) (*sessionKeys, error) {
++	key, err := mlkem.GenerateKey768()
++	if err != nil {
++		return nil, err
++	}
++	pub := key.EncapsulationKey().Bytes()
++	padded := make([]byte, keyPieces*kemPiece)
++	copy(padded, pub)
++	sources := make([][]byte, keyPieces)
++	for i := range sources {
++		sources[i] = padded[i*kemPiece : (i+1)*kemPiece]
++	}
++	parts := make([][]byte, cipherPieces)
++	repairs := make(map[uint32][]byte)
++	var request, have byte
++	err = exchangePackets(conn, func() error {
++		if request != 0 {
++			if err := initial.sendKEM(conn, 5, have, request, 0, nil); err != nil {
++				return err
++			}
++		}
++		request++
++		if have != 0 {
++			return nil
++		}
++		for i, source := range sources {
++			if err := initial.sendKEM(conn, 1, keyPieces, byte(i), 0, source); err != nil {
++				return err
++			}
++		}
++		extra, err := rand.Int(rand.Reader, big.NewInt(5))
++		if err != nil {
++			return err
++		}
++		for i := 0; i < keyPieces+int(extra.Int64()); i++ {
++			var raw [4]byte
++			if _, err := rand.Read(raw[:]); err != nil {
++				return err
++			}
++			seed := binary.BigEndian.Uint32(raw[:])
++			if err := initial.sendKEM(conn, 2, keyPieces, 0, seed, handshakeFEC.encodeRepair(sources, seed)); err != nil {
++				return err
++			}
++		}
++		return nil
++	}, func(packet []byte) (bool, error) {
++		_, _, frame, err := initial.open(packet)
++		if err != nil || len(frame) < 9 || frame[2] != cipherPieces || len(frame) < 9+int(frame[8]) {
++			return false, nil
++		}
++		data := frame[9 : 9+int(frame[8])]
++		index, seed := frame[3], binary.BigEndian.Uint32(frame[4:])
++		switch {
++		case frame[1] == 3 && index < cipherPieces && len(data) == kemPiece && parts[index] == nil:
++			parts[index] = append([]byte(nil), data...)
++		case frame[1] == 4 && len(data) == kemPiece+2 && repairs[seed] == nil && len(repairs) < 2*cipherPieces:
++			repairs[seed] = append([]byte(nil), data...)
++		default:
++			return false, nil
++		}
++		have++
++		if have < cipherPieces {
++			return false, nil
++		}
++		if !handshakeFEC.recoverSources(parts, repairs) {
++			// 线性相关的修复符号不能算作已收齐，仍须请求补发。
++			have = cipherPieces - 1
++			return false, nil
++		}
++		return true, nil
++	})
++	if err != nil {
++		return nil, err
++	}
++	ciphertext := make([]byte, mlkem.CiphertextSize768)
++	for i, p := range parts {
++		if len(p) != kemPiece {
++			return nil, errors.New("tsubasa: invalid KEM symbol")
++		}
++		copy(ciphertext[i*kemPiece:], p)
++	}
++	secret, err := key.Decapsulate(ciphertext)
++	if err != nil {
++		return nil, err
++	}
++	prk := hkdf.Extract(sha256.New, secret, chain)
++	digest := sha256.Sum256(append(pub, ciphertext...))
++	s := &sessionKeys{id: initial.id, mask: initial.mask, datagrams: initial.datagrams, phase: phaseBit}
++	s.send, err = packetAEAD(prk, "tsubasa key c2s pq v1|", digest[:])
++	if err != nil {
++		return nil, err
++	}
++	s.recv, err = packetAEAD(prk, "tsubasa key s2c pq v1|", digest[:])
++	if err != nil {
++		return nil, err
++	}
++	// 用新阶段的首包确认密钥切换，服务端收到后可释放 KEM 状态。
++	confirmation := make([]byte, 128-28)
++	confirmation[0] = 3
++	packet, err := s.seal(0, confirmation)
++	if err != nil {
++		return nil, err
++	}
++	_, err = conn.Write(packet)
++	return s, err
++}
+diff --git a/transport/tsubasa/handshake_test.go b/transport/tsubasa/handshake_test.go
+new file mode 100644
+index 0000000000..9093fea20f
+--- /dev/null
++++ b/transport/tsubasa/handshake_test.go
+@@ -0,0 +1,159 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"bytes"
++	"context"
++	"crypto/aes"
++	"encoding/binary"
++	"errors"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++func loopbackKeys(t *testing.T) *sessionKeys {
++	t.Helper()
++	aead, err := packetAEAD(make([]byte, 32), "loopback", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &sessionKeys{id: 1, send: aead, recv: aead}
++}
++
++func TestSessionReplayWindow(t *testing.T) {
++	s := loopbackKeys(t)
++	seal := func(path byte) []byte {
++		packet, err := s.seal(path, []byte{3})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return packet
++	}
++	check := func(packet []byte, accept bool) {
++		t.Helper()
++		if _, _, _, err := s.open(bytes.Clone(packet)); (err == nil) != accept {
++			t.Fatalf("packet %x: want accepted=%t, got %v", packet[4:12], accept, err)
++		}
++	}
++	first, second, stale := seal(0), seal(0), seal(0)
++	forged := bytes.Clone(first)
++	binary.BigEndian.PutUint64(forged[4:], 1<<20)
++	check(forged, false)
++	check(second, true)
++	check(first, true)
++	check(first, false)
++	s.next[0].Store(1 << 20)
++	check(seal(0), true)
++	check(stale, false)
++	check(seal(1), true)
++	s.next[0].Store(numberLimit)
++	if _, err := s.seal(0, []byte{3}); err == nil {
++		t.Fatal("accepted an exhausted counter")
++	}
++}
++
++func TestSessionConcurrentPackets(t *testing.T) {
++	s := loopbackKeys(t)
++	block, err := aes.NewCipher(make([]byte, 32))
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.mask = packetMask{block: block, tls: true}
++	s.phase = phaseBit
++	frame := []byte{0x0f, 0, 0, 0, 0, 0, 1}
++	var wg sync.WaitGroup
++	for i := 0; i < 64; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			packet, err := s.seal(15, frame)
++			if err != nil {
++				t.Error(err)
++				return
++			}
++			if !bytes.Equal(packet[:3], []byte{0x17, 3, 3}) || int(binary.BigEndian.Uint16(packet[3:])) != len(packet)-5 {
++				t.Error("bad obfuscation prefix")
++			}
++			path, counter, got, err := s.open(packet)
++			if err != nil || path != 15 || counter>>56 != 0x8f || counter&(numberLimit-1) >= 64 || !bytes.Equal(got, frame) {
++				t.Errorf("bad path %d, counter %x or payload: %v", path, counter, err)
++			}
++		}()
++	}
++	wg.Wait()
++}
++
++func TestSessionKEMPhase(t *testing.T) {
++	initial, data := loopbackKeys(t), loopbackKeys(t)
++	initial.kemOnly = true
++	kem, keepalive := []byte{0x80 | kemFrameType}, []byte{3}
++	if _, err := initial.seal(0, keepalive); err == nil {
++		t.Fatal("sent application data during KEM")
++	}
++	if _, err := data.seal(0, kem); err == nil {
++		t.Fatal("sent KEM as application data")
++	}
++	packet, err := initial.seal(0, kem)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, _, _, err = data.open(packet); err == nil {
++		t.Fatal("accepted KEM as application data")
++	}
++	data.phase = phaseBit
++	packet, err = data.seal(0, keepalive)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, _, _, err = initial.open(packet); err == nil {
++		t.Fatal("accepted a packet from another phase")
++	}
++}
++
++func TestHandshakeCapabilities(t *testing.T) {
++	body := make([]byte, 12)
++	binary.BigEndian.PutUint32(body[8:], 7)
++	body = append(body, 1, 1, 2, 99, 1, 7, 2, 1, 0xff, 0)
++	id, caps, err := parseResponse(body)
++	if err != nil || id != 7 || caps != clientCaps {
++		t.Fatalf("session %d, caps %x: %v", id, caps, err)
++	}
++	body[len(body)-2] = capDatagrams
++	if _, _, err = parseResponse(body); !errors.Is(err, errNoStreams) {
++		t.Fatalf("server without streams: %v", err)
++	}
++	if _, _, err = parseResponse(body[:len(body)-2]); err == nil {
++		t.Fatal("accepted a truncated capabilities field")
++	}
++}
++
++func TestHandshakeCancellation(t *testing.T) {
++	client, peer := net.Pipe()
++	defer client.Close()
++	defer peer.Close()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := make(chan error, 1)
++	go func() {
++		_, err := handshake(ctx, client, make([]byte, 32), false, "")
++		done <- err
++	}()
++	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if n, err := peer.Read(make([]byte, 512)); err != nil || n < 128 || n > 280 {
++		t.Fatalf("handshake init size %d: %v", n, err)
++	}
++	cancel()
++	select {
++	case err := <-done:
++		if !errors.Is(err, context.Canceled) {
++			t.Fatal(err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("cancellation did not interrupt handshake")
++	}
++}
+diff --git a/transport/tsubasa/packet.go b/transport/tsubasa/packet.go
+new file mode 100644
+index 0000000000..88f5ee2405
+--- /dev/null
++++ b/transport/tsubasa/packet.go
+@@ -0,0 +1,201 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"errors"
++	"net"
++	"net/netip"
++	"os"
++	"time"
++
++	"github.com/metacubex/mihomo/common/net/deadline"
++)
++
++type datagram struct {
++	data []byte
++	from netip.AddrPort
++}
++
++// Mihomo 按源地址复用 PacketConn，Tsubasa 的一条流只连接一个目的地址。
++type packetConn struct {
++	client *Client
++	done   chan struct{}
++	input  chan datagram
++	flows  map[netip.AddrPort]*stream
++
++	readDeadline  deadline.PipeDeadline
++	writeDeadline deadline.PipeDeadline
++}
++
++func (c *Client) ListenPacket() (net.PacketConn, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.err != nil {
++		return nil, c.err
++	}
++	if c.keys == nil || !c.keys.datagrams {
++		return nil, errors.New("tsubasa: server does not support UDP datagrams")
++	}
++	return &packetConn{
++		client:        c,
++		done:          make(chan struct{}),
++		input:         make(chan datagram, 64),
++		flows:         make(map[netip.AddrPort]*stream),
++		readDeadline:  deadline.MakePipeDeadline(),
++		writeDeadline: deadline.MakePipeDeadline(),
++	}, nil
++}
++
++func (p *packetConn) checkLocked(timeout <-chan struct{}) error {
++	if p.client.err != nil {
++		return p.client.err
++	}
++	select {
++	case <-p.done:
++		return net.ErrClosed
++	case <-timeout:
++		return os.ErrDeadlineExceeded
++	default:
++		return nil
++	}
++}
++
++func (p *packetConn) WriteTo(b []byte, addr net.Addr) (int, error) {
++	dst, ok := addr.(interface{ AddrPort() netip.AddrPort })
++	if !ok {
++		return 0, net.InvalidAddrError("tsubasa: expected a UDP address")
++	}
++	if a, ok := addr.(*net.UDPAddr); ok && (a == nil || a.Port <= 0 || a.Port > 65535) {
++		return 0, net.InvalidAddrError("tsubasa: invalid UDP port")
++	}
++	ap := dst.AddrPort()
++	if !ap.IsValid() || ap.Port() == 0 {
++		return 0, net.InvalidAddrError("tsubasa: invalid UDP destination")
++	}
++	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
++
++	c := p.client
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	for {
++		timeout := p.writeDeadline.Wait()
++		if err := p.checkLocked(timeout); err != nil {
++			return 0, err
++		}
++		if len(b) > c.budget-64 {
++			return 0, errors.New("tsubasa: UDP datagram exceeds packet budget")
++		}
++		s := p.flows[ap]
++		// 每条流占用远端套接字，限制单个来源同时连接的目的地数量。
++		if s == nil && len(p.flows) >= 256 {
++			return 0, errors.New("tsubasa: too many UDP destinations")
++		}
++		if c.blocked() {
++			if err := c.wait(timeout); err != nil {
++				return 0, err
++			}
++			// 等待期间会释放会话锁，原来的流可能已经被远端回收。
++			continue
++		}
++		created := s == nil
++		if created {
++			var err error
++			s, err = c.openLocked("udp:" + ap.String())
++			if err != nil {
++				return 0, err
++			}
++			s.udp, s.dst = p, ap
++			p.flows[ap] = s
++			if c.blocked() {
++				continue
++			}
++		}
++		if err := c.send(streamFrame{kind: frameDatagram, id: s.id, data: b}); err != nil {
++			if created {
++				_ = s.closeLocked()
++			}
++			return 0, err
++		}
++		return len(b), nil
++	}
++}
++
++func (p *packetConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
++	c := p.client
++	c.mu.Lock()
++	timeout := p.readDeadline.Wait()
++	err := p.checkLocked(timeout)
++	c.mu.Unlock()
++	if err != nil {
++		return nil, nil, nil, err
++	}
++	select {
++	case <-c.done:
++		return nil, nil, nil, net.ErrClosed
++	case <-p.done:
++		return nil, nil, nil, net.ErrClosed
++	case <-timeout:
++		return nil, nil, nil, os.ErrDeadlineExceeded
++	case d := <-p.input:
++		return d.data, nil, net.UDPAddrFromAddrPort(d.from), nil
++	}
++}
++
++func (p *packetConn) ReadFrom(b []byte) (int, net.Addr, error) {
++	data, _, addr, err := p.WaitReadFrom()
++	return copy(b, data), addr, err
++}
++
++func (p *packetConn) Close() error {
++	c := p.client
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	select {
++	case <-p.done:
++		return nil
++	default:
++		close(p.done)
++	}
++	p.readDeadline.Set(time.Time{})
++	p.writeDeadline.Set(time.Time{})
++	c.notify() // 尚未建流的写入也可能正在等待发送窗口。
++	for _, s := range p.flows {
++		_ = s.closeLocked()
++	}
++	return nil
++}
++
++func (p *packetConn) LocalAddr() net.Addr {
++	c := p.client
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if len(c.paths) == 0 {
++		return &net.UDPAddr{}
++	}
++	return c.paths[0].LocalAddr()
++}
++
++func (p *packetConn) setDeadline(t time.Time, deadlines ...*deadline.PipeDeadline) error {
++	p.client.mu.Lock()
++	defer p.client.mu.Unlock()
++	if err := p.checkLocked(nil); err != nil {
++		return err
++	}
++	for _, d := range deadlines {
++		d.Set(t)
++	}
++	return nil
++}
++
++func (p *packetConn) SetDeadline(t time.Time) error {
++	return p.setDeadline(t, &p.readDeadline, &p.writeDeadline)
++}
++
++func (p *packetConn) SetReadDeadline(t time.Time) error {
++	return p.setDeadline(t, &p.readDeadline)
++}
++
++func (p *packetConn) SetWriteDeadline(t time.Time) error {
++	return p.setDeadline(t, &p.writeDeadline)
++}
+diff --git a/transport/tsubasa/packet_test.go b/transport/tsubasa/packet_test.go
+new file mode 100644
+index 0000000000..43be52c1c2
+--- /dev/null
++++ b/transport/tsubasa/packet_test.go
+@@ -0,0 +1,127 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"errors"
++	"net"
++	"net/netip"
++	"os"
++	"testing"
++	"time"
++)
++
++func testPacketConn(t *testing.T) (*Client, *packetConn) {
++	t.Helper()
++	c := &Client{
++		keys: &sessionKeys{datagrams: true}, budget: 1200,
++		done: make(chan struct{}), wake: make(chan struct{}),
++		out: make(chan outgoing, 1024), flows: make(map[uint64]*stream),
++	}
++	c.sender.init()
++	t.Cleanup(c.Close)
++	conn, err := c.ListenPacket()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	return c, conn.(*packetConn)
++}
++
++func TestPacketConnDestinations(t *testing.T) {
++	c, p := testPacketConn(t)
++	a := netip.MustParseAddrPort("192.0.2.1:53")
++	b := netip.MustParseAddrPort("[2001:db8::1]:53")
++	for _, ap := range []netip.AddrPort{a, netip.MustParseAddrPort("[::ffff:192.0.2.1]:53"), b} {
++		if n, err := p.WriteTo([]byte("abc"), net.UDPAddrFromAddrPort(ap)); err != nil || n != 3 {
++			t.Fatalf("write to %v: n=%d err=%v", ap, n, err)
++		}
++	}
++	if len(c.flows) != 2 || p.flows[a] == nil || p.flows[b] == nil {
++		t.Fatal("expected one stream per normalized destination")
++	}
++	first := p.flows[a]
++	c.mu.Lock()
++	c.deliver(streamFrame{kind: frameReset, id: first.id})
++	c.deliver(streamFrame{kind: frameDatagram, id: p.flows[b].id, data: []byte("reply")})
++	c.mu.Unlock()
++	if err := p.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := p.ReadFrom(nil); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("expired read: %v", err)
++	}
++	if err := p.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	data, _, from, err := p.WaitReadFrom()
++	if err != nil || string(data) != "reply" || from.String() != b.String() {
++		t.Fatalf("read %q from %v: %v", data, from, err)
++	}
++	if _, err = p.WriteTo([]byte("retry"), net.UDPAddrFromAddrPort(a)); err != nil || p.flows[a] == first {
++		t.Fatalf("reopen reset destination: %v", err)
++	}
++	if err = p.Close(); err != nil || len(c.flows) != 0 || len(p.flows) != 0 {
++		t.Fatalf("close left active streams: %v", err)
++	}
++}
++
++func TestPacketConnLimits(t *testing.T) {
++	if _, err := (&Client{keys: &sessionKeys{}}).ListenPacket(); err == nil {
++		t.Fatal("accepted session without datagram support")
++	}
++	c, p := testPacketConn(t)
++	c.sender.window = sendWindow
++	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
++	if _, err := p.WriteTo(make([]byte, c.budget-63), addr); err == nil || len(p.flows) != 0 {
++		t.Fatal("oversized datagram should fail before opening a stream")
++	}
++	if err := p.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	for addr.Port = 1; addr.Port <= 256; addr.Port++ {
++		if _, err := p.WriteTo([]byte("a"), addr); err != nil {
++			t.Fatalf("destination %d: %v", addr.Port, err)
++		}
++	}
++	if _, err := p.WriteTo([]byte("b"), addr); err == nil || len(c.flows) != 256 {
++		t.Fatal("allowed too many destinations")
++	}
++}
++
++func TestPacketConnBlockedWrite(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		wake func(*packetConn) error
++		want error
++	}{
++		{"close", (*packetConn).Close, net.ErrClosed},
++		{"timeout", func(p *packetConn) error { return p.SetWriteDeadline(time.Now()) }, os.ErrDeadlineExceeded},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			c, p := testPacketConn(t)
++			c.sender.window = 1 // Open 占满窗口，首个数据报必须等待。
++			result := make(chan error, 1)
++			go func() {
++				_, err := p.WriteTo([]byte("a"), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53})
++				result <- err
++			}()
++			select {
++			case <-c.out:
++			case <-time.After(time.Second):
++				t.Fatal("missing Open")
++			}
++			if err := tc.wake(p); err != nil {
++				t.Fatal(err)
++			}
++			select {
++			case err := <-result:
++				if !errors.Is(err, tc.want) {
++					t.Fatalf("blocked write: %v, want %v", err, tc.want)
++				}
++			case <-time.After(time.Second):
++				t.Fatal("write did not wake")
++			}
++		})
++	}
++}
+diff --git a/transport/tsubasa/receiver.go b/transport/tsubasa/receiver.go
+new file mode 100644
+index 0000000000..dd631f4cf2
+--- /dev/null
++++ b/transport/tsubasa/receiver.go
+@@ -0,0 +1,246 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"bytes"
++	"math"
++	"sort"
++)
++
++const (
++	receiveWindow  = 1 << 16
++	receiveStripes = 512
++	receiveBytes   = 8 << 20
++)
++
++type receiver struct {
++	largest, floor, next uint64
++	seen                 map[uint64]bool  // 仅保留第一个缺口之后的包号
++	stripes              []*receiveStripe // 按 first 升序
++	buffered             int
++}
++
++type receiveStripe struct {
++	stripeStatus
++	last, maxPN uint64
++	k, width    int
++	members     map[int][]byte
++	codes       map[uint32][]byte
++	buffered    int
++	work        int64
++}
++
++func (r *receiver) report() *ackReport {
++	a := &ackReport{largest: r.largest, settled: r.largest + 1, next: r.next}
++	if a.next == 0 {
++		a.next = 1
++	}
++	n := len(r.stripes)
++	if n > 32 {
++		n, a.more = 32, true
++	}
++	a.stripes = make([]stripeStatus, n)
++	for i := range a.stripes {
++		a.stripes[i] = r.stripes[i].stripeStatus
++	}
++	return a
++}
++
++// next 用于去重；即使收齐，仍要汇报条带，直到发送方推进 floor。
++func (r *receiver) record(pn, back uint64) {
++	if pn > r.largest {
++		r.largest = pn
++	}
++	if floor := pn - back; floor > r.floor {
++		r.floor = floor
++		for len(r.stripes) != 0 && r.stripes[0].first < floor {
++			r.buffered -= r.stripes[0].buffered
++			r.stripes[0] = nil
++			r.stripes = r.stripes[1:]
++		}
++	}
++	r.seen[pn] = true
++	for r.next < r.floor || r.seen[r.next] {
++		delete(r.seen, r.next)
++		r.next++
++	}
++}
++
++func (r *receiver) accept(pn, back uint64, frames []streamFrame, own []byte, deliver func(streamFrame)) error {
++	if r.next == 0 {
++		r.next, r.floor = 1, 1
++		r.seen = make(map[uint64]bool)
++	}
++	if pn == 0 || pn == math.MaxUint64 || back > pn {
++		return errStreamPacket
++	}
++	if pn < r.next || r.seen[pn] {
++		return nil
++	}
++	if pn-r.next >= receiveWindow {
++		return errStreamPacket
++	}
++	r.record(pn, back)
++	member := false
++	for _, f := range frames {
++		first := f.id
++		switch f.kind {
++		case frameMember:
++			if member || f.offset >= pn || f.offset > 1023 || f.id >= 256 || len(own) == 0 || len(own) > 2*0xffff {
++				return errStreamPacket
++			}
++			member, first = true, pn-f.offset
++		case frameRepair:
++			if first == 0 || first > pn || f.offset > 1023 || f.offset > pn-first ||
++				f.value == 0 || f.value > 256 || f.value > f.offset+1 || len(f.data) < 2 || len(f.data) > 0xffff+2 {
++				return errStreamPacket
++			}
++		default:
++			continue
++		}
++		if first < r.floor {
++			continue
++		}
++		i := sort.Search(len(r.stripes), func(i int) bool { return r.stripes[i].first >= first })
++		if i == len(r.stripes) || r.stripes[i].first != first {
++			if len(r.stripes) >= receiveStripes {
++				return errStreamPacket
++			}
++			r.stripes = append(r.stripes, nil)
++			copy(r.stripes[i+1:], r.stripes[i:])
++			r.stripes[i] = &receiveStripe{stripeStatus: stripeStatus{first: first}}
++		}
++		s := r.stripes[i]
++		if !s.whole {
++			if err := r.add(s, pn, f, own, deliver); err != nil {
++				return err
++			}
++		}
++	}
++	deliverFrames(frames, deliver)
++	return nil
++}
++
++func deliverFrames(frames []streamFrame, deliver func(streamFrame)) {
++	for _, f := range frames {
++		if f.kind != frameMember && f.kind != frameRepair {
++			deliver(f)
++		}
++	}
++}
++
++func (r *receiver) add(s *receiveStripe, pn uint64, f streamFrame, own []byte, deliver func(streamFrame)) error {
++	size := len(own)
++	if f.kind == frameRepair {
++		size = len(f.data)
++	}
++	if size > receiveBytes-r.buffered {
++		return errStreamPacket
++	}
++	if f.kind == frameMember {
++		i := int(f.id)
++		if s.members[i] != nil || (s.k != 0 && (i >= s.k || pn > s.last || (size+1)/2+2 > s.width)) {
++			return errStreamPacket
++		}
++		if s.members == nil {
++			s.members = make(map[int][]byte)
++		}
++		if pn > s.maxPN {
++			s.maxPN = pn
++		}
++		s.members[i] = own
++		s.packets++
++	} else {
++		if s.k == 0 {
++			s.k, s.last, s.width = int(f.value), s.first+f.offset, size
++			if s.maxPN > s.last {
++				return errStreamPacket
++			}
++			for i, p := range s.members {
++				if i >= s.k || (len(p)+1)/2+2 > size {
++					return errStreamPacket
++				}
++			}
++			s.codes = make(map[uint32][]byte)
++		} else if int(f.value) != s.k || s.first+f.offset != s.last || size != s.width {
++			return errStreamPacket
++		}
++		if old := s.codes[f.seed]; old != nil {
++			if !bytes.Equal(old, f.data) {
++				return errStreamPacket
++			}
++			return nil
++		}
++		if s.repairs >= 1024 {
++			return errStreamPacket
++		}
++		s.codes[f.seed] = bytes.Clone(f.data)
++		s.repairs++
++	}
++	s.buffered += size
++	r.buffered += size
++	if s.k == 0 || s.repairs < 2*(s.k-s.packets) {
++		return nil
++	}
++	if s.packets != s.k {
++		// 相关方程可能反复触发消元，按每个条带的矩阵尺寸限制累计工作量。
++		work := int64(s.repairs) * int64(2*s.k) * int64(s.width+2*(s.k-s.packets))
++		if s.work+work > 512<<20 {
++			return nil
++		}
++		s.work += work
++		ok, err := r.recover(s, deliver)
++		if !ok {
++			return err
++		}
++	}
++	s.whole, s.packets = true, s.k
++	r.buffered -= s.buffered
++	s.buffered, s.members, s.codes = 0, nil, nil
++	return nil
++}
++
++func (r *receiver) recover(s *receiveStripe, deliver func(streamFrame)) (bool, error) {
++	sources := make([][]byte, 2*s.k)
++	for i, raw := range s.members {
++		mid := (len(raw) + 1) / 2
++		sources[2*i], sources[2*i+1] = raw[:mid], raw[mid:]
++	}
++	if !streamFEC.recoverSources(sources, s.codes) {
++		return false, nil
++	}
++	for i := 0; i < s.k; i++ {
++		if s.members[i] != nil {
++			continue
++		}
++		left, right := sources[2*i], sources[2*i+1]
++		if len(left) < len(right) || len(left) > len(right)+1 {
++			return false, errStreamPacket
++		}
++		raw := append(left, right...)
++		pn, back, frames, own, err := parseStreamPacket(raw)
++		if err != nil || len(own) != len(raw) || pn < s.first || pn > s.last || pn-back > s.first {
++			return false, errStreamPacket
++		}
++		// 重建的 own 不带报告，也不能再发起递归修复。
++		member := false
++		for _, f := range frames {
++			if f.kind == frameRepair {
++				return false, errStreamPacket
++			}
++			if f.kind == frameMember {
++				if member || f.id != uint64(i) || f.offset != pn-s.first {
++					return false, errStreamPacket
++				}
++				member = true
++			}
++		}
++		if !member || pn < r.next || r.seen[pn] {
++			return false, errStreamPacket
++		}
++		r.record(pn, back)
++		deliverFrames(frames, deliver)
++	}
++	return true, nil
++}
+diff --git a/transport/tsubasa/receiver_test.go b/transport/tsubasa/receiver_test.go
+new file mode 100644
+index 0000000000..eb1d307f7a
+--- /dev/null
++++ b/transport/tsubasa/receiver_test.go
+@@ -0,0 +1,117 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import "testing"
++
++func memberPacket(pn, id uint64, data string) []byte {
++	p := appendFrameInts(nil, pn, pn-1)
++	p = appendStreamFrame(p, streamFrame{kind: frameMember, id: id, offset: pn - 1})
++	return appendStreamFrame(p, streamFrame{kind: frameData, id: 1, data: []byte(data)})
++}
++
++func repairFrame(seed uint32, span uint64, packets ...[]byte) streamFrame {
++	var sources [][]byte
++	for _, p := range packets {
++		mid := (len(p) + 1) / 2
++		sources = append(sources, p[:mid], p[mid:])
++	}
++	return streamFrame{kind: frameRepair, id: 1, offset: span, value: uint64(len(packets)),
++		seed: seed, data: streamFEC.encodeRepair(sources, seed)}
++}
++
++func TestReceiverRecovery(t *testing.T) {
++	var r receiver
++	var got string
++	send := func(raw []byte) {
++		t.Helper()
++		pn, back, frames, own, err := parseStreamPacket(raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if frames[0].kind == frameGone {
++			frames = frames[1:]
++		}
++		if err := r.accept(pn, back, frames, own, func(f streamFrame) {
++			if f.kind != frameData && f.kind != framePing {
++				t.Fatalf("unexpected frame %d", f.kind)
++			}
++			got += string(f.data)
++		}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	packets := [][]byte{memberPacket(1, 0, "A"), memberPacket(3, 1, "lost"), memberPacket(5, 2, "B")}
++	send(appendStreamFrame([]byte{6, 5}, repairFrame(0, 4, packets...)))
++	send(append([]byte{0, 1, frameGone}, packets[0]...))
++	send(packets[2])
++	if a := r.report(); a.next != 2 || len(a.stripes) != 1 || a.stripes[0] != (stripeStatus{first: 1, packets: 2, repairs: 1}) {
++		t.Fatalf("unexpected partial report %+v", a)
++	}
++	last := appendStreamFrame([]byte{7, 6}, repairFrame(1, 4, packets...))
++	send(last)
++	send(last)
++	send(packets[1])
++	send([]byte{4, 3, framePing})
++	send([]byte{2, 1, framePing})
++	if got != "ABlost" || r.buffered != 0 {
++		t.Fatalf("delivered %q, retained %d bytes", got, r.buffered)
++	}
++	a := r.report()
++	if a.largest != 7 || a.settled != 8 || a.next != 8 || len(a.stripes) != 1 ||
++		a.stripes[0] != (stripeStatus{first: 1, whole: true, packets: 3, repairs: 2}) {
++		t.Fatalf("unexpected recovered report %+v", a)
++	}
++	send([]byte{9, 1, framePing})
++	send(packets[0])
++	if a := r.report(); len(a.stripes) != 0 || a.next != 8 || got != "ABlost" {
++		t.Fatalf("unexpected report after retirement %+v, data %q", a, got)
++	}
++}
++
++func TestReceiverReportWindow(t *testing.T) {
++	var r receiver
++	deliver := func(streamFrame) {}
++	if a := r.report(); a.next != 1 || a.largest != 0 || a.settled != 1 {
++		t.Fatalf("unexpected initial report %+v", a)
++	}
++	for pn := uint64(66); pn > 0; pn -= 2 {
++		own := []byte{byte(pn), byte(pn - 1), frameMember, 0, 0}
++		if err := r.accept(pn, pn-1, []streamFrame{{kind: frameMember}}, own, deliver); err != nil {
++			t.Fatal(err)
++		}
++	}
++	a := r.report()
++	if len(a.stripes) != 32 || !a.more || a.next != 1 {
++		t.Fatalf("unexpected truncated report %+v", a)
++	}
++	for i, s := range a.stripes {
++		if s.first != uint64(2*i+2) {
++			t.Fatalf("stripe %d out of order: %+v", i, s)
++		}
++	}
++	if err := r.accept(67, 2, nil, nil, deliver); err != nil {
++		t.Fatal(err)
++	}
++	if a := r.report(); a.next != 65 || a.more || len(a.stripes) != 1 || a.stripes[0].first != 66 || r.buffered != 5 {
++		t.Fatalf("unexpected report after advancing floor %+v", a)
++	}
++	if err := r.accept(65+receiveWindow, 1, nil, nil, deliver); err == nil {
++		t.Fatal("accepted excessive packet number gap")
++	}
++}
++
++func TestReceiverRejectsInvalidRecovery(t *testing.T) {
++	for _, raw := range [][]byte{
++		memberPacket(1, 1, "wrong index"),
++		memberPacket(2, 0, "outside span"),
++		append([]byte{0, 1, frameGone}, memberPacket(1, 0, "report")...),
++		appendStreamFrame(memberPacket(1, 0, "nested"), streamFrame{kind: frameRepair}),
++	} {
++		var r receiver
++		frames := []streamFrame{repairFrame(0, 0, raw), repairFrame(1, 0, raw)}
++		if err := r.accept(2, 1, frames, nil, func(streamFrame) { t.Fatal("delivered invalid recovery") }); err == nil {
++			t.Fatalf("accepted invalid recovery %x", raw)
++		}
++	}
++}
+diff --git a/transport/tsubasa/sender.go b/transport/tsubasa/sender.go
+new file mode 100644
+index 0000000000..89f03c2a93
+--- /dev/null
++++ b/transport/tsubasa/sender.go
+@@ -0,0 +1,283 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"errors"
++	"math"
++	"time"
++)
++
++const (
++	sendWindow     = 512
++	controlReserve = maxStreams
++	retryBatch     = 16
++	stripeSize     = 8
++	stripeWait     = 10 * time.Millisecond
++)
++
++var errSendWindow = errors.New("tsubasa: send window exhausted")
++
++type sentPacket struct {
++	pn      uint64
++	own     []byte
++	sent    time.Time
++	retries int
++}
++
++type sender struct {
++	next, acked, settled, recovery uint64
++	pending                        []sentPacket
++	window, credit                 int
++	rtt, jitter, rto               time.Duration
++	cursor                         int
++
++	first   uint64
++	started time.Time
++	sources [][]byte
++}
++
++func (s *sender) init() {
++	*s = sender{next: 1, acked: 1, window: 32, rto: 300 * time.Millisecond}
++}
++
++func (s *sender) path(n int) byte {
++	if n <= 1 {
++		return 0
++	}
++	i := s.cursor % n
++	s.cursor = (i + 1) % n
++	return byte(i)
++}
++
++// 未刷出的条带可能包含已确认的包。两份修复都发出前仍需对端保留这些源。
++func (s *sender) floor() uint64 {
++	pn := s.next
++	if len(s.pending) != 0 {
++		pn = s.pending[0].pn
++	}
++	if s.first != 0 && s.first < pn {
++		pn = s.first
++	}
++	return pn
++}
++
++func (s *sender) full() bool {
++	return len(s.pending) >= s.window || s.next-s.floor() >= 4096
++}
++
++func (s *sender) ack(t *ackReport, now time.Time) bool {
++	if t == nil || t.next < s.acked || t.next > t.largest+1 || t.largest >= s.next {
++		return false
++	}
++	// 累计确认不动时，settled 仍能表明缺口后有更新的包已越过重排等待期。
++	if t.settled > s.settled && t.settled <= t.largest+1 {
++		s.settled = t.settled
++	}
++	if t.next == s.acked {
++		return false
++	}
++	s.acked = t.next
++	n := 0
++	for n < len(s.pending) && s.pending[n].pn < t.next {
++		n++
++	}
++	if n == 0 {
++		return true
++	}
++
++	// 重传后的累计确认无法区分原包和重传包，不用来测量往返时间。
++	last := s.pending[n-1]
++	if s.pending[0].retries == 0 && last.retries == 0 && last.pn+1 == t.next {
++		if sample := now.Sub(last.sent); sample > 0 {
++			s.sampleRTT(sample)
++		}
++	}
++	if last.pn > s.recovery && s.window < sendWindow {
++		if s.recovery == 0 {
++			s.window += n
++			if s.window > sendWindow {
++				s.window = sendWindow
++			}
++		} else {
++			s.credit += n
++			if s.credit >= s.window {
++				s.credit -= s.window
++				s.window++
++			}
++		}
++	}
++	for i := 0; i < n; i++ {
++		s.pending[i] = sentPacket{}
++	}
++	s.pending = s.pending[n:]
++	return true
++}
++
++func (s *sender) sampleRTT(sample time.Duration) {
++	if s.rtt == 0 {
++		s.rtt, s.jitter = sample, sample/2
++	} else {
++		s.jitter = (3*s.jitter + (s.rtt - sample).Abs()) / 4
++		s.rtt = (7*s.rtt + sample) / 8
++	}
++	s.rto = s.rtt + 4*s.jitter
++	if s.rto < 100*time.Millisecond {
++		s.rto = 100 * time.Millisecond
++	}
++	if s.rto > 3*time.Second {
++		s.rto = 3 * time.Second
++	}
++}
++
++func (c *Client) send(f streamFrame) error {
++	if c.err != nil {
++		return c.err
++	}
++	err := c.sender.queue(f, c.fec, c.budget, time.Now(), c.emit)
++	if err != nil {
++		c.fail(err)
++	}
++	return err
++}
++
++func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit func([]byte) error) error {
++	// 拥塞时仍允许存量流关闭或更新额度。携带数据的 FIN 也遵守普通写窗口。
++	if s.full() {
++		switch f.kind {
++		case framePing, frameLimit, frameReset, frameWindows, frameAckFrequency:
++		case frameData:
++			if !f.fin || len(f.data) != 0 {
++				return errSendWindow
++			}
++		default:
++			return errSendWindow
++		}
++	}
++	if len(s.pending) >= sendWindow+controlReserve || s.next-s.floor() >= 1<<15 || s.next >= math.MaxUint64-16 {
++		return errSendWindow
++	}
++	if len(f.data) > budget {
++		return errStreamPacket
++	}
++	pn := s.next
++	own := appendFrameInts(make([]byte, 0, len(f.data)+48), pn, pn-s.floor())
++	if fec {
++		if s.first == 0 {
++			s.first, s.started = pn, now
++		}
++		own = appendStreamFrame(own, streamFrame{kind: frameMember, id: uint64(len(s.sources) / 2), offset: pn - s.first})
++	}
++	own = appendStreamFrame(own, f)
++	if len(own) > budget {
++		return errStreamPacket
++	}
++	if err := emit(own); err != nil {
++		return err
++	}
++	s.next++
++	if f.kind != frameDatagram {
++		s.pending = append(s.pending, sentPacket{pn: pn, own: own, sent: now})
++	}
++	if fec {
++		mid := (len(own) + 1) / 2
++		s.sources = append(s.sources, own[:mid], own[mid:])
++		if len(s.sources) == 2*stripeSize {
++			return s.flush(emit)
++		}
++	}
++	return nil
++}
++
++func (s *sender) flush(emit func([]byte) error) error {
++	// 种子 0、1 在八个相邻源对上均线性独立，可恢复任一完整成员。
++	f := streamFrame{kind: frameRepair, id: s.first, offset: s.next - 1 - s.first, value: uint64(len(s.sources) / 2)}
++	for f.seed = 0; f.seed < 2; f.seed++ {
++		f.data = streamFEC.encodeRepair(s.sources, f.seed)
++		own := appendFrameInts(nil, s.next, s.next-s.floor())
++		if err := emit(appendStreamFrame(own, f)); err != nil {
++			return err
++		}
++		s.next++
++	}
++	s.sources, s.first = nil, 0
++	return nil
++}
++
++func (c *Client) retry(now time.Time) bool {
++	if c.err != nil {
++		return false
++	}
++	ok, err := c.sender.tick(now, c.emit)
++	if err != nil {
++		c.fail(err)
++	}
++	return ok
++}
++
++func (s *sender) due(p *sentPacket, now time.Time) bool {
++	wait := s.rto << p.retries
++	if p.retries == 0 && s.settled > p.pn+3 {
++		// 缺口后至少三包已过重排期，首次重传可缩短等待，仍为乱序留出时间。
++		if early := s.rtt + 2*s.jitter + 20*time.Millisecond; early < wait {
++			wait = early
++		}
++	}
++	if wait > 3*time.Second {
++		wait = 3 * time.Second
++	}
++	return now.Sub(p.sent) >= wait
++}
++
++func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
++	if s.first != 0 && now.Sub(s.started) >= stripeWait {
++		if err := s.flush(emit); err != nil {
++			return false, err
++		}
++	}
++	if len(s.pending) == 0 {
++		return true, nil
++	}
++	head := &s.pending[0]
++	if !s.due(head, now) {
++		return true, nil
++	}
++	if head.retries >= 8 {
++		return false, nil
++	}
++	if head.pn > s.recovery {
++		s.recovery, s.credit = s.next-1, 0
++		s.window /= 2
++		if s.window < 8 {
++			s.window = 8
++		}
++	}
++	// 仅在最早缺口附近补发超时候选。累计 ACK 不前进时不向后扫描，
++	// 已补发的候选只有成为队首后才能再次重传。
++	n := len(s.pending)
++	if n > retryBatch {
++		n = retryBatch
++	}
++	if s.acked < head.pn {
++		n = 1
++	}
++	for i := 0; i < n; i++ {
++		p := &s.pending[i]
++		if i != 0 && (p.retries != 0 || !s.due(p, now)) {
++			continue
++		}
++		if err := emit(p.own); err != nil {
++			return false, err
++		}
++		p.sent, p.retries = now, p.retries+1
++	}
++	// 前面的数据报或修复包可能已丢。重发的 own 不能改，用新包通告最新下界。
++	if s.acked < head.pn && s.first == 0 {
++		probe := appendFrameInts(nil, s.next, s.next-head.pn)
++		if err := emit(append(probe, framePing)); err != nil {
++			return false, err
++		}
++		s.next++
++	}
++	return true, nil
++}
+diff --git a/transport/tsubasa/sender_test.go b/transport/tsubasa/sender_test.go
+new file mode 100644
+index 0000000000..49f5198c89
+--- /dev/null
++++ b/transport/tsubasa/sender_test.go
+@@ -0,0 +1,225 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"bytes"
++	"testing"
++	"time"
++)
++
++type sentFrames [][]byte
++
++func (out *sentFrames) emit(own []byte) error {
++	*out = append(*out, bytes.Clone(own))
++	return nil
++}
++
++func (out sentFrames) receive(t *testing.T, r *receiver, lost int, deliver func(streamFrame)) {
++	t.Helper()
++	for i, raw := range out {
++		if i == lost {
++			continue
++		}
++		pn, back, frames, own, err := parseStreamPacket(raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := r.accept(pn, back, frames, own, deliver); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func TestSenderStripe(t *testing.T) {
++	var s sender
++	s.init()
++	now := time.Now()
++	var out sentFrames
++	for i := 0; i < stripeSize; i++ {
++		f := streamFrame{kind: frameData, data: bytes.Repeat([]byte{byte(i)}, i+1)}
++		if err := s.queue(f, true, 1200, now, out.emit); err != nil {
++			t.Fatal(err)
++		}
++		f.data[0] = 255
++	}
++	if len(out) != stripeSize+2 || len(s.pending) != stripeSize || len(s.sources) != 0 {
++		t.Fatal("expected eight members and two repairs")
++	}
++	for lost := 0; lost < stripeSize; lost++ {
++		var r receiver
++		var counts [stripeSize]int
++		out.receive(t, &r, lost, func(f streamFrame) {
++			if f.kind != frameData || len(f.data) == 0 || int(f.data[0])+1 != len(f.data) {
++				t.Fatalf("unexpected frame %+v", f)
++			}
++			counts[f.data[0]]++
++		})
++		for i, n := range counts {
++			if n != 1 {
++				t.Fatalf("dropped %d, delivered %d %d times", lost, i, n)
++			}
++		}
++	}
++}
++
++func TestSenderPartialStripe(t *testing.T) {
++	var s sender
++	s.init()
++	var out sentFrames
++	now := time.Now()
++	if err := s.queue(streamFrame{kind: framePing}, true, 1200, now, out.emit); err != nil {
++		t.Fatal(err)
++	}
++	ack := &ackReport{largest: 1, next: 2}
++	if !s.ack(ack, now) || s.ack(ack, now) || s.floor() != 1 {
++		t.Fatal("early ACK retired open stripe")
++	}
++	if ok, err := s.tick(now.Add(stripeWait), out.emit); err != nil || !ok || len(out) != 3 || s.floor() != 4 {
++		t.Fatalf("partial stripe failed to flush: %v", err)
++	}
++	for _, raw := range out[1:] {
++		pn, back, frames, _, err := parseStreamPacket(raw)
++		if err != nil || pn-back != 1 || len(frames) != 1 || frames[0].kind != frameRepair {
++			t.Fatalf("unexpected repair %x", raw)
++		}
++	}
++}
++
++func TestSenderSkipsLostDatagram(t *testing.T) {
++	var s sender
++	s.init()
++	var out sentFrames
++	now := time.Now()
++	for _, kind := range []byte{framePing, frameDatagram, frameData} {
++		if err := s.queue(streamFrame{kind: kind}, false, 1200, now, out.emit); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var r receiver
++	data := 0
++	deliver := func(f streamFrame) {
++		if f.kind == frameData {
++			data++
++		}
++	}
++	out.receive(t, &r, 1, deliver)
++	if !s.ack(r.report(), now) || s.floor() != 3 {
++		t.Fatal("failed to skip lost datagram")
++	}
++	if ok, err := s.tick(now.Add(s.rto), out.emit); err != nil || !ok || len(out) != 5 || !bytes.Equal(out[2], out[3]) {
++		t.Fatalf("expected identical retry and watermark probe: %v", err)
++	}
++	out[3:].receive(t, &r, -1, deliver)
++	if !s.ack(r.report(), now) || data != 1 || len(s.pending) != 0 {
++		t.Fatal("probe failed to advance ACK or duplicate data delivered")
++	}
++}
++
++func TestSenderBurstRecovery(t *testing.T) {
++	var s sender
++	s.init()
++	now := time.Now()
++	var out sentFrames
++	for i := 0; i < 32; i++ {
++		if err := s.queue(streamFrame{kind: frameData, offset: uint64(i)}, false, 1200, now, out.emit); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var r receiver
++	delivered := 0
++	deliver := func(streamFrame) { delivered++ }
++	// 前 20 包连续丢失，其余已到达。未推进累计确认的报告也能触发提前重传。
++	out[20:].receive(t, &r, -1, deliver)
++	if s.ack(r.report(), now) {
++		t.Fatal("gap report falsely advanced cumulative ACK")
++	}
++	if ok, err := s.tick(now.Add(time.Millisecond), out.emit); !ok || err != nil || len(out) != 32 {
++		t.Fatal("retried before reorder delay")
++	}
++	now = now.Add(30 * time.Millisecond)
++	if ok, err := s.tick(now, out.emit); !ok || err != nil || len(out) != 32+retryBatch {
++		t.Fatalf("unexpected initial batch: %d packets, %v", len(out)-32, err)
++	}
++	out[32:].receive(t, &r, -1, deliver)
++	if !s.ack(r.report(), now) || s.floor() != retryBatch+1 {
++		t.Fatal("first batch did not advance cumulative ACK")
++	}
++	before := len(out)
++	if ok, err := s.tick(now, out.emit); !ok || err != nil || len(out)-before > retryBatch {
++		t.Fatalf("unexpected follow-up batch: %d packets, %v", len(out)-before, err)
++	}
++	out[before:].receive(t, &r, -1, deliver)
++	if !s.ack(r.report(), now) || len(s.pending) != 0 || delivered != 32 {
++		t.Fatalf("burst not recovered, delivered %d frames", delivered)
++	}
++}
++
++func TestSenderControlReserve(t *testing.T) {
++	var s sender
++	s.init()
++	s.window = sendWindow
++	now := time.Now()
++	queue := func(f streamFrame) error {
++		return s.queue(f, false, 1200, now, func([]byte) error { return nil })
++	}
++	for i := 0; i < sendWindow; i++ {
++		if err := queue(streamFrame{kind: frameData}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, f := range []streamFrame{
++		{kind: frameData}, {kind: frameData, fin: true, data: []byte{1}},
++		{kind: frameOpen}, {kind: frameDatagram},
++	} {
++		if err := queue(f); err != errSendWindow {
++			t.Fatalf("frame %+v consumed control reserve", f)
++		}
++	}
++	for i := 0; i < controlReserve; i++ {
++		f := streamFrame{kind: frameData, fin: true, id: uint64(i)}
++		if i%2 == 1 {
++			f = streamFrame{kind: frameLimit, id: uint64(i)}
++		}
++		if err := queue(f); err != nil {
++			t.Fatalf("control %d: %v", i, err)
++		}
++	}
++	if err := queue(streamFrame{kind: frameReset}); err != errSendWindow {
++		t.Fatal("unbounded control queue")
++	}
++}
++
++func TestSenderTimeout(t *testing.T) {
++	var s sender
++	s.init()
++	now := time.Now()
++	var out sentFrames
++	for i := 0; i < 32; i++ {
++		if err := s.queue(streamFrame{kind: framePing}, false, 1200, now, out.emit); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if !s.full() {
++		t.Fatal("window not enforced")
++	}
++	for i := 0; i < 10; i++ {
++		now = now.Add(4 * time.Second)
++		ok, err := s.tick(now, out.emit)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !ok {
++			if len(out) != 32+retryBatch+7 || s.window != 16 {
++				t.Fatal("unexpected retry count or window size")
++			}
++			for _, retry := range out[32+retryBatch:] {
++				if !bytes.Equal(retry, out[0]) {
++					t.Fatal("stalled ACK triggered retransmission beyond first batch")
++				}
++			}
++			return
++		}
++	}
++	t.Fatal("missing timeout")
++}
+diff --git a/transport/tsubasa/stream.go b/transport/tsubasa/stream.go
+new file mode 100644
+index 0000000000..b24c6e4e93
+--- /dev/null
++++ b/transport/tsubasa/stream.go
+@@ -0,0 +1,415 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"sort"
++	"time"
++
++	"github.com/metacubex/mihomo/common/net/deadline"
++)
++
++const (
++	streamWindow = 8 << 20
++	connWindow   = 32 << 20
++	creditStep   = 256 << 10
++	maxStreams   = 4096
++)
++
++type stream struct {
++	c   *Client
++	id  uint64
++	udp *packetConn
++	dst netip.AddrPort
++
++	err                         error
++	readDeadline, writeDeadline deadline.PipeDeadline
++	sent, limit                 uint64
++	writeClosed, limitSet       bool
++
++	read, next, highest, lastCredit uint64
++	fin                             bool
++	input                           bytes.Buffer
++	pending                         []segment
++}
++
++type segment struct {
++	offset uint64
++	data   []byte
++}
++
++func (c *Client) OpenStream(ctx context.Context, addr string) (net.Conn, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	for c.blocked() {
++		if err := c.wait(ctx.Done()); err != nil {
++			if ctx.Err() != nil {
++				return nil, ctx.Err()
++			}
++			return nil, err
++		}
++	}
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	s, err := c.openLocked(addr)
++	if err != nil {
++		return nil, err
++	}
++	return s, nil
++}
++
++func (c *Client) openLocked(addr string) (*stream, error) {
++	if c.err != nil {
++		return nil, c.err
++	}
++	if len(addr) == 0 || len(addr) > 255 {
++		return nil, net.InvalidAddrError("tsubasa: invalid target length")
++	}
++	if len(c.flows) >= maxStreams {
++		return nil, errors.New("tsubasa: stream limit reached")
++	}
++	id := c.lastID + 2
++	if c.lastID == 0 {
++		id = 1
++	}
++	if err := c.send(streamFrame{kind: frameOpen, id: id, data: []byte(addr)}); err != nil {
++		return nil, err
++	}
++	c.lastID = id
++	// 客户端流号均为奇数，只追踪最近 maxStreams 条已关闭流的在途数据。
++	if id > 2*maxStreams {
++		delete(c.retired, id-2*maxStreams)
++	}
++	s := &stream{c: c, id: id, limit: c.initialMax, readDeadline: deadline.MakePipeDeadline(), writeDeadline: deadline.MakePipeDeadline()}
++	c.flows[id] = s
++	return s, nil
++}
++
++func (c *Client) deliver(f streamFrame) {
++	s := c.flows[f.id]
++	switch f.kind {
++	case frameWindows:
++		c.initialMax = f.id
++		if !c.connLimitSet {
++			c.connMax = f.value
++		}
++		for _, flow := range c.flows {
++			if !flow.limitSet {
++				flow.limit = f.id
++			}
++		}
++		c.notify()
++	case frameLimit:
++		if f.id == 0 {
++			if f.value > c.connMax {
++				c.connMax = f.value
++			}
++			c.connLimitSet = true
++		} else if s != nil && (!s.limitSet || f.value > s.limit) {
++			s.limit, s.limitSet = f.value, true
++		}
++		c.notify()
++	case frameReset:
++		if s != nil {
++			s.dropLocked(errors.New("tsubasa: stream reset by peer"))
++		}
++	case frameDatagram:
++		if s != nil && s.udp != nil {
++			select {
++			case s.udp.input <- datagram{data: f.data, from: s.dst}:
++			default: // 慢速 UDP 接收方不能阻塞同一会话的其他流。
++			}
++		}
++	case frameData:
++		if s == nil {
++			c.lateData(f)
++			return
++		}
++		if s.udp != nil {
++			if f.fin {
++				s.closeLocked()
++			}
++			return
++		}
++		if err := s.receive(f); err != nil {
++			c.send(streamFrame{kind: frameReset, id: s.id, value: 1})
++			s.dropLocked(err)
++		}
++	}
++}
++
++// 多路径和修复帧均可能让数据乱序到达。按偏移去重，仅向读端交付连续区间。
++func (s *stream) receive(f streamFrame) error {
++	c := s.c
++	end := f.offset + uint64(len(f.data))
++	if end < s.highest && f.fin || end > s.highest && s.fin || end > s.lastCredit+streamWindow {
++		return errStreamPacket
++	}
++	if end > s.highest {
++		delta := end - s.highest
++		if delta > connWindow-c.buffered {
++			return errStreamPacket
++		}
++		c.buffered += delta
++		s.highest = end
++	}
++	if f.fin {
++		s.fin = true
++		c.notify()
++	}
++	if end <= s.next || len(f.data) == 0 {
++		return nil
++	}
++	if f.offset > s.next {
++		i := sort.Search(len(s.pending), func(i int) bool { return s.pending[i].offset >= f.offset })
++		if i < len(s.pending) && s.pending[i].offset == f.offset && len(s.pending[i].data) >= len(f.data) {
++			return nil
++		}
++		if len(s.pending) >= 8192 {
++			return errStreamPacket
++		}
++		// 只保留未覆盖的部分，重复或重叠的数据不占用额外窗口。
++		if i > 0 {
++			prev := s.pending[i-1]
++			start := prev.offset + uint64(len(prev.data))
++			if start >= end {
++				return nil
++			}
++			if start > f.offset {
++				f.data = f.data[start-f.offset:]
++				f.offset = start
++			}
++		}
++		j := i
++		for j < len(s.pending) && s.pending[j].offset < end {
++			p := s.pending[j]
++			if p.offset+uint64(len(p.data)) > end {
++				f.data = f.data[:p.offset-f.offset]
++				break
++			}
++			s.pending[j] = segment{}
++			j++
++		}
++		if i == j {
++			s.pending = append(s.pending, segment{})
++			copy(s.pending[i+1:], s.pending[i:])
++		} else {
++			n := i + 1 + copy(s.pending[i+1:], s.pending[j:])
++			for k := n; k < len(s.pending); k++ {
++				s.pending[k] = segment{}
++			}
++			s.pending = s.pending[:n]
++		}
++		s.pending[i] = segment{f.offset, append([]byte(nil), f.data...)}
++		return nil
++	}
++	s.input.Write(f.data[s.next-f.offset:])
++	s.next = end
++	for len(s.pending) > 0 && s.pending[0].offset <= s.next {
++		p := s.pending[0]
++		s.pending[0] = segment{}
++		s.pending = s.pending[1:]
++		if skip := s.next - p.offset; skip < uint64(len(p.data)) {
++			n, _ := s.input.Write(p.data[skip:])
++			s.next += uint64(n)
++		}
++	}
++	c.notify()
++	return nil
++}
++
++func (s *stream) Read(b []byte) (int, error) {
++	c := s.c
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	for {
++		if s.err != nil {
++			return 0, s.err
++		}
++		timeout := s.readDeadline.Wait()
++		select {
++		case <-timeout:
++			return 0, os.ErrDeadlineExceeded
++		default:
++		}
++		if s.input.Len() > 0 {
++			n, _ := s.input.Read(b)
++			s.read += uint64(n)
++			if s.input.Len() == 0 && s.input.Cap() > creditStep {
++				s.input = bytes.Buffer{}
++			}
++			c.consume(uint64(n))
++			if !s.fin && s.read-s.lastCredit >= creditStep {
++				s.lastCredit = s.read
++				c.send(streamFrame{kind: frameLimit, id: s.id, value: s.read + streamWindow})
++			}
++			return n, nil
++		}
++		if s.fin && s.next == s.highest {
++			return 0, io.EOF
++		}
++		if c.err != nil {
++			return 0, c.err
++		}
++		if len(b) == 0 {
++			return 0, nil
++		}
++		if err := c.wait(timeout); err != nil {
++			return 0, err
++		}
++	}
++}
++
++func (c *Client) consume(n uint64) {
++	c.buffered -= n
++	c.credit(n)
++}
++
++// 本地 Close 后，对端在途数据仍会占用共享窗口。只归还新增区间，避免重复计数。
++type retiredStream struct{ highest, limit uint64 }
++
++func (c *Client) lateData(f streamFrame) {
++	prev, ok := c.retired[f.id]
++	end := f.offset + uint64(len(f.data))
++	if !ok || end < prev.highest || end > prev.limit {
++		return
++	}
++	c.credit(end - prev.highest)
++	if f.fin {
++		delete(c.retired, f.id)
++	} else {
++		prev.highest = end
++		c.retired[f.id] = prev
++	}
++}
++
++func (c *Client) credit(n uint64) {
++	c.consumed += n
++	if c.consumed-c.lastCredit >= creditStep {
++		c.lastCredit = c.consumed
++		c.send(streamFrame{kind: frameLimit, value: c.consumed + connWindow})
++	}
++}
++
++func (s *stream) Write(b []byte) (int, error) {
++	c := s.c
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	written := 0
++	for {
++		if s.err != nil {
++			return written, s.err
++		}
++		if s.writeClosed {
++			return written, net.ErrClosed
++		}
++		if c.err != nil {
++			return written, c.err
++		}
++		if len(b) == 0 {
++			return written, nil
++		}
++		timeout := s.writeDeadline.Wait()
++		select {
++		case <-timeout:
++			return written, os.ErrDeadlineExceeded
++		default:
++		}
++		if s.sent >= s.limit || c.sent >= c.connMax || c.blocked() {
++			if err := c.wait(timeout); err != nil {
++				return written, err
++			}
++			continue
++		}
++		n := len(b)
++		if n > c.budget-64 {
++			n = c.budget - 64
++		}
++		if left := s.limit - s.sent; uint64(n) > left {
++			n = int(left)
++		}
++		if left := c.connMax - c.sent; uint64(n) > left {
++			n = int(left)
++		}
++		if err := c.send(streamFrame{kind: frameData, id: s.id, offset: s.sent, data: b[:n]}); err != nil {
++			return written, err
++		}
++		s.sent += uint64(n)
++		c.sent += uint64(n)
++		written += n
++		b = b[n:]
++	}
++}
++
++func (s *stream) closeWriteLocked() error {
++	if s.err != nil {
++		return s.err
++	}
++	if s.writeClosed {
++		return nil
++	}
++	s.writeClosed = true
++	s.c.notify()
++	return s.c.send(streamFrame{kind: frameData, id: s.id, offset: s.sent, fin: true})
++}
++
++func (s *stream) CloseWrite() error {
++	s.c.mu.Lock()
++	defer s.c.mu.Unlock()
++	return s.closeWriteLocked()
++}
++
++func (s *stream) dropLocked(err error) {
++	if s.err != nil {
++		return
++	}
++	s.err = err
++	delete(s.c.flows, s.id)
++	if s.udp != nil {
++		delete(s.udp.flows, s.dst)
++	} else if !s.fin && s.c.lastID-s.id < 2*maxStreams {
++		if s.c.retired == nil {
++			s.c.retired = make(map[uint64]retiredStream)
++		}
++		s.c.retired[s.id] = retiredStream{s.highest, s.lastCredit + streamWindow}
++	}
++	s.c.consume(s.highest - s.read)
++	s.input = bytes.Buffer{}
++	s.pending = nil
++	s.SetDeadline(time.Time{})
++	s.c.notify()
++}
++
++func (s *stream) closeLocked() error {
++	if s.err != nil {
++		return nil
++	}
++	err := s.closeWriteLocked()
++	s.dropLocked(net.ErrClosed)
++	return err
++}
++
++func (s *stream) Close() error {
++	s.c.mu.Lock()
++	defer s.c.mu.Unlock()
++	return s.closeLocked()
++}
++
++func (s *stream) LocalAddr() net.Addr  { return s.c.paths[0].LocalAddr() }
++func (s *stream) RemoteAddr() net.Addr { return s.c.paths[0].RemoteAddr() }
++
++func (s *stream) SetDeadline(t time.Time) error {
++	s.readDeadline.Set(t)
++	s.writeDeadline.Set(t)
++	return nil
++}
++func (s *stream) SetReadDeadline(t time.Time) error  { s.readDeadline.Set(t); return nil }
++func (s *stream) SetWriteDeadline(t time.Time) error { s.writeDeadline.Set(t); return nil }
+diff --git a/transport/tsubasa/stream_test.go b/transport/tsubasa/stream_test.go
+new file mode 100644
+index 0000000000..dc0e807a96
+--- /dev/null
++++ b/transport/tsubasa/stream_test.go
+@@ -0,0 +1,113 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"context"
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"testing"
++	"time"
++)
++
++func testStream(t *testing.T) (*Client, *stream) {
++	t.Helper()
++	c, _ := testPacketConn(t)
++	c.initialMax, c.connMax = streamWindow, connWindow
++	conn, err := c.OpenStream(context.Background(), "example.org:443")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { conn.Close() })
++	return c, conn.(*stream)
++}
++
++func TestStreamReassembly(t *testing.T) {
++	c, s := testStream(t)
++	// FIN 先到，重传段覆盖两个非连续片段，并与右端重叠。
++	for _, p := range []struct {
++		start uint64
++		data  string
++		fin   bool
++	}{
++		{10, "kl", true}, {6, "gh", false}, {4, "ef", false}, {6, "gh", false},
++		{3, "defghijk", false}, {0, "abcde", false},
++	} {
++		c.deliver(streamFrame{kind: frameData, id: s.id, offset: p.start, data: []byte(p.data), fin: p.fin})
++	}
++	s.SetReadDeadline(time.Now().Add(time.Second))
++	b, err := io.ReadAll(s)
++	if err != nil || string(b) != "abcdefghijkl" || c.buffered != 0 || c.consumed != 12 {
++		t.Fatalf("reassembly %q, buffered=%d consumed=%d err=%v", b, c.buffered, c.consumed, err)
++	}
++}
++
++func TestStreamHalfCloseAndCredit(t *testing.T) {
++	c, s := testStream(t)
++	c.deliver(streamFrame{kind: frameLimit, id: s.id, value: 3})
++	s.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
++	if n, err := s.Write([]byte("abcd")); n != 3 || !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("short write %d: %v", n, err)
++	}
++	c.deliver(streamFrame{kind: frameLimit, id: s.id, value: 4})
++	s.SetWriteDeadline(time.Time{})
++	if n, err := s.Write([]byte("d")); n != 1 || err != nil {
++		t.Fatalf("resumed write %d: %v", n, err)
++	}
++	if err := s.CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := s.Write([]byte("e")); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("write after FIN: %v", err)
++	}
++	c.deliver(streamFrame{kind: frameData, id: s.id, data: []byte("ok")})
++	var b [2]byte
++	if _, err := io.ReadFull(s, b[:]); err != nil || string(b[:]) != "ok" {
++		t.Fatalf("read after FIN: %v", err)
++	}
++	s.Close()
++	for _, end := range []uint64{creditStep, creditStep - 1, creditStep, creditStep + 2} {
++		c.deliver(streamFrame{kind: frameData, id: s.id, offset: end - 1, data: []byte{0}, fin: end > creditStep})
++	}
++	if c.buffered != 0 || c.consumed != creditStep+2 || c.lastCredit != creditStep || len(c.retired) != 0 {
++		t.Fatalf("lost connection credit: buffered=%d consumed=%d last=%d", c.buffered, c.consumed, c.lastCredit)
++	}
++}
++
++func TestStreamOpenBackpressure(t *testing.T) {
++	c, _ := testStream(t)
++	c.sender.window = 1
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
++	defer cancel()
++	if _, err := c.OpenStream(ctx, "example.org:80"); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("blocked open: %v", err)
++	}
++	c.sender.ack(&ackReport{largest: 1, next: 2}, time.Now())
++	if _, err := c.OpenStream(context.Background(), "example.org:80"); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestStreamAckIncludesPathReport(t *testing.T) {
++	c, _ := testPacketConn(t)
++	c.paths = []net.Conn{nil, nil}
++	defer func() { c.paths = nil }()
++	c.reportEvery = 250 * time.Millisecond
++	now := time.Now()
++	c.stats[1] = pathStats{highest: 31, packets: 25, bytes: 13000, arrived: now, reported: now, dirty: true}
++	c.receiver = receiver{largest: 10, next: 11}
++	c.sendAck()
++	p := <-c.out
++	if p.path != 1 || p.frame[0] != 0x8f {
++		t.Fatalf("path %d frame %x", p.path, p.frame)
++	}
++	n := int(binary.BigEndian.Uint16(p.frame[1:]))
++	fields := p.frame[7+n:]
++	if len(fields) != 41 || fields[0] != 1 || fields[1] != 37 || fields[2] != 1 ||
++		binary.BigEndian.Uint64(fields[3:]) != 31 || binary.BigEndian.Uint16(fields[39:]) != 39 {
++		t.Fatalf("wrong report %x", fields)
++	}
++}
+diff --git a/transport/tsubasa/wire.go b/transport/tsubasa/wire.go
+new file mode 100644
+index 0000000000..ca6d88388d
+--- /dev/null
++++ b/transport/tsubasa/wire.go
+@@ -0,0 +1,271 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"encoding/binary"
++	"errors"
++	"math"
++)
++
++const (
++	frameData         = 1
++	frameLimit        = 3
++	frameReset        = 4
++	frameOpen         = 5
++	framePing         = 6
++	frameRepair       = 7
++	frameAckFrequency = 9
++	frameDatagram     = 10
++	frameMember       = 11
++	frameTally        = 13
++	frameWindows      = 14
++	frameGone         = 15
++)
++
++type streamFrame struct {
++	kind              byte
++	id, offset, value uint64
++	data              []byte
++	fin               bool
++	seed              uint32
++	tally             *ackReport
++}
++
++type ackReport struct {
++	largest, settled, next uint64
++	more                   bool
++	stripes                []stripeStatus
++}
++
++type stripeStatus struct {
++	first            uint64
++	whole            bool
++	packets, repairs int
++}
++
++var errStreamPacket = errors.New("tsubasa: invalid stream packet")
++
++// 读取失败后游标置 nil，后续读取保持失败。正常读到末尾时为非 nil 的空切片。
++type frameCursor []byte
++
++func (r *frameCursor) take(n uint64) []byte {
++	if n > uint64(len(*r)) {
++		*r = nil
++		return nil
++	}
++	b := (*r)[:n:n]
++	*r = (*r)[n:]
++	return b
++}
++
++func (r *frameCursor) octet() byte {
++	b := r.take(1)
++	if b == nil {
++		return 0
++	}
++	return b[0]
++}
++
++func (r *frameCursor) uv() uint64 {
++	v, n := binary.Uvarint(*r)
++	if n <= 0 {
++		*r = nil
++		return 0
++	}
++	*r = (*r)[n:]
++	return v
++}
++
++// own 从包号开始，不含可选的报告前缀。own 和各帧的 data 都借用 p 的存储。
++func parseStreamPacket(p []byte) (pn, back uint64, frames []streamFrame, own []byte, err error) {
++	if len(p) == 0 {
++		return 0, 0, nil, nil, errStreamPacket
++	}
++	r := frameCursor(p)
++	if p[0] == 0 {
++		r = r[1:]
++		report := frameCursor(r.take(r.uv()))
++		if len(report) == 0 {
++			return 0, 0, nil, nil, errStreamPacket
++		}
++		frames, err = report.frames(nil, true)
++		if err != nil || len(r) == 0 {
++			return
++		}
++	}
++	own = r
++	pn, back = r.uv(), r.uv()
++	if r == nil || pn == 0 || back > pn {
++		return 0, 0, nil, nil, errStreamPacket
++	}
++	frames, err = r.frames(frames, false)
++	return
++}
++
++func (r frameCursor) frames(dst []streamFrame, report bool) ([]streamFrame, error) {
++	for len(r) != 0 {
++		f := streamFrame{kind: r.octet()}
++		if report != (f.kind == frameTally || f.kind == frameGone) {
++			return nil, errStreamPacket
++		}
++		switch f.kind {
++		case frameData:
++			flags := r.octet()
++			if flags > 1 {
++				return nil, errStreamPacket
++			}
++			f.fin = flags == 1
++			f.id, f.offset = r.uv(), r.uv()
++			f.data = r.take(r.uv())
++			if uint64(len(f.data)) > math.MaxUint64-f.offset {
++				return nil, errStreamPacket
++			}
++		case frameLimit, frameWindows:
++			f.id, f.value = r.uv(), r.uv()
++		case frameReset:
++			f.id, f.value = r.uv(), uint64(r.octet())
++		case frameOpen:
++			f.id = r.uv()
++			f.data = r.take(uint64(r.octet()))
++		case framePing, frameGone:
++		case frameRepair:
++			f.id, f.offset, f.value = r.uv(), r.uv(), r.uv()
++			seed := r.take(4)
++			if seed == nil {
++				return nil, errStreamPacket
++			}
++			f.seed = binary.BigEndian.Uint32(seed)
++			f.data = r.take(r.uv())
++		case frameAckFrequency:
++			f.id, f.value, f.offset = r.uv(), r.uv(), r.uv()
++		case frameDatagram:
++			f.id = r.uv()
++			f.data = r.take(r.uv())
++		case frameMember:
++			f.id, f.offset = r.uv(), r.uv()
++		case frameTally:
++			f.tally = r.tally()
++			if f.tally == nil {
++				return nil, errStreamPacket
++			}
++		default:
++			return nil, errStreamPacket
++		}
++		if r == nil {
++			return nil, errStreamPacket
++		}
++		dst = append(dst, f)
++	}
++	return dst, nil
++}
++
++func (r *frameCursor) tally() *ackReport {
++	largest, settledBack, nextBack, flags := r.uv(), r.uv(), r.uv(), r.uv()
++	count := flags >> 1
++	if largest == math.MaxUint64 || settledBack > largest+1 || nextBack > largest+1 ||
++		count > 32 || count*2 > uint64(len(*r)) {
++		return nil
++	}
++	a := &ackReport{
++		largest: largest,
++		settled: largest + 1 - settledBack,
++		next:    largest + 1 - nextBack,
++		more:    flags&1 != 0,
++	}
++	if count != 0 {
++		a.stripes = make([]stripeStatus, count)
++	}
++	// 第一个条带相对 largest 向前，后续条带相对前一个条带向后。
++	var first uint64
++	for i := range a.stripes {
++		delta := r.uv()
++		if i == 0 {
++			if delta >= largest {
++				return nil
++			}
++			first = largest - delta
++		} else {
++			if delta == 0 || delta > largest-first {
++				return nil
++			}
++			first += delta
++		}
++		status := r.uv()
++		s := stripeStatus{first: first, whole: status == 0}
++		if !s.whole {
++			repairs := r.uv()
++			if status > 257 || repairs > 1024 {
++				return nil
++			}
++			s.packets, s.repairs = int(status-1), int(repairs)
++		}
++		a.stripes[i] = s
++	}
++	return a
++}
++
++func appendFrameInts(dst []byte, values ...uint64) []byte {
++	for _, v := range values {
++		dst = binary.AppendUvarint(dst, v)
++	}
++	return dst
++}
++
++func appendStreamFrame(dst []byte, f streamFrame) []byte {
++	dst = append(dst, f.kind)
++	switch f.kind {
++	case frameData:
++		var flags byte
++		if f.fin {
++			flags = 1
++		}
++		dst = append(dst, flags)
++		dst = appendFrameInts(dst, f.id, f.offset, uint64(len(f.data)))
++		dst = append(dst, f.data...)
++	case frameLimit, frameWindows:
++		dst = appendFrameInts(dst, f.id, f.value)
++	case frameReset:
++		dst = binary.AppendUvarint(dst, f.id)
++		dst = append(dst, byte(f.value))
++	case frameOpen:
++		dst = binary.AppendUvarint(dst, f.id)
++		dst = append(dst, byte(len(f.data)))
++		dst = append(dst, f.data...)
++	case framePing, frameGone:
++	case frameRepair:
++		dst = appendFrameInts(dst, f.id, f.offset, f.value)
++		dst = binary.BigEndian.AppendUint32(dst, f.seed)
++		dst = binary.AppendUvarint(dst, uint64(len(f.data)))
++		dst = append(dst, f.data...)
++	case frameAckFrequency:
++		dst = appendFrameInts(dst, f.id, f.value, f.offset)
++	case frameDatagram:
++		dst = appendFrameInts(dst, f.id, uint64(len(f.data)))
++		dst = append(dst, f.data...)
++	case frameMember:
++		dst = appendFrameInts(dst, f.id, f.offset)
++	case frameTally:
++		a := f.tally
++		flags := uint64(len(a.stripes)) << 1
++		if a.more {
++			flags |= 1
++		}
++		dst = appendFrameInts(dst, a.largest, a.largest+1-a.settled, a.largest+1-a.next, flags)
++		var prev uint64
++		for i, s := range a.stripes {
++			delta := s.first - prev
++			if i == 0 {
++				delta = a.largest - s.first
++			}
++			prev = s.first
++			dst = binary.AppendUvarint(dst, delta)
++			if s.whole {
++				dst = append(dst, 0)
++			} else {
++				dst = appendFrameInts(dst, uint64(s.packets+1), uint64(s.repairs))
++			}
++		}
++	}
++	return dst
++}
+diff --git a/transport/tsubasa/wire_test.go b/transport/tsubasa/wire_test.go
+new file mode 100644
+index 0000000000..cacefcc52b
+--- /dev/null
++++ b/transport/tsubasa/wire_test.go
+@@ -0,0 +1,106 @@
++//go:build !no_tsubasa
++
++package tsubasa
++
++import (
++	"bytes"
++	"encoding/binary"
++	"math"
++	"reflect"
++	"testing"
++)
++
++func TestStreamWire(t *testing.T) {
++	report := []byte{0, 16, 13, 10, 11, 0, 7, 9, 0, 5, 129, 2, 128, 8, 4, 1, 0, 15}
++	body := []byte{
++		128, 1, 128, 1,
++		1, 1, 8, 128, 1, 2, 1, 2,
++		3, 8, 99, 4, 8, 255, 5, 9, 2, 'o', 'k', 6,
++		7, 8, 2, 3, 0x12, 0x34, 0x56, 0x78, 1, 'r',
++		9, 10, 4, 5, 10, 11, 1, 'd', 11, 2, 8, 14, 9, 10,
++	}
++	want := []streamFrame{
++		{kind: frameTally, tally: &ackReport{largest: 10, settled: 0, next: 11, more: true, stripes: []stripeStatus{
++			{first: 1, whole: true}, {first: 6, packets: 256, repairs: 1024}, {first: 10},
++		}}},
++		{kind: frameGone},
++		{kind: frameData, id: 8, offset: 128, fin: true, data: []byte{1, 2}},
++		{kind: frameLimit, id: 8, value: 99},
++		{kind: frameReset, id: 8, value: 255},
++		{kind: frameOpen, id: 9, data: []byte("ok")},
++		{kind: framePing},
++		{kind: frameRepair, id: 8, offset: 2, value: 3, seed: 0x12345678, data: []byte("r")},
++		{kind: frameAckFrequency, id: 10, value: 4, offset: 5},
++		{kind: frameDatagram, id: 11, data: []byte("d")},
++		{kind: frameMember, id: 2, offset: 8},
++		{kind: frameWindows, id: 9, value: 10},
++	}
++	packet := append(bytes.Clone(report), body...)
++	for _, tc := range []struct {
++		p, own   []byte
++		pn       uint64
++		expected []streamFrame
++	}{
++		{report, nil, 0, want[:2]},
++		{body, body, 128, want[2:]},
++		{packet, body, 128, want},
++	} {
++		p := bytes.Clone(tc.p)
++		pn, back, frames, own, err := parseStreamPacket(p)
++		if err != nil || pn != tc.pn || back != tc.pn || !bytes.Equal(own, tc.own) ||
++			!bytes.Equal(p, tc.p) || !reflect.DeepEqual(frames, tc.expected) {
++			t.Fatalf("decode %x: pn=%d back=%d own=%x frames=%+v err=%v", p, pn, back, own, frames, err)
++		}
++	}
++	got := []byte{0, 16}
++	for i, f := range want {
++		if i == 2 {
++			got = append(got, body[:4]...)
++		}
++		got = appendStreamFrame(got, f)
++	}
++	if !bytes.Equal(got, packet) {
++		t.Fatalf("encode %x, want %x", got, packet)
++	}
++}
++
++func TestStreamWireBounds(t *testing.T) {
++	tally := func(fields ...uint64) []byte {
++		b := []byte{frameTally}
++		for _, v := range fields {
++			b = binary.AppendUvarint(b, v)
++		}
++		return append(binary.AppendUvarint([]byte{0}, uint64(len(b))), b...)
++	}
++	for n := 32; n <= 33; n++ {
++		fields := []uint64{uint64(n), 0, 0, uint64(n*2 + 1), uint64(n - 1), 0}
++		for i := 1; i < n; i++ {
++			fields = append(fields, 1, 0)
++		}
++		if _, _, _, _, err := parseStreamPacket(tally(fields...)); (err == nil) != (n == 32) {
++			t.Errorf("%d stripes: %v", n, err)
++		}
++	}
++	for _, p := range [][]byte{
++		nil, {0}, {0, 2, 15}, {0, 1, 6}, {0, 1, 15, 0, 0, 6},
++		{1}, {1, 2, 6}, {1, 0, 2}, {1, 0, 15}, {1, 0, 13, 1, 1, 1, 0},
++		{1, 0, 1, 2, 1, 1, 0}, {1, 0, 5, 1, 255}, bytes.Repeat([]byte{255}, 11),
++		binary.AppendUvarint([]byte{1, 0, 10, 1}, math.MaxUint64),
++		append(binary.AppendUvarint([]byte{1, 0, 1, 0, 1}, math.MaxUint64), 1, 'x'),
++		tally(math.MaxUint64, 0, 0, 0), tally(3, 5, 0, 0), tally(3, 0, 5, 0),
++		tally(3, 0, 0, math.MaxUint64), tally(3, 0, 0, 2, 3, 0),
++		tally(3, 0, 0, 4, 1, 0, 0, 0), tally(3, 0, 0, 4, 1, 0, math.MaxUint64, 0),
++		tally(3, 0, 0, 2, 1, 258, 0), tally(3, 0, 0, 2, 1, 1, 1025),
++		tally(3, 0, 0, 2, 1, 1),
++	} {
++		if _, _, _, _, err := parseStreamPacket(p); err == nil {
++			t.Errorf("accepted malformed packet %x", p)
++		}
++	}
++	p := []byte{1, 0, 7, 1, 2, 3, 4, 5, 6, 7, 2, 'a', 'b'}
++	for i := 3; i < len(p); i++ {
++		if _, _, _, _, err := parseStreamPacket(p[:i]); err == nil {
++			t.Errorf("accepted truncated repair %x", p[:i])
++		}
++	}
++}

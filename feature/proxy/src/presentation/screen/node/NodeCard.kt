@@ -160,6 +160,7 @@ internal fun iconLabel(type: String): String =
         Proxy.Type.OpenVPN -> "OP"
         Proxy.Type.Tailscale -> "Tl"
         Proxy.Type.GostRelay -> "GR"
+        Proxy.Type.Tsubasa -> "TS"
         else -> type.take(2).uppercase()
     }
 

@@ -91,7 +91,7 @@ data class ChainGroup(
 /** 链式组纯逻辑：校验、智能预选、失效判定。无 Android 依赖，可单测。 */
 object ChainGroupLogic {
     /** 出口是这些 UDP 类协议时，入口必须支持 UDP 转发才拨得通。 */
-    val UDP_EXIT_TYPES = setOf("hysteria", "hysteria2", "tuic", "wireguard", "masque")
+    val UDP_EXIT_TYPES = setOf("hysteria", "hysteria2", "tuic", "wireguard", "masque", "tsubasa")
 
     /** 不许当入口/出口的内部节点（MITM 拦截代理等）。 */
     val RESERVED_NODE_NAMES = setOf("dreambox-mitm", "dreambox-mitm-out")

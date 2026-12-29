@@ -41,7 +41,7 @@ ProfilesPage = {
         AutoUpdateInterval = "自動更新間隔（秒）"
         AutoUpdateIntervalHint = "最小 1800 秒（30 分）、0 または空 = 無効"
         ClipboardLinks = "ノードリンク（1行に1つ）"
-        ClipboardHint = "vless://、vmess://、trojan://、ss://、hysteria2:// などに対応"
+        ClipboardHint = "vless://、vmess://、trojan://、ss://、hysteria2://、tuic://、tsubasa:// などに対応"
     }
 
     QrScanner = {

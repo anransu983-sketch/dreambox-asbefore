@@ -18,6 +18,7 @@ export DEBIAN_FRONTEND=noninteractive
 # 固定版本（C-12）：不再查 latest，下载失败直接报错；
 # 上游未提供可离线核实的 sha256，哈希未钉（见报告）。
 SB_VER="1.14.4"
+TSUBASA_VER="313.43"
 SNI="www.microsoft.com"
 NODE_PORT="${NF_NODE_PORT:-443}"
 SSH_PORT="${NF_SSH_PORT:-22}"
@@ -35,8 +36,11 @@ case "$SUB_ID" in *[!A-Za-z0-9_-]*) echo "NF_ERROR: 订阅 ID 只能用字母数
 HY2_PORT=$((NODE_PORT + 1))
 TUIC_PORT=$((NODE_PORT + 2))
 SS_PORT=$((NODE_PORT + 3))
-if [ "$NODE_PORT" -lt 1 ] || [ $((NODE_PORT + 3)) -gt 65535 ]; then
-    echo "NF_ERROR: 节点端口不合法（多协议顺延需要主端口+3 不超过 65535）" >&2
+TSUBASA_PORT=$((NODE_PORT + 4))
+TSUBASA_OK="fail"
+TSUBASA_LINK=""
+if [ "$NODE_PORT" -lt 1 ] || [ $((NODE_PORT + 4)) -gt 65535 ]; then
+    echo "NF_ERROR: 节点端口不合法（多协议顺延需要主端口+4 不超过 65535）" >&2
     exit 1
 fi
 
@@ -102,7 +106,7 @@ else
 fi
 
 # ── 2. 密钥（落盘复用） ────────────────────────────────────
-UUID=""; REALITY_PRIV=""; REALITY_PUB=""; SHORT_ID=""; HY2_PASS=""; SS_KEY=""; TUIC_UUID=""; TUIC_PASS=""
+UUID=""; REALITY_PRIV=""; REALITY_PUB=""; SHORT_ID=""; HY2_PASS=""; SS_KEY=""; TUIC_UUID=""; TUIC_PASS=""; TSUBASA_PASS=""
 if [ -f "$SECRETS_FILE" ]; then . "$SECRETS_FILE" || true; fi
 GEN_NEW=""
 if [ -z "$UUID" ]; then UUID="$(cat /proc/sys/kernel/random/uuid)"; GEN_NEW=1; fi
@@ -118,12 +122,14 @@ if has_proto hy2 && [ -z "$HY2_PASS" ]; then HY2_PASS="$(openssl rand -hex 12)";
 if has_proto ss && [ -z "$SS_KEY" ]; then SS_KEY="$(openssl rand -base64 32 | tr -d '\n')"; GEN_NEW=1; fi
 if has_proto tuic && [ -z "$TUIC_UUID" ]; then TUIC_UUID="$(cat /proc/sys/kernel/random/uuid)"; GEN_NEW=1; fi
 if has_proto tuic && [ -z "$TUIC_PASS" ]; then TUIC_PASS="$(openssl rand -hex 12)"; GEN_NEW=1; fi
+if has_proto tsubasa && [ -z "$TSUBASA_PASS" ]; then TSUBASA_PASS="$(openssl rand -hex 16)"; GEN_NEW=1; fi
 if [ -n "$GEN_NEW" ]; then
     umask 077
     SECRETS_TMP="$(mktemp "$CFG_DIR/.nf-secrets.XXXXXX")"
     { echo "UUID=$UUID"; echo "REALITY_PRIV=$REALITY_PRIV"; echo "REALITY_PUB=$REALITY_PUB"
       echo "SHORT_ID=$SHORT_ID"; echo "HY2_PASS=$HY2_PASS"; echo "SS_KEY=$SS_KEY"
       echo "TUIC_UUID=$TUIC_UUID"; echo "TUIC_PASS=$TUIC_PASS"
+      echo "TSUBASA_PASS=$TSUBASA_PASS"
     } > "$SECRETS_TMP"
     chmod 600 "$SECRETS_TMP" 2>/dev/null || true
     mv -f "$SECRETS_TMP" "$SECRETS_FILE"
@@ -219,19 +225,163 @@ if ! systemctl is-active --quiet sing-box; then
 fi
 log "sing-box 服务已运行"
 
+# ── 5.5 Tsubasa 独立服务（可选协议，抗丢包多路 UDP 隧道，坏了不影响主节点） ──
+if has_proto tsubasa; then
+    log "部署 Tsubasa（端口 $TSUBASA_PORT/udp）"
+    if [ ! -c /dev/net/tun ]; then
+        log "警告：服务器未开启 /dev/net/tun，跳过 Tsubasa（主节点不受影响）"
+    else
+        TSB_BIN=/usr/local/bin/tsubasa-tun
+        if [ ! -x "$TSB_BIN" ]; then
+            TSB_ARCH=""; TSB_SHA=""
+            case "$(uname -m)" in
+                x86_64|amd64)
+                    TSB_ARCH="amd64"
+                    TSB_SHA="7602b5024d66b56d0b546d570c5fe7ea928478d445b0319ab530f4db08e890ae"
+                    ;;
+                aarch64|arm64)
+                    TSB_ARCH="arm64"
+                    TSB_SHA="b46975a6e4e631561d805ec0cbf4b2b7e7526247db7478835fb0f6bb0d698d6e"
+                    ;;
+                *)
+                    log "Tsubasa 不支持的 CPU 架构：$(uname -m)，跳过（主节点不受影响）"
+                    ;;
+            esac
+            if [ -n "$TSB_ARCH" ]; then
+                TSB_WORK="$(mktemp -d)" || TSB_WORK=""
+                if [ -n "$TSB_WORK" ]; then
+                    chmod 700 "$TSB_WORK"
+                    TSB_TGZ="$TSB_WORK/tsubasa.tgz"
+                    TSB_URL="https://github.com/AFK-in-RL/tsubasa/releases/download/v${TSUBASA_VER}/tsubasa-${TSUBASA_VER}-linux-${TSB_ARCH}.tar.gz"
+                    log "下载 tsubasa v${TSUBASA_VER}（${TSB_ARCH}，钉 SHA-256）"
+                    if curl -fLs --proto '=https' --tlsv1.2 --max-time 240 -o "$TSB_TGZ" "$TSB_URL" \
+                        && [ -s "$TSB_TGZ" ] \
+                        && [ "$(sha256sum "$TSB_TGZ" | awk '{print $1}')" = "$TSB_SHA" ] \
+                        && tar -xzf "$TSB_TGZ" -C "$TSB_WORK"; then
+                        TSB_EXTRACTED="$(find "$TSB_WORK" -maxdepth 2 -type f -name tsubasa-tun ! -type l | head -1)"
+                        if [ -n "$TSB_EXTRACTED" ]; then
+                            install -m 755 "$TSB_EXTRACTED" "$TSB_BIN" || true
+                        else
+                            log "Tsubasa 解压内容缺少 tsubasa-tun，跳过（主节点不受影响）"
+                        fi
+                    else
+                        log "Tsubasa 下载或 SHA-256 校验失败，跳过（主节点不受影响）"
+                    fi
+                    case "$TSB_WORK" in /tmp/tmp.*) [ ! -L "$TSB_WORK" ] && rm -rf "$TSB_WORK" ;; esac
+                fi
+            fi
+        fi
+        if [ -x "$TSB_BIN" ]; then
+            if [ -L /etc/tsubasa ]; then
+                log "警告：/etc/tsubasa 是符号链接，跳过 Tsubasa（主节点不受影响）"
+            else
+                mkdir -p /etc/tsubasa && chmod 700 /etc/tsubasa
+                # 隧道内网段：重跑沿用已有配置，否则挑一个未冲突的 10.9.<N>.1/24
+                TSB_TUN_ADDR=""
+                if [ -f /etc/tsubasa/exit.toml ]; then
+                    TSB_TUN_ADDR="$(sed -n 's/^[[:space:]]*tun-addr[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/tsubasa/exit.toml | head -1)"
+                fi
+                if [ -z "$TSB_TUN_ADDR" ]; then
+                    TSB_USED="$(ip -o -4 addr show 2>/dev/null; ip -4 route show 2>/dev/null || true)"
+                    for _i in $(seq 0 250); do
+                        if ! printf '%s\n' "$TSB_USED" | grep -q "10\.9\.${_i}\."; then
+                            TSB_TUN_ADDR="10.9.${_i}.1/24"
+                            break
+                        fi
+                    done
+                    [ -n "$TSB_TUN_ADDR" ] || TSB_TUN_ADDR="10.9.99.1/24"
+                fi
+                umask 077
+                printf 'TSUBASA_PASSWORD=%s\n' "$TSUBASA_PASS" > /etc/tsubasa/tun.env
+                chmod 600 /etc/tsubasa/tun.env
+                cat > /etc/tsubasa/exit.toml <<TSBEOF
+mode     = "server"
+listen   = ":$TSUBASA_PORT"
+tun-addr = "$TSB_TUN_ADDR"
+gateway  = true
+streams  = true
+fec      = true
+multi    = true
+TSBEOF
+                chmod 600 /etc/tsubasa/exit.toml
+                if TSUBASA_PASSWORD="$TSUBASA_PASS" "$TSB_BIN" -config /etc/tsubasa/exit.toml -check >/dev/null 2>&1; then
+                    cat > /etc/systemd/system/tsubasa-tun.service <<'TSBUNIT'
+[Unit]
+Description=Tsubasa TUN Server (NodeForge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/tsubasa/tun.env
+ExecStart=/usr/local/bin/tsubasa-tun -config /etc/tsubasa/exit.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+TSBUNIT
+                    systemctl daemon-reload >/dev/null 2>&1 || true
+                    systemctl enable tsubasa-tun >/dev/null 2>&1 || true
+                    systemctl restart tsubasa-tun >/dev/null 2>&1 || true
+                    sleep 1
+                    if systemctl is-active --quiet tsubasa-tun 2>/dev/null; then
+                        TSUBASA_OK="ok"
+                        log "Tsubasa 已启动（:$TSUBASA_PORT/udp，网段 $TSB_TUN_ADDR）"
+                    else
+                        log "Tsubasa 未能启动（主节点不受影响，可 journalctl -u tsubasa-tun 查）"
+                    fi
+                else
+                    log "Tsubasa 配置校验未通过，跳过启动（主节点不受影响）"
+                fi
+            fi
+        fi
+    fi
+fi
+
 # ── 6. 防火墙放行（只放节点端口；订阅端口在第 9 节单独放行） ──
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'status: active'; then
     ufw allow "$SSH_PORT"/tcp >/dev/null 2>&1 || true
     ufw allow "$NODE_PORT"/tcp >/dev/null 2>&1 || true
     if has_proto ss; then ufw allow "$SS_PORT"/tcp >/dev/null 2>&1 || true; ufw allow "$SS_PORT"/udp >/dev/null 2>&1 || true; fi
     if has_proto hy2; then ufw allow "$HY2_PORT"/udp >/dev/null 2>&1 || true; fi
+    if has_proto tuic; then ufw allow "$TUIC_PORT"/udp >/dev/null 2>&1 || true; fi
+    if has_proto tsubasa; then ufw allow "$TSUBASA_PORT"/udp >/dev/null 2>&1 || true; fi
     log "ufw 已放行节点端口"
 elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
     firewall-cmd --permanent --add-port="$NODE_PORT"/tcp >/dev/null 2>&1 || true
     if has_proto ss; then firewall-cmd --permanent --add-port="$SS_PORT"/tcp >/dev/null 2>&1 || true; firewall-cmd --permanent --add-port="$SS_PORT"/udp >/dev/null 2>&1 || true; fi
     if has_proto hy2; then firewall-cmd --permanent --add-port="$HY2_PORT"/udp >/dev/null 2>&1 || true; fi
+    if has_proto tuic; then firewall-cmd --permanent --add-port="$TUIC_PORT"/udp >/dev/null 2>&1 || true; fi
+    if has_proto tsubasa; then firewall-cmd --permanent --add-port="$TSUBASA_PORT"/udp >/dev/null 2>&1 || true; fi
     firewall-cmd --reload >/dev/null 2>&1 || true
     log "firewalld 已放行节点端口"
+elif command -v iptables >/dev/null 2>&1; then
+    iptables -C INPUT -p tcp --dport "$NODE_PORT" -j ACCEPT 2>/dev/null || \
+        iptables -I INPUT -p tcp --dport "$NODE_PORT" -j ACCEPT 2>/dev/null || true
+    if has_proto ss; then
+        iptables -C INPUT -p tcp --dport "$SS_PORT" -j ACCEPT 2>/dev/null || \
+            iptables -I INPUT -p tcp --dport "$SS_PORT" -j ACCEPT 2>/dev/null || true
+        iptables -C INPUT -p udp --dport "$SS_PORT" -j ACCEPT 2>/dev/null || \
+            iptables -I INPUT -p udp --dport "$SS_PORT" -j ACCEPT 2>/dev/null || true
+    fi
+    if has_proto hy2; then
+        iptables -C INPUT -p udp --dport "$HY2_PORT" -j ACCEPT 2>/dev/null || \
+            iptables -I INPUT -p udp --dport "$HY2_PORT" -j ACCEPT 2>/dev/null || true
+    fi
+    if has_proto tuic; then
+        iptables -C INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT 2>/dev/null || \
+            iptables -I INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT 2>/dev/null || true
+    fi
+    if has_proto tsubasa; then
+        iptables -C INPUT -p udp --dport "$TSUBASA_PORT" -j ACCEPT 2>/dev/null || \
+            iptables -I INPUT -p udp --dport "$TSUBASA_PORT" -j ACCEPT 2>/dev/null || true
+    fi
+    log "iptables 已补放行节点端口"
 fi
 
 # ── 7. 监听自检 ────────────────────────────────────────────
@@ -254,16 +404,28 @@ fi
 if has_proto tuic; then
     if port_listening "$TUIC_PORT" udp; then TUIC_OK="ok"; log "TUIC 已监听 $TUIC_PORT/udp"; else log "警告：$TUIC_PORT/udp 未见监听"; fi
 fi
+if has_proto tsubasa && [ "$TSUBASA_OK" = "ok" ]; then
+    if port_listening "$TSUBASA_PORT" udp; then
+        log "Tsubasa 已监听 $TSUBASA_PORT/udp"
+    else
+        TSUBASA_OK="fail"
+        log "警告：$TSUBASA_PORT/udp 未见监听（Tsubasa 标记失败）"
+    fi
+fi
 
 # ── 8. 客户端链接：直接打印在终端里（无网址） ──────────────
+TSUBASA_PASS_FOR_OUT=""
+if [ "$TSUBASA_OK" = "ok" ]; then TSUBASA_PASS_FOR_OUT="$TSUBASA_PASS"; fi
 LINKS="$(python3 - "$PUBLIC_HOST" "$NODE_NAME" "$SUB_ID" "$UUID" "$NODE_PORT" \
     "$REALITY_PUB" "$SHORT_ID" "$SNI" "$PROTOCOLS" "$HY2_PASS" "$HY2_PORT" \
-    "$SS_KEY" "$SS_PORT" "$TUIC_UUID" "$TUIC_PASS" "$TUIC_PORT" <<'PYEOF'
+    "$SS_KEY" "$SS_PORT" "$TUIC_UUID" "$TUIC_PASS" "$TUIC_PORT" \
+    "$TSUBASA_PASS_FOR_OUT" "$TSUBASA_PORT" <<'PYEOF'
 import sys, base64
 from urllib.parse import quote
 (host, name, sub_id, uuid, port, pub, sid, sni, protos,
  hy2_pass, hy2_port, ss_key, ss_port,
- tuic_uuid, tuic_pass, tuic_port) = sys.argv[1:17]
+ tuic_uuid, tuic_pass, tuic_port,
+ tsubasa_pass, tsubasa_port) = sys.argv[1:19]
 disp = name if name else sub_id
 host_url = ("[" + host + "]") if (":" in host and not host.startswith("[")) else host
 enc = quote(disp, safe="")
@@ -280,6 +442,9 @@ if "ss" in plist:
 if "tuic" in plist:
     out.append("tuic://%s:%s@%s:%s?congestion_control=bbr&alpn=h3&sni=%s&udp_relay_mode=native&allow_insecure=1#%s%%20TUIC"
                % (tuic_uuid, tuic_pass, host_url, tuic_port, sni, enc))
+if "tsubasa" in plist and tsubasa_pass:
+    out.append("tsubasa://%s@%s:%s?transport=udp&obfs=tls&fec=1#%s%%20Tsubasa"
+               % (quote(tsubasa_pass, safe=""), host_url, tsubasa_port, enc))
 print("\n".join(out))
 PYEOF
 )"
@@ -289,6 +454,7 @@ if has_proto hy2; then HY2_LINK="$(printf '%s' "$LINKS" | grep '^hysteria2://' |
 if has_proto ss; then SS_LINK="$(printf '%s' "$LINKS" | grep '^ss://' || true)"; fi
 TUIC_LINK=""
 if has_proto tuic; then TUIC_LINK="$(printf '%s' "$LINKS" | grep '^tuic://' || true)"; fi
+if has_proto tsubasa && [ "$TSUBASA_OK" = "ok" ]; then TSUBASA_LINK="$(printf '%s' "$LINKS" | grep '^tsubasa://' || true)"; fi
 log "客户端配置（sing-box 无面板无订阅，下面就是全部配置，复制保存）"
 printf '%s\n' "$LINKS"
 
@@ -297,7 +463,7 @@ NF_SUB_URL=""; NF_SUB_PORT=0; NF_SUB_OK="fail"
 RUN_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -f "$RUN_DIR/sub-service.sh" ]; then
     . "$RUN_DIR/sub-service.sh"
-    nfsub_setup full "$RUN_DIR/template.yaml" "$UUID" "$REALITY_PUB" "$SHORT_ID" "$TUIC_UUID" "$TUIC_PASS" "$TUIC_PORT" || true
+    nfsub_setup full "$RUN_DIR/template.yaml" "$UUID" "$REALITY_PUB" "$SHORT_ID" "$TUIC_UUID" "$TUIC_PASS" "$TUIC_PORT" "$TSUBASA_PASS_FOR_OUT" "$TSUBASA_PORT" || true
 fi
 
 # ── 10. SSH 公钥 / 关密码登录（可选，表单填了公钥才执行；可多行，一行一把全装） ──
@@ -351,12 +517,14 @@ python3 - "$UUID" "$REALITY_PUB" "$SHORT_ID" "$NODE_PORT" "$SNI" "$VLESS_LINK" \
     "$VERIFY" "$PROTOCOLS" "$SS_LINK" "$SS_PORT" "$SS_VERIFY" \
     "$HY2_LINK" "$HY2_PORT" "$HY2_OK" "$SB_VER" \
     "$NF_SUB_URL" "$NF_SUB_PORT" "$NF_SUB_OK" "$SSH_KEY_OK" "$SSH_PW_CLOSED" "$SSH_KEY_CNT" \
-    "$TUIC_LINK" "$TUIC_PORT" "$TUIC_OK" <<'PYEOF'
+    "$TUIC_LINK" "$TUIC_PORT" "$TUIC_OK" \
+    "$TSUBASA_LINK" "$TSUBASA_PORT" "$TSUBASA_OK" <<'PYEOF'
 import json, sys
 (uuid, pub, sid, node_port, sni, vless, verify, protocols,
  ss_link, ss_port, ss_verify, hy2_link, hy2_port, hy2_ok, sb_ver,
  sub_url, sub_port, sub_ok, ssh_key_ok, ssh_pw_closed, ssh_key_cnt,
- tuic_link, tuic_port, tuic_ok) = sys.argv[1:25]
+ tuic_link, tuic_port, tuic_ok,
+ tsubasa_link, tsubasa_port, tsubasa_ok) = sys.argv[1:28]
 print("NF_RESULT " + json.dumps({
     "engine": "singbox", "sbVersion": sb_ver,
     "uuid": uuid, "publicKey": pub, "shortId": sid,
@@ -367,6 +535,8 @@ print("NF_RESULT " + json.dumps({
     "tuicLink": tuic_link, "tuicPort": int(tuic_port),
     "tuicVerified": tuic_ok == "ok",
     "hy2Port": int(hy2_port), "hy2Ok": hy2_ok == "ok",
+    "tsubasaLink": tsubasa_link, "tsubasaPort": int(tsubasa_port),
+    "tsubasaOk": tsubasa_ok == "ok",
     "subUrl": sub_url, "subPort": int(sub_port), "subOk": sub_ok == "ok",
     "sshKeyOk": ssh_key_ok == "ok", "sshPwClosed": ssh_pw_closed == "ok",
     "sshKeys": int(ssh_key_cnt),

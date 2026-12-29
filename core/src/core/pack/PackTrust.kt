@@ -45,7 +45,7 @@ object PackTrust {
     private val entries: Map<String, PackTrustEntry> = listOf(
         PackTrustEntry(
             id = "nodeforge",
-            version = "31",
+            version = "32",
             entryClass = "com.suanran.pack.nodeforge.NodeForgePackEntry",
             pluginMethods = mapOf(
                 "NodeForge" to setOf(
